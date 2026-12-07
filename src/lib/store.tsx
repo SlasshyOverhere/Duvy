@@ -653,9 +653,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const leavePlayer = useCallback(() => {
     if (routeRef.current.name !== "player") return;
     const session = lastSession.current;
-    const target: Route = session
-      ? { name: "details", id: session.metaId, type: session.type }
-      : { name: "home" };
+    const target: Route = session?.cloudId != null
+      ? { name: "cloud" }
+      : session
+        ? { name: "details", id: session.metaId, type: session.type }
+        : { name: "home" };
     const base = playerBase.current;
     playerBase.current = null;
     const sameScreen =

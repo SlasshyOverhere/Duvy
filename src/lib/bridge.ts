@@ -12,6 +12,7 @@ import type {
   CloudScanStatus,
   CloudSettings,
   CloudStats,
+  CloudStream,
 } from "./cloud/types";
 import type {
   AddonInfo,
@@ -614,6 +615,15 @@ export const api = {
       call<CloudMedia[]>("cloud_continue_watching", { limit }),
     stats: () => call<CloudStats>("cloud_stats"),
     search: (query: string) => call<CloudMedia[]>("cloud_search", { query }),
+
+    // --- Playback (P1) ---
+    /**
+     * Starts the Cloud stream for one media id and returns its loopback URL.
+     * The proxy must be stopped when playback ends; `stopStream` does that.
+     */
+    streamUrl: (id: number) => call<CloudStream>("cloud_stream_url", { id }),
+    /** Stops any Cloud stream proxy. Safe when nothing is running. */
+    stopStream: () => call<null>("cloud_stop_stream"),
 
     // --- Progress and metadata (P1) ---
     resumeInfo: (id: number) => call<CloudResume>("cloud_resume_info", { id }),

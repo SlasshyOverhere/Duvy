@@ -1109,6 +1109,11 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.save_final();
+        // A Cloud stream belongs to the player that opened it; a newer open may
+        // already own the registry, so only this player's URL is stopped.
+        if let Some(state) = self.app.try_state::<AppState>() {
+            state.cloud.stream.stop_for(&self.source);
+        }
         // `quit` only queues the request, so dropping a player can never freeze
         // the UI. The core ends once the last handle is gone.
         self.stop.store(true, Ordering::Relaxed);
@@ -1704,6 +1709,21 @@ fn spawn_ticker(
 
 fn persist(app: &AppHandle, snap: &Snapshot, session: Option<&PlaybackSession>) {
     let Some(session) = session else { return };
+    // Cloud sessions own their progress: the Cloud media row only, never
+    // Duvy's progress or watched tables.
+    if let Some(cloud_id) = session.cloud_id {
+        if snap.duration > 0.0 && snap.position > 5.0 {
+            let state = app.state::<AppState>();
+            let conn = state.db.conn();
+            let _ = crate::cloud::playback::save_progress(
+                &conn,
+                cloud_id,
+                snap.position,
+                snap.duration,
+            );
+        }
+        return;
+    }
     if session.key.is_empty() || snap.duration <= 0.0 || snap.position <= 5.0 {
         return;
     }

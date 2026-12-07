@@ -1469,6 +1469,123 @@
   margin-top: 16px;
 }
 
+/* --- Playback ------------------------------------------------------------ */
+
+.cloud-ep-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--pill);
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
+}
+
+.cloud-ep-play:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--glass-fill-soft);
+}
+
+.cloud-ep-play:disabled {
+  opacity: 0.55;
+}
+
+.cloud-ep-play .spinner {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+}
+
+/* A bare play glyph over the art, kept legible by its own tight shadow. */
+.cloud-continue-play {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: #fff;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.75));
+  opacity: 0;
+  transition: opacity 0.18s var(--ease);
+}
+
+.cloud-continue:hover .cloud-continue-play,
+.cloud-continue:focus-visible .cloud-continue-play {
+  opacity: 1;
+}
+
+.cloud-continue:disabled {
+  opacity: 0.6;
+}
+
+@media (hover: none) {
+  .cloud-continue-play {
+    opacity: 1;
+  }
+}
+
+/* The resume question, over the Cloud screen that asked it. */
+.cloud-resume {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.68);
+}
+
+.cloud-resume-card {
+  width: min(430px, 100%);
+  padding: 24px 26px 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.cloud-resume-kicker {
+  color: var(--faint);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.cloud-resume-card h2 {
+  margin-top: 6px;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.cloud-resume-body {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.cloud-resume-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.cloud-resume-actions .btn-text {
+  margin-left: auto;
+}
+
 /* --- Responsive ---------------------------------------------------------- */
 
 @media (max-width: 900px) {
@@ -1607,6 +1724,10 @@
   .cloud-ep-more {
     margin-right: 2px;
   }
+
+  .cloud-ep-play span:not(.spinner) {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1621,6 +1742,7 @@
 
   .cloud-poster-art > img,
   .cloud-continue-art > img,
+  .cloud-continue-play,
   .cloud-ep,
   .cloud-ep-more {
     transition: none;

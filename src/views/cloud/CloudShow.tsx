@@ -18,6 +18,7 @@ import {
 } from "../../lib/cloud/types";
 import { formatTime } from "../../lib/format";
 import { useApp } from "../../lib/store";
+import { CloudResumeDialog } from "./CloudResumeDialog";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -32,7 +33,8 @@ function formatBytes(bytes: number): string {
 }
 
 function EpisodeRow({ episode }: { episode: CloudMedia }) {
-  const { loadMedia, markComplete, clearProgress, isPending } = useCloud();
+  const { loadMedia, markComplete, clearProgress, isPending, playMedia, playingId } =
+    useCloud();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -43,8 +45,17 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
   const pending = isPending(episode.id);
   const still = episode.stillPath;
   const duration = episode.durationSeconds ?? 0;
+  const starting = playingId !== null;
+  const preparing = playingId === episode.id;
+  const playLabel = watched ? "Play again" : percent > 0 ? "Resume" : "Play";
 
   const actions: ContextAction[] = [
+    {
+      label: preparing ? "Preparing…" : playLabel,
+      icon: "play",
+      disabled: starting,
+      onSelect: () => void playMedia(episode),
+    },
     {
       label: "Open details",
       icon: "info",
@@ -58,12 +69,20 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
     },
   ];
   if (percent > 0) {
-    actions.push({
-      label: "Clear progress",
-      icon: "trash",
-      disabled: pending,
-      onSelect: () => void clearProgress(episode.id),
-    });
+    actions.push(
+      {
+        label: "Play from start",
+        icon: "refresh",
+        disabled: starting,
+        onSelect: () => void playMedia(episode, true),
+      },
+      {
+        label: "Clear progress",
+        icon: "trash",
+        disabled: pending,
+        onSelect: () => void clearProgress(episode.id),
+      },
+    );
   }
 
   return (
@@ -129,6 +148,21 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
             </span>
           ) : null}
         </span>
+      </button>
+
+      <button
+        type="button"
+        className="cloud-ep-play"
+        disabled={starting}
+        onClick={() => void playMedia(episode)}
+        aria-label={`${playLabel} ${code} ${title}`}
+      >
+        {preparing ? (
+          <span className="spinner" aria-hidden="true" />
+        ) : (
+          <Icon name="play" size={14} />
+        )}
+        <span>{preparing ? "Preparing…" : playLabel}</span>
       </button>
 
       <IconButton
@@ -321,6 +355,8 @@ export function CloudShow() {
           );
         })
       )}
+
+      <CloudResumeDialog />
     </div>
   );
 }

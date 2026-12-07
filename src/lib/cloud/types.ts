@@ -148,6 +148,16 @@ export interface CloudResume {
   percent: number;
 }
 
+/**
+ * A prepared Cloud stream. `url` is the loopback proxy, `startAt` the resume the
+ * backend has saved, and `title` what the player should call it.
+ */
+export interface CloudStream {
+  url: string;
+  startAt: number;
+  title: string;
+}
+
 /** SlasshyVault's completion rule, kept for parity: 93% counts as watched. */
 export const CLOUD_COMPLETE_PERCENT = 93;
 
@@ -161,11 +171,18 @@ export function cloudMediaProgress(
   return Math.min(100, Math.round((position / duration) * 100));
 }
 
-/** A title at or past the 93% mark counts as watched, like SlasshyVault. */
+/**
+ * A title at or past the 93% mark counts as watched, like SlasshyVault. The
+ * backend clears the resume position once a title is watched, so a cleared
+ * position with a last-watched stamp is a finished title too.
+ */
 export function isCloudMediaWatched(
-  media: Pick<CloudMedia, "resumePositionSeconds" | "durationSeconds">,
+  media: Pick<CloudMedia, "resumePositionSeconds" | "durationSeconds" | "lastWatched">,
 ): boolean {
-  return cloudMediaProgress(media) >= CLOUD_COMPLETE_PERCENT;
+  return (
+    cloudMediaProgress(media) >= CLOUD_COMPLETE_PERCENT ||
+    (media.resumePositionSeconds === 0 && media.lastWatched != null)
+  );
 }
 
 /** "S01E02" for an episode, empty for anything without both numbers. */

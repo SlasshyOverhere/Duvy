@@ -115,6 +115,8 @@
     "allow-cloud-scan-all",
     "allow-cloud-check-changes",
     "allow-cloud-scan-status",
-    "allow-cloud-cancel-scan"
+    "allow-cloud-cancel-scan",
+    "allow-cloud-stream-url",
+    "allow-cloud-stop-stream"
   ]
 }

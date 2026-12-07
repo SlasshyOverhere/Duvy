@@ -148,6 +148,9 @@ pub struct PlaybackSession {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub episode_title: Option<String>,
+    /// Cloud media row this session belongs to; Cloud owns its progress.
+    #[serde(default)]
+    pub cloud_id: Option<i64>,
 }
 
 #[derive(Serialize, Clone, Debug)]

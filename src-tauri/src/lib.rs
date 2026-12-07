@@ -883,6 +883,8 @@ pub fn run() {
             cloud::scan::cloud_check_changes,
             cloud::scan::cloud_scan_status,
             cloud::scan::cloud_cancel_scan,
+            cloud::playback::cloud_stream_url,
+            cloud::playback::cloud_stop_stream,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");

@@ -10,6 +10,7 @@ import {
   isCloudMediaWatched,
   type CloudMedia,
 } from "../../lib/cloud/types";
+import { CloudResumeDialog } from "./CloudResumeDialog";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -68,10 +69,12 @@ function Artwork({
 
 function ContinueCard({
   entry,
-  onOpen,
+  busy,
+  onPlay,
 }: {
   entry: CloudMedia;
-  onOpen: (media: CloudMedia) => void;
+  busy: boolean;
+  onPlay: (media: CloudMedia) => void;
 }) {
   const percent = cloudMediaProgress(entry);
   const code = cloudEpisodeCode(entry);
@@ -83,8 +86,9 @@ function ContinueCard({
     <button
       type="button"
       className="cloud-continue"
-      aria-label={`Open ${label}${code ? `, ${code}` : ""}${percent > 0 ? `, ${percent}% watched` : ""}`}
-      onClick={() => onOpen(entry)}
+      disabled={busy}
+      aria-label={`Resume ${label}${code ? `, ${code}` : ""}${percent > 0 ? `, ${percent}% watched` : ""}`}
+      onClick={() => onPlay(entry)}
     >
       <Artwork src={entry.stillPath || entry.posterPath} label={label} className="cloud-continue-art">
         {percent > 0 ? (
@@ -92,6 +96,9 @@ function ContinueCard({
             <span style={{ width: `${percent}%` }} />
           </span>
         ) : null}
+        <span className="cloud-continue-play" aria-hidden="true">
+          <Icon name="play" size={15} />
+        </span>
       </Artwork>
       <span className="cloud-continue-copy">
         <span className="cloud-continue-title">{label}</span>
@@ -180,6 +187,8 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
     libraryLoading,
     scanAll,
     cancelScan,
+    playMedia,
+    playingId,
   } = cloud;
 
   if (loading) {
@@ -330,7 +339,12 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
             empty="Nothing in progress. Resume points show up here once you start watching."
           >
             {continueWatching.map((entry) => (
-              <ContinueCard key={entry.id} entry={entry} onOpen={openMedia} />
+              <ContinueCard
+                key={entry.id}
+                entry={entry}
+                busy={playingId !== null}
+                onPlay={(media) => void playMedia(media)}
+              />
             ))}
           </MediaRow>
 
@@ -355,6 +369,8 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
           </section>
         </>
       )}
+
+      <CloudResumeDialog />
     </div>
   );
 }

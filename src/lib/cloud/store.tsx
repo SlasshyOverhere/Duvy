@@ -11,6 +11,8 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauri } from "../bridge";
 import { errorMessage } from "../format";
+import { useApp } from "../store";
+import type { PlaybackSession } from "../types";
 import {
   DEFAULT_CLOUD_SETTINGS,
   EMPTY_CLOUD_STATS,
@@ -24,6 +26,7 @@ import {
   type CloudSettings,
   type CloudSettingsPatch,
   type CloudStats,
+  type CloudStream,
 } from "./types";
 
 const DESKTOP_ONLY = "Cloud needs the desktop app.";
@@ -222,6 +225,22 @@ function normalizeScanStatus(value: unknown): CloudScanStatus {
   };
 }
 
+function normalizeStream(value: unknown): CloudStream {
+  const raw = row(value);
+  return {
+    url: readString(raw.url).trim(),
+    startAt: readNumber(raw.startAt, 0),
+    title: readString(raw.title).trim(),
+  };
+}
+
+/** A resume decision waiting on the dialog. */
+export interface CloudPlayChoice {
+  media: CloudMedia;
+  /** Seconds into the title the resume would start at. */
+  startAt: number;
+}
+
 export interface CloudStore {
   /** False in the browser preview, where the Cloud commands do not exist. */
   available: boolean;
@@ -293,6 +312,21 @@ export interface CloudStore {
   updateProgress: (id: number, position: number, duration: number) => Promise<void>;
   clearProgress: (id: number) => Promise<void>;
   markComplete: (id: number, watched: boolean) => Promise<void>;
+
+  // --- Playback (P1) ---
+  /** The media id whose stream is being prepared, or null. */
+  playingId: number | null;
+  /** Non-null while the resume dialog waits for an answer. */
+  resumeChoice: CloudPlayChoice | null;
+  /**
+   * Play a movie or episode. With the resume prompt on and a saved position
+   * past a few seconds, this opens the resume choice instead of starting.
+   */
+  playMedia: (media: CloudMedia, fromStart?: boolean) => Promise<void>;
+  /** Answer the pending resume choice. `fromStart` ignores the saved position. */
+  resumePlay: (fromStart: boolean) => Promise<void>;
+  /** Dismiss the pending resume choice without starting anything. */
+  cancelResume: () => void;
 }
 
 const CloudContext = createContext<CloudStore | null>(null);
@@ -305,6 +339,7 @@ export function useCloud(): CloudStore {
 
 export function CloudProvider({ children }: { children: ReactNode }) {
   const available = isTauri();
+  const { navigate, playRequest } = useApp();
   const [settings, setSettings] = useState<CloudSettings>(DEFAULT_CLOUD_SETTINGS);
   const [drive, setDrive] = useState<CloudDriveStatus>(DISCONNECTED);
   const [account, setAccount] = useState<CloudDriveAccount | null>(null);
@@ -330,6 +365,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [selectedMedia, setSelectedMedia] = useState<CloudMedia | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [pendingIds, setPendingIds] = useState<ReadonlySet<number>>(NO_PENDING);
+  const [playingId, setPlayingId] = useState<number | null>(null);
+  const [resumeChoice, setResumeChoice] = useState<CloudPlayChoice | null>(null);
 
   const mounted = useRef(true);
   const settingsRef = useRef(settings);
@@ -361,6 +398,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const scanPendingRef = useRef(false);
   const pendingRef = useRef<Set<number>>(new Set());
   const mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
+  // One Cloud stream at a time, and one generation so a stale start stands down.
+  const playBusy = useRef(false);
+  const playGen = useRef(0);
+  // The proxy this screen started, until the player has taken it over.
+  const streamHandle = useRef<{ gen: number; handedOff: boolean } | null>(null);
 
   const fail = useCallback((message: string) => {
     if (mounted.current) setError(message);
@@ -529,6 +571,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     setSelectedMedia(null);
     setMediaLoading(false);
     setPendingIds(NO_PENDING);
+    if (!playBusy.current) {
+      setPlayingId(null);
+      setResumeChoice(null);
+    }
   }, []);
 
   // --- Drive connect (P0) --------------------------------------------------
@@ -943,6 +989,115 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     [runMediaAction],
   );
 
+  // --- Playback (P1) ------------------------------------------------------
+
+  /** Starts the stream, opens the player, and owns the proxy until it does. */
+  const startPlayback = useCallback(
+    async (media: CloudMedia, startAt: number, fromStart: boolean): Promise<void> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return;
+      }
+      if (playBusy.current) return;
+      playBusy.current = true;
+      const gen = ++playGen.current;
+      if (mounted.current) {
+        setPlayingId(media.id);
+        setError(null);
+      }
+      // The proxy is only ours until the player opens; the player stops it after.
+      let proxy: { gen: number; handedOff: boolean } | null = null;
+      try {
+        const stream = normalizeStream(await api.cloud.streamUrl(media.id));
+        if (gen !== playGen.current || !mounted.current) {
+          await api.cloud.stopStream().catch(() => undefined);
+          return;
+        }
+        if (!stream.url) throw new Error("Cloud did not return a playable stream.");
+        proxy = { gen, handedOff: false };
+        streamHandle.current = proxy;
+        const key = `cloud:${media.id}`;
+        const session: PlaybackSession = {
+          key,
+          metaId: key,
+          type: media.mediaType,
+          name: media.title,
+          poster: media.posterPath ?? null,
+          background: media.stillPath ?? media.posterPath ?? null,
+          season: media.seasonNumber ?? null,
+          episode: media.episodeNumber ?? null,
+          episodeTitle: media.episodeTitle ?? null,
+          cloudId: media.id,
+        };
+        // A chosen start wins; otherwise the backend's saved position is the
+        // freshest, and the row's own position is the fallback.
+        const at = fromStart ? 0 : startAt > 0 ? startAt : Math.max(0, stream.startAt);
+        const opened = await playRequest({
+          url: stream.url,
+          title: stream.title || media.title,
+          startAt: at,
+          session,
+        });
+        if (!opened) {
+          if (!proxy.handedOff) {
+            await api.cloud.stopStream().catch(() => undefined);
+            if (streamHandle.current === proxy) streamHandle.current = null;
+          }
+          return;
+        }
+        // From here the player owns the stream and stops the proxy itself.
+        proxy.handedOff = true;
+        if (streamHandle.current === proxy) streamHandle.current = null;
+        if (mounted.current) navigate({ name: "player" });
+      } catch (e) {
+        if (proxy && !proxy.handedOff) {
+          await api.cloud.stopStream().catch(() => undefined);
+          if (streamHandle.current === proxy) streamHandle.current = null;
+        }
+        if (mounted.current && gen === playGen.current) {
+          fail(errorMessage(e, "Could not start Cloud playback."));
+        }
+      } finally {
+        playBusy.current = false;
+        if (mounted.current && gen === playGen.current) setPlayingId(null);
+      }
+    },
+    [available, fail, navigate, playRequest],
+  );
+
+  const playMedia = useCallback(
+    async (media: CloudMedia, fromStart = false): Promise<void> => {
+      const startAt = fromStart ? 0 : Math.max(0, Math.round(media.resumePositionSeconds));
+      // Ask before starting when there is a real position to return to.
+      if (!fromStart && settings.resumePrompt && startAt > 5) {
+        setResumeChoice({ media, startAt });
+        return;
+      }
+      await startPlayback(media, startAt, fromStart);
+    },
+    [settings.resumePrompt, startPlayback],
+  );
+
+  const resumePlay = useCallback(
+    async (fromStart: boolean): Promise<void> => {
+      const choice = resumeChoice;
+      setResumeChoice(null);
+      if (!choice) return;
+      await startPlayback(choice.media, choice.startAt, fromStart);
+    },
+    [resumeChoice, startPlayback],
+  );
+
+  const cancelResume = useCallback(() => {
+    setResumeChoice(null);
+    // The dialog opens before a stream starts; this is the defensive stop for
+    // a stream that was already being prepared.
+    const handle = streamHandle.current;
+    if (!handle || handle.handedOff) return;
+    streamHandle.current = null;
+    void api.cloud.stopStream().catch(() => undefined);
+  }, []);
+
   const fixMatch = useCallback(
     async (id: number, tmdbId: number, mediaType: string): Promise<boolean> => {
       if (!available) {
@@ -1104,6 +1259,18 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh]);
 
+  // A prepared stream that never reached the player must not outlive this screen.
+  // Once the player has it, the player stops it on close instead.
+  useEffect(
+    () => () => {
+      playGen.current += 1;
+      const handle = streamHandle.current;
+      streamHandle.current = null;
+      if (handle && !handle.handedOff) void api.cloud.stopStream().catch(() => undefined);
+    },
+    [],
+  );
+
   // Live scan progress. The event bridge only exists in the desktop app, and
   // the listener is disposed on unmount or a re-subscribe.
   useEffect(() => {
@@ -1184,6 +1351,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       updateProgress,
       clearProgress,
       markComplete,
+      playingId,
+      resumeChoice,
+      playMedia,
+      resumePlay,
+      cancelResume,
     }),
     [
       available,
@@ -1236,6 +1408,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       updateProgress,
       clearProgress,
       markComplete,
+      playingId,
+      resumeChoice,
+      playMedia,
+      resumePlay,
+      cancelResume,
     ],
   );
 

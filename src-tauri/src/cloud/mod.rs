@@ -9,6 +9,8 @@ pub mod enrich;
 pub mod library;
 pub mod oauth;
 pub mod parse;
+pub mod playback;
+pub mod proxy;
 pub mod scan;
 pub mod settings;
 
@@ -74,6 +76,8 @@ pub struct CloudState {
     pub(crate) refreshing: AtomicBool,
     /// Scan lock, cancellation flag and the status the UI polls.
     pub scan: scan::ScanState,
+    /// The one loopback stream serving Cloud playback, if any.
+    pub(crate) stream: proxy::StreamRegistry,
 }
 
 impl CloudState {
@@ -83,6 +87,7 @@ impl CloudState {
             generation: std::sync::atomic::AtomicU64::new(0),
             refreshing: AtomicBool::new(false),
             scan: scan::ScanState::new(),
+            stream: proxy::StreamRegistry::default(),
         }
     }
 }

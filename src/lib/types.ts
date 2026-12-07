@@ -361,6 +361,8 @@ export interface PlaybackSession {
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
+  /** Set for a Cloud playback: progress goes to Cloud's tables, never Duvy's. */
+  cloudId?: number | null;
 }
 
 export interface PlayerSnapshot {

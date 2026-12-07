@@ -789,6 +789,7 @@ const EpisodesPanel = memo(function EpisodesPanel({
 const SubtitlesPanel = memo(function SubtitlesPanel({
   subs,
   groups,
+  canFetch,
   offSelected,
   currentLang,
   currentVariants,
@@ -808,6 +809,8 @@ const SubtitlesPanel = memo(function SubtitlesPanel({
 }: {
   subs: SubtitleTrack[] | null;
   groups: SubGroup[];
+  /** False when the addon hunt cannot run for this session (Cloud). */
+  canFetch: boolean;
   offSelected: boolean;
   currentLang: string | null;
   currentVariants: SubVariant[];
@@ -868,10 +871,16 @@ const SubtitlesPanel = memo(function SubtitlesPanel({
             <Spinner label="Finding subtitles" />
           ) : currentVariants.length === 0 ? (
             <div className="pv-rail-empty">
-              <p>No subtitles in this language.</p>
-              <button type="button" className="pv-text-action" onClick={onReload}>
-                Find subtitles
-              </button>
+              <p>
+                {canFetch
+                  ? "No subtitles in this language."
+                  : "Addon subtitles are not available for Cloud playback."}
+              </p>
+              {canFetch ? (
+                <button type="button" className="pv-text-action" onClick={onReload}>
+                  Find subtitles
+                </button>
+              ) : null}
             </div>
           ) : (
             <div className="pv-rail-list" role="group" aria-label="Subtitle variant">
@@ -1210,9 +1219,11 @@ export function PlayerView() {
     if (route.name !== "player") return;
     const session = local?.session;
     navigate(
-      session
-        ? { name: "details", id: session.metaId, type: session.type }
-        : { name: "home" },
+      session?.cloudId != null
+        ? { name: "cloud" }
+        : session
+          ? { name: "details", id: session.metaId, type: session.type }
+          : { name: "home" },
     );
   }, [player, local?.session, navigate, route.name]);
 
@@ -1257,10 +1268,13 @@ export function PlayerView() {
   // The session object is rebuilt every tick; callbacks read the latest here.
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  // A Cloud session plays Cloud's own stream: addon ids, subtitles, sources
+  // and up-next cannot resolve for it, so those paths stand down below.
+  const cloudSession = session?.cloudId != null;
   const [details, setDetails] = useState<Details | null>(null);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || cloudSession) return;
     let alive = true;
     api
       .details(session.metaId, session.type)
@@ -1271,14 +1285,14 @@ export function PlayerView() {
     return () => {
       alive = false;
     };
-  }, [session?.metaId, session?.type]);
+  }, [session?.metaId, session?.type, cloudSession]);
 
   // The guide is per title, so one fetch serves every episode of it.
   const [guide, setGuide] = useState<ParentalEntry[]>([]);
   const [guideSeen, setGuideSeen] = useState(false);
   // Kept mounted through its exit so it can animate out instead of blinking off.
   const [guideLeaving, setGuideLeaving] = useState(false);
-  const guideId = details?.imdbId ?? session?.metaId ?? null;
+  const guideId = details?.imdbId ?? (cloudSession ? null : session?.metaId) ?? null;
   useEffect(() => {
     if (!guideId) return;
     let alive = true;
@@ -1550,9 +1564,11 @@ export function PlayerView() {
     alive.current = false;
     dropBrowserFullscreen();
     // Leave the screen first: a stuck IPC call must not trap the user.
-    leavePlayer();
+    // A Cloud playback belongs to the Cloud screen, not a Duvy title page.
+    if (cloudSession) navigate({ name: "cloud" });
+    else leavePlayer();
     stopPlayer();
-  }, [dropBrowserFullscreen, leavePlayer, stopPlayer]);
+  }, [cloudSession, dropBrowserFullscreen, leavePlayer, navigate, stopPlayer]);
 
   // Never leave the window frameless after the overlay goes away.
   useEffect(() => () => dropBrowserFullscreen(), [dropBrowserFullscreen]);
@@ -1763,8 +1779,9 @@ export function PlayerView() {
 
   const loadSubtitles = useCallback(
     async (force = false) => {
-      // Without a session the panel would spin forever on a null list.
-      if (!session) {
+      // Without a session the panel would spin forever on a null list. Cloud
+      // sessions have no addon identity, so only local subtitle files apply.
+      if (!session || cloudSession) {
         setSubs([]);
         return;
       }
@@ -1783,12 +1800,12 @@ export function PlayerView() {
         if (seq === subsSeq.current) setSubs([]);
       }
     },
-    [session?.metaId, session?.type, session?.season, session?.episode, subs],
+    [session?.metaId, session?.type, session?.season, session?.episode, subs, cloudSession],
   );
 
   const loadSources = useCallback(
     async (force = false) => {
-      if (!session || (sources && !force)) return;
+      if (!session || cloudSession || (sources && !force)) return;
       const seq = ++sourceSeq.current;
       setSourceBusy(true);
       try {
@@ -1808,7 +1825,7 @@ export function PlayerView() {
         if (seq === sourceSeq.current) setSourceBusy(false);
       }
     },
-    [details?.id, details?.imdbId, notify, session?.metaId, session?.type, session?.season, session?.episode, sources],
+    [cloudSession, details?.id, details?.imdbId, notify, session?.metaId, session?.type, session?.season, session?.episode, sources],
   );
 
   const openSubs = useCallback(() => {
@@ -1939,9 +1956,15 @@ export function PlayerView() {
   useEffect(() => {
     if ((!dropped && !dead) || retrying.current) return;
     const now = Date.now();
-    if (now - lastRetry.current < 60_000) {
+    // Cloud has one stream and no addon to re-hunt: closing and starting again
+    // from the Cloud screen is the only retry.
+    if (cloudSession || now - lastRetry.current < 60_000) {
       retryGen.current = local?.generation ?? -1;
-      setRetryError("The stream keeps dropping. Choose another source.");
+      setRetryError(
+        cloudSession
+          ? "The Cloud stream stopped. Close the player and start it again."
+          : "The stream keeps dropping. Choose another source.",
+      );
       return;
     }
     lastRetry.current = now;
@@ -1953,7 +1976,7 @@ export function PlayerView() {
         setRetryError("The stream ended early and could not be resumed. Choose another source.");
       }
     });
-  }, [dead, dropped, resumeDropped]);
+  }, [cloudSession, dead, dropped, resumeDropped]);
 
   // A retry failure stays until a newer player reports a healthy picture.
   useEffect(() => {
@@ -2054,8 +2077,8 @@ export function PlayerView() {
   // Warm the addon subtitle hunt while the episode plays, so the panel opens
   // with the list already in. Only the session restarts it, not `subs`.
   useEffect(() => {
-    if (session?.key) void loadSubtitles(true);
-  }, [session?.key]);
+    if (session?.key && !cloudSession) void loadSubtitles(true);
+  }, [session?.key, cloudSession]);
 
   // The notice names the track that actually took the slot, once the picture is
   // up, so it can never claim a subtitle that is not on screen.
@@ -2090,11 +2113,13 @@ export function PlayerView() {
       .then(
         (entry) =>
           entry ??
-          invoke<SkipEntry | null>("skip_lookup", {
-            imdbId,
-            season: session?.season ?? null,
-            episode: session?.episode ?? null,
-          }),
+          (cloudSession
+            ? null
+            : invoke<SkipEntry | null>("skip_lookup", {
+                imdbId,
+                season: session?.season ?? null,
+                episode: session?.episode ?? null,
+              })),
       )
       .then((entry) => {
         if (live) setMarkers(entry);
@@ -2103,7 +2128,7 @@ export function PlayerView() {
     return () => {
       live = false;
     };
-  }, [session?.key, imdbId, session?.season, session?.episode]);
+  }, [session?.key, imdbId, session?.season, session?.episode, cloudSession]);
 
   // The saved level is pushed once per session, then echoes keep the ref true.
   const volumeSession = useRef<string | null>(null);
@@ -2137,7 +2162,8 @@ export function PlayerView() {
   // a throttled start now and then to carry the playhead. Failures are dropped
   // because the account may not be connected and playback must not wait.
   const traktKey = session?.key ?? null;
-  const traktOn = Boolean(settings?.traktScrobble && traktKey);
+  // Cloud keys are not Trakt ids; scrobbling belongs to Duvy's own sessions.
+  const traktOn = Boolean(settings?.traktScrobble && traktKey && !cloudSession);
   const scrobbleLive = Boolean(local && !local.paused && !local.ended);
 
   const pushScrobble = useCallback((key: string, action: "start" | "pause" | "stop") => {
@@ -2230,7 +2256,8 @@ export function PlayerView() {
   const autoSub = useRef<string | null>(null);
   useEffect(() => {
     const key = session?.key;
-    if (!key || autoSub.current === key || !playerReady || !subs?.length) return;
+    if (!key || cloudSession || autoSub.current === key || !playerReady || !subs?.length)
+      return;
     // An explicit choice, including off, outranks any guess of ours.
     if (rememberedSubtitle(key)) {
       autoSub.current = key;
@@ -2269,7 +2296,7 @@ export function PlayerView() {
       });
     };
     void handOver(1).catch(() => undefined);
-  }, [session?.key, playerReady, queueSub, subs, subKey, settings?.subtitleLanguage]);
+  }, [session?.key, cloudSession, playerReady, queueSub, subs, subKey, settings?.subtitleLanguage]);
 
   // A file handover or an embedded pick drops the addon track underneath it.
   useEffect(() => {
@@ -2833,13 +2860,13 @@ export function PlayerView() {
           <h2>This source didn’t play.</h2>
           <p className="pv-failed-body">{failed}</p>
           <div className="pv-failed-actions">
-            {session ? (
+            {session && !cloudSession ? (
               <button type="button" className="pv-failed-primary" onClick={retrySource}>
                 Choose another source
               </button>
             ) : (
               <button type="button" className="pv-failed-primary" onClick={() => void stop()}>
-                Back to home
+                {cloudSession ? "Back to Cloud" : "Back to home"}
               </button>
             )}
             <button
@@ -2877,8 +2904,12 @@ export function PlayerView() {
           )}
           <span className="pv-buffering-label">Buffering</span>
           {stuck ? (
-            <button type="button" className="pv-buffering-action" onClick={retrySource}>
-              Change source
+            <button
+              type="button"
+              className="pv-buffering-action"
+              onClick={cloudSession ? () => void stop() : retrySource}
+            >
+              {cloudSession ? "Close player" : "Change source"}
             </button>
           ) : null}
         </div>
@@ -2951,6 +2982,7 @@ export function PlayerView() {
             <SubtitlesPanel
               subs={subs}
               groups={subGroups}
+              canFetch={!cloudSession}
               offSelected={offSelected}
               currentLang={currentLang}
               currentVariants={currentVariants}
@@ -3115,18 +3147,20 @@ export function PlayerView() {
                     </span>
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="pv-rail-row"
-                  onClick={() => {
-                    setSurface("sources");
-                    void loadSources();
-                  }}
-                >
-                  <span className="pv-rail-row-text">
-                    <span className="pv-rail-row-title">Sources</span>
-                  </span>
-                </button>
+                {!cloudSession ? (
+                  <button
+                    type="button"
+                    className="pv-rail-row"
+                    onClick={() => {
+                      setSurface("sources");
+                      void loadSources();
+                    }}
+                  >
+                    <span className="pv-rail-row-text">
+                      <span className="pv-rail-row-title">Sources</span>
+                    </span>
+                  </button>
+                ) : null}
                 <button type="button" className="pv-rail-row" onClick={cycleSpeed}>
                   <span className="pv-rail-row-text">
                     <span className="pv-rail-row-title">Speed</span>
@@ -3412,7 +3446,7 @@ export function PlayerView() {
           onClose={() => setCtxMenu(null)}
           actions={[
             { label: "Copy content name", onSelect: () => copy(title, "Name") },
-            ...(playingUrl
+            ...(playingUrl && !cloudSession
               ? [
                   {
                     label: "Copy direct link",

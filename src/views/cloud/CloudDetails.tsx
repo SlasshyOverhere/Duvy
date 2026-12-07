@@ -9,6 +9,8 @@ import {
   isCloudMediaWatched,
 } from "../../lib/cloud/types";
 import { useApp } from "../../lib/store";
+import { formatTime } from "../../lib/format";
+import { CloudResumeDialog } from "./CloudResumeDialog";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -64,6 +66,8 @@ export function CloudDetails() {
     markComplete,
     clearProgress,
     isPending,
+    playMedia,
+    playingId,
   } = cloud;
 
   const [tmdb, setTmdb] = useState("");
@@ -238,6 +242,40 @@ export function CloudDetails() {
           </dl>
 
           <div className="cloud-details-actions">
+            {media.mediaType === "tvshow" ? (
+              <Button
+                variant="primary"
+                icon="episodes"
+                onClick={() => void loadShow(media.id, media)}
+              >
+                Browse episodes
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                icon="play"
+                disabled={playingId !== null}
+                onClick={() => void playMedia(media)}
+              >
+                {playingId === media.id
+                  ? "Preparing…"
+                  : watched
+                    ? "Play again"
+                    : percent > 0
+                      ? `Resume · ${formatTime(media.resumePositionSeconds)}`
+                      : "Play"}
+              </Button>
+            )}
+            {media.mediaType !== "tvshow" && percent > 0 && !watched ? (
+              <Button
+                variant="text"
+                icon="refresh"
+                disabled={playingId !== null}
+                onClick={() => void playMedia(media, true)}
+              >
+                Start over
+              </Button>
+            ) : null}
             <Button
               icon={watched ? "x" : "check"}
               onClick={() => void markComplete(media.id, !watched)}
@@ -319,6 +357,8 @@ export function CloudDetails() {
           </section>
         </div>
       </div>
+
+      <CloudResumeDialog />
     </div>
   );
 }
