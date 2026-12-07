@@ -5,11 +5,15 @@ use std::time::Duration;
 use duvy_core::Job;
 use duvy_core::addons::MetaPreview;
 use duvy_core::models::HomeFeed;
-use rune::{Cx, El, Tx, col, el, row};
+use rune::{Cx, El, Tx, col, el};
 
-use crate::components::media::{continue_card, hero, poster_card, rail};
+use crate::components::art;
+use crate::components::icons::IconName;
+use crate::components::media::{
+    HeroData, HeroMeta, continue_art, continue_feature, hero_feature, poster_art, rail,
+};
 use crate::route::{Preview, Route};
-use crate::state::App;
+use crate::state::{App, ToastTone};
 use crate::theme::Theme;
 
 /// One catalog entry a rail can draw.
@@ -25,6 +29,7 @@ pub struct HomeItem {
     pub synopsis: String,
     pub poster: Option<String>,
     pub background: Option<String>,
+    pub logo: Option<String>,
 }
 
 /// A titled set of catalog entries.
@@ -39,6 +44,9 @@ pub struct ContinueItem {
     pub name: String,
     pub sub: String,
     pub progress: f32,
+    pub art: Option<String>,
+    pub logo: Option<String>,
+    pub badge: Option<String>,
 }
 
 /// Home's own state: the featured title and the rails under it.
@@ -46,6 +54,8 @@ pub struct HomeState {
     pub hero: HomeItem,
     pub rows: Vec<HomeRow>,
     pub continue_items: Vec<ContinueItem>,
+    /// The featured title's library state, toggled from the hero.
+    pub hero_in_library: bool,
     /// The running backend feed request.
     pub job: Option<Job<HomeFeed>>,
     pub loading: bool,
@@ -133,36 +143,29 @@ impl Default for HomeState {
             hero: hero_item(),
             rows,
             continue_items: vec![
-                ContinueItem {
-                    id: "tt11280740".into(),
-                    name: "Severance".into(),
-                    sub: "S2 E3 · 12 min left".into(),
-                    progress: 0.42,
-                },
-                ContinueItem {
-                    id: "tt15239678".into(),
-                    name: "Dune: Part Two".into(),
-                    sub: "Movie · 1h 6m left".into(),
-                    progress: 0.61,
-                },
-                ContinueItem {
-                    id: "tt2788316".into(),
-                    name: "Shogun".into(),
-                    sub: "S1 E5 · 23 min left".into(),
-                    progress: 0.28,
-                },
-                ContinueItem {
-                    id: "tt14452776".into(),
-                    name: "The Bear".into(),
-                    sub: "S3 E2 · 6 min left".into(),
-                    progress: 0.81,
-                },
+                mock_continue("tt11280740", "Severance", "S2 · E3 · 12 min left", 0.42),
+                mock_continue("tt15239678", "Dune: Part Two", "Movie · 1h 6m left", 0.61),
+                mock_continue("tt2788316", "Shogun", "S1 · E5 · 23 min left", 0.28),
+                mock_continue("tt14452776", "The Bear", "S3 · E2 · 6 min left", 0.81),
             ],
+            hero_in_library: false,
             job: None,
             loading: false,
             error: None,
             loaded: false,
         }
+    }
+}
+
+fn mock_continue(id: &str, name: &str, sub: &str, progress: f32) -> ContinueItem {
+    ContinueItem {
+        id: id.into(),
+        name: name.into(),
+        sub: sub.into(),
+        progress,
+        art: None,
+        logo: None,
+        badge: None,
     }
 }
 
@@ -221,12 +224,23 @@ fn apply_feed(state: &mut HomeState, feed: HomeFeed) {
     if let Some(featured) = rows.first().and_then(|row| row.items.first()) {
         state.hero = featured.clone();
     }
-    state.rows = rows;
-    state.continue_items = feed
+    // A progress row carries no logo, so borrow the one the catalog has.
+    let logo_for = |id: &str| {
+        rows.iter()
+            .flat_map(|row| row.items.iter())
+            .find(|item| item.id == id)
+            .and_then(|item| item.logo.clone())
+    };
+    let continue_items = feed
         .continue_watching
         .into_iter()
-        .map(continue_item)
+        .map(|progress| {
+            let logo = logo_for(&progress.meta_id);
+            continue_item(progress, logo)
+        })
         .collect();
+    state.rows = rows;
+    state.continue_items = continue_items;
 }
 
 fn item_from_preview(meta: MetaPreview) -> Option<HomeItem> {
@@ -250,6 +264,7 @@ fn item_from_preview(meta: MetaPreview) -> Option<HomeItem> {
         synopsis: meta.description.unwrap_or_default(),
         poster: meta.poster,
         background: meta.background,
+        logo: meta.logo,
     })
 }
 
@@ -261,28 +276,32 @@ fn media_kind(media_type: &str) -> &'static str {
     }
 }
 
-fn continue_item(progress: duvy_core::db::ProgressItem) -> ContinueItem {
+fn continue_item(progress: duvy_core::db::ProgressItem, logo: Option<String>) -> ContinueItem {
     let fraction = if progress.duration > 0.0 {
         (progress.position / progress.duration) as f32
     } else {
         0.0
     };
-    let episode = match (progress.season, progress.episode) {
-        (Some(season), Some(episode)) => format!("S{season} E{episode}"),
+    let mut parts = vec![match (progress.season, progress.episode) {
+        (Some(season), Some(episode)) => format!("S{season} · E{episode}"),
         _ if progress.media_type == "series" => "Show".to_string(),
         _ => "Movie".to_string(),
-    };
-    let sub = if progress.duration > 0.0 {
+    }];
+    if let Some(title) = progress.episode_title.filter(|title| !title.is_empty()) {
+        parts.push(title);
+    }
+    if progress.duration > 0.0 {
         let minutes = ((progress.duration - progress.position).max(0.0) / 60.0).round() as i64;
-        format!("{episode} · {}", left_label(minutes))
-    } else {
-        episode
-    };
+        parts.push(left_label(minutes));
+    }
     ContinueItem {
         id: progress.meta_id,
         name: progress.name,
-        sub,
+        sub: parts.join(" · "),
         progress: fraction.clamp(0.0, 1.0),
+        art: progress.background.or(progress.poster),
+        logo,
+        badge: None,
     }
 }
 
@@ -306,6 +325,7 @@ fn title(id: &str, name: &str, kind: &'static str, year: &str, rating: &str) -> 
         synopsis: String::new(),
         poster: None,
         background: None,
+        logo: None,
     }
 }
 
@@ -318,21 +338,39 @@ fn hero_item() -> HomeItem {
     }
 }
 
-/// The hero's meta strip: rating, year, runtime, genres.
-fn meta_line(item: &HomeItem) -> String {
-    let mut parts = Vec::new();
+/// The hero's meta strip: rating, year, runtime, genres, each with its icon.
+fn hero_meta(item: &HomeItem) -> Vec<HeroMeta> {
+    let mut meta = Vec::new();
     if !item.rating.is_empty() {
-        parts.push(format!("{} IMDb", item.rating));
+        meta.push(HeroMeta {
+            icon: IconName::Star,
+            value: item.rating.clone(),
+        });
     }
     if !item.year.is_empty() {
-        parts.push(item.year.clone());
+        meta.push(HeroMeta {
+            icon: IconName::Calendar,
+            value: item.year.clone(),
+        });
     }
-    for extra in [&item.runtime, &item.genres] {
-        if !extra.is_empty() {
-            parts.push(extra.clone());
-        }
+    if !item.runtime.is_empty() {
+        meta.push(HeroMeta {
+            icon: IconName::Clock,
+            value: item.runtime.clone(),
+        });
     }
-    parts.join(" · ")
+    for genre in item
+        .genres
+        .split(" · ")
+        .filter(|genre| !genre.is_empty())
+        .take(3)
+    {
+        meta.push(HeroMeta {
+            icon: IconName::Tag,
+            value: genre.to_string(),
+        });
+    }
+    meta
 }
 
 fn subtitle(item: &HomeItem) -> String {
@@ -371,37 +409,66 @@ fn play() -> impl Fn(&mut App) {
     |s: &mut App| s.navigate(Route::Player)
 }
 
-/// A poster card with its resume bar drawn over the bottom of the frame.
+/// A poster card with its artwork and resume bar.
 fn poster(t: Theme, item: &HomeItem, progress: Option<f32>) -> El {
-    let card = poster_card(
+    poster_art(
         t,
         &item.name,
         &subtitle(item),
-        None,
-        false,
+        item.poster.as_deref(),
+        progress,
         open_details(item),
-    );
-    match progress {
-        Some(progress) => {
-            let frame_h = 200.0 * 3.0 / 2.0;
-            el().child(card).child(
-                row()
-                    .absolute(0.0, frame_h - 3.0)
-                    .w(200.0)
-                    .h(3.0)
-                    .fill(rune::Color::BLACK.alpha(0.55))
-                    .child(el().h(3.0).w_frac(progress.clamp(0.0, 1.0)).fill(t.text)),
-            )
-        }
-        None => card,
+    )
+}
+
+/// Toggles the featured title in the library and says so.
+fn toggle_hero_library(name: String) -> impl Fn(&mut App) {
+    move |s: &mut App| {
+        let on = !s.home.hero_in_library;
+        s.home.hero_in_library = on;
+        s.toast(
+            if on {
+                ToastTone::Success
+            } else {
+                ToastTone::Info
+            },
+            if on {
+                format!("Added {name} to your library")
+            } else {
+                format!("Removed {name} from your library")
+            },
+        );
     }
+}
+
+/// The featured art, blurred and faded, lighting the page under the fold.
+fn ambient(t: Theme, background: &str) -> El {
+    el().key("ambient")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h(1100.0)
+        .child(art::backdrop(t, Some(background)).blur(64.0).opacity(0.35))
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [(0.0, t.bg.alpha(0.2)), (0.55, t.bg.alpha(0.7)), (1.0, t.bg)],
+                ),
+        )
 }
 
 pub fn view(s: &App, _cx: &mut Cx<App>) -> El {
     let t = s.theme;
     let featured = &s.home.hero;
+    // 85vh of the 920pt default window; Rune has no viewport unit.
+    let hero_height = 782.0;
 
-    let mut body = col().key("home-body").w_full().padding(48.0).pt(32.0);
+    let mut body = col()
+        .key("home-body")
+        .w_full()
+        .padding(48.0)
+        .pt(32.0)
+        .pb(0.0);
 
     if !s.home.continue_items.is_empty() {
         body = body.child(rail(
@@ -411,7 +478,27 @@ pub fn view(s: &App, _cx: &mut Cx<App>) -> El {
             s.home
                 .continue_items
                 .iter()
-                .map(|entry| continue_card(t, &entry.name, &entry.sub, entry.progress, play())),
+                .map(|entry| match entry.logo.as_deref() {
+                    Some(logo) => continue_feature(
+                        t,
+                        &entry.name,
+                        &entry.sub,
+                        entry.art.as_deref(),
+                        Some(logo),
+                        entry.progress,
+                        entry.badge.as_deref(),
+                        play(),
+                    ),
+                    None => continue_art(
+                        t,
+                        &entry.name,
+                        &entry.sub,
+                        entry.art.as_deref(),
+                        entry.progress,
+                        entry.badge.as_deref(),
+                        play(),
+                    ),
+                }),
         ));
     }
 
@@ -432,16 +519,60 @@ pub fn view(s: &App, _cx: &mut Cx<App>) -> El {
         ));
     }
 
-    col()
-        .key("home")
-        .w_full()
-        .child(hero(
-            t,
-            &featured.name,
-            &meta_line(featured),
-            &featured.synopsis,
-            play(),
-            open_details(featured),
-        ))
-        .child(body)
+    let mut page = col().key("home").w_full().pb(96.0);
+    if let Some(background) = &featured.background {
+        page = page.child(ambient(t, background));
+    }
+    page.child(hero_feature(
+        t,
+        HeroData {
+            name: &featured.name,
+            logo: featured.logo.as_deref(),
+            backdrop: featured.background.as_deref(),
+            meta: hero_meta(featured),
+            synopsis: &featured.synopsis,
+            in_library: s.home.hero_in_library,
+        },
+        hero_height,
+        play(),
+        toggle_hero_library(featured.name.clone()),
+        open_details(featured),
+    ))
+    .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::Route;
+    use rune::{Env, Runtime};
+
+    fn home_frame(s: &App, cx: &mut Cx<App>) -> El {
+        view(s, cx)
+    }
+
+    fn press(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn home_renders_and_hero_actions_work() {
+        let mut rt = Runtime::new(
+            App::placeholder(),
+            home_frame,
+            (1440.0, 920.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        press(&mut rt, "Add to library");
+        assert!(rt.state.home.hero_in_library);
+        assert!(!rt.state.toasts.is_empty());
+        press(&mut rt, "hero-info");
+        assert!(matches!(rt.state.route, Route::Details { .. }));
+        press(&mut rt, "hero-play");
+        assert_eq!(rt.state.route, Route::Player);
+    }
 }

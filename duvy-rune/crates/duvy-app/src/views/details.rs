@@ -12,20 +12,25 @@ use duvy_core::streams::StreamOption;
 use rune::tok::motion;
 use rune::{Color, Cx, El, TextStyle, Tx, col, el, row, text};
 
-use crate::components::media::{poster_card, rail};
+use crate::components::art;
+use crate::components::media::rail;
 use crate::components::stream_drawer;
-use crate::components::ui::{ButtonKind, IconName, button, icon, pill};
+use crate::components::ui::{ButtonKind, IconName, button, icon};
 use crate::route::Route;
 use crate::state::{App, ToastTone};
 use crate::theme::{PAGE_MAX, PILL, RADIUS, RADIUS_SM, Theme};
 
 const PAD: f32 = 48.0;
+const HERO_H: f32 = 640.0;
+const EPISODE_W: f32 = 360.0;
+const EPISODE_H: f32 = EPISODE_W * 256.0 / 420.0;
 
 /// A face in the cast rail; `person` is a `Route::Person` id.
 pub struct CastMember {
     pub name: String,
     pub role: String,
     pub person: String,
+    pub photo: Option<String>,
 }
 
 pub struct Episode {
@@ -35,11 +40,13 @@ pub struct Episode {
     pub overview: String,
     /// Playback position, 0.0..=1.0.
     pub progress: f32,
+    pub still: Option<String>,
 }
 
 pub struct Season {
     pub number: u32,
     pub episodes: Vec<Episode>,
+    pub poster: Option<String>,
 }
 
 pub struct SimilarTitle {
@@ -47,6 +54,7 @@ pub struct SimilarTitle {
     pub name: String,
     pub kind: String,
     pub year: String,
+    pub poster: Option<String>,
 }
 
 /// What the next source lookup is for: a movie, or one episode.
@@ -62,6 +70,7 @@ pub struct DetailsState {
     pub year: String,
     pub runtime: String,
     pub rating: String,
+    pub status: String,
     pub genres: Vec<String>,
     pub synopsis: String,
     pub in_library: bool,
@@ -78,6 +87,7 @@ pub struct DetailsState {
     pub imdb_id: Option<String>,
     pub poster: Option<String>,
     pub background: Option<String>,
+    pub logo: Option<String>,
     /// The episode the next source lookup is for.
     pub pending: Option<EpisodePick>,
     pub job: Option<Job<MetaDetails>>,
@@ -126,6 +136,7 @@ impl DetailsState {
         self.year = meta.year.clone().unwrap_or_default();
         self.runtime = meta.runtime.clone().unwrap_or_default();
         self.rating = meta.rating.clone().unwrap_or_default();
+        self.status = meta.status.clone().unwrap_or_default();
         self.genres = meta.genres.clone();
         self.synopsis = meta.description.clone().unwrap_or_default();
         self.meta_id = meta.id.clone();
@@ -133,6 +144,7 @@ impl DetailsState {
         self.imdb_id = meta.imdb_id.clone();
         self.poster = meta.poster.clone();
         self.background = meta.background.clone();
+        self.logo = meta.logo.clone();
         self.cast = meta
             .cast
             .iter()
@@ -147,6 +159,7 @@ impl DetailsState {
                     .person_id
                     .map(|id| id.to_string())
                     .unwrap_or_default(),
+                photo: member.photo.clone(),
             })
             .collect();
         self.seasons = seasons_from(&meta.videos);
@@ -157,8 +170,19 @@ impl DetailsState {
                 .map(|season| Season {
                     number: season.number.max(0) as u32,
                     episodes: Vec::new(),
+                    poster: season.poster.clone(),
                 })
                 .collect();
+        }
+        // Season art lands on the season it was fetched for.
+        for season in &mut self.seasons {
+            if let Some(summary) = meta
+                .seasons
+                .iter()
+                .find(|summary| summary.number.max(0) as u32 == season.number)
+            {
+                season.poster = summary.poster.clone();
+            }
         }
         if !self
             .seasons
@@ -186,6 +210,7 @@ impl DetailsState {
                     .filter(|info| info.chars().count() >= 4)
                     .map(|info| info.chars().take(4).collect())
                     .unwrap_or_default(),
+                poster: item.poster.clone(),
             })
             .collect();
     }
@@ -203,6 +228,7 @@ fn seasons_from(videos: &[Video]) -> Vec<Season> {
             seasons.push(Season {
                 number: season,
                 episodes: Vec::new(),
+                poster: None,
             });
         }
         let entry = seasons
@@ -218,6 +244,7 @@ fn seasons_from(videos: &[Video]) -> Vec<Season> {
                 .unwrap_or_else(|| format!("Episode {number}")),
             overview: video.overview.clone().unwrap_or_default(),
             progress: 0.0,
+            still: video.thumbnail.clone(),
         });
     }
     seasons.sort_by_key(|season| season.number);
@@ -234,11 +261,12 @@ impl Default for DetailsState {
             year: "2024".into(),
             runtime: "48 min".into(),
             rating: "8.1".into(),
+            status: "Returning Series".into(),
             genres: vec!["Mystery".into(), "Drama".into(), "Sci-Fi".into()],
             synopsis: "A shipping container washes ashore on the quiet coast of Glass Harbor, carrying a decade-old recording of a voice its residents thought they had buried. Detective Mara Voss follows the tape inland, where every clue points at the people who hired her.".into(),
             in_library: false,
             watched: false,
-            actions_open: true,
+            actions_open: false,
             season: 1,
             marked: vec![(1, 1), (1, 2)],
             cast: vec![
@@ -252,6 +280,7 @@ impl Default for DetailsState {
             seasons: vec![
                 Season {
                     number: 1,
+                    poster: None,
                     episodes: vec![
                         sample_episode(1, 1, "Low Tide", "A container with no manifest opens a case everyone in town wants closed.", 0.0),
                         sample_episode(1, 2, "The Long Pier", "Mara traces the recording to a shuttered cannery on the north pier.", 0.0),
@@ -263,6 +292,7 @@ impl Default for DetailsState {
                 },
                 Season {
                     number: 2,
+                    poster: None,
                     episodes: vec![
                         sample_episode(2, 1, "Driftwood", "Six months later, a second container arrives with Mara's name on it.", 0.18),
                         sample_episode(2, 2, "Dead Reckoning", "The coast guard finds a boat that has been circling for weeks.", 0.0),
@@ -284,6 +314,7 @@ impl Default for DetailsState {
             imdb_id: None,
             poster: None,
             background: None,
+            logo: None,
             pending: None,
             job: None,
             streams_job: None,
@@ -297,6 +328,7 @@ fn cast_member(name: &str, role: &str, person: &str) -> CastMember {
         name: name.into(),
         role: role.into(),
         person: person.into(),
+        photo: None,
     }
 }
 
@@ -307,6 +339,7 @@ fn sample_episode(season: u32, number: u32, title: &str, overview: &str, progres
         title: title.into(),
         overview: overview.into(),
         progress,
+        still: None,
     }
 }
 
@@ -316,6 +349,7 @@ fn similar_title(id: &str, name: &str, kind: &str, year: &str) -> SimilarTitle {
         name: name.into(),
         kind: kind.into(),
         year: year.into(),
+        poster: None,
     }
 }
 
@@ -329,7 +363,9 @@ pub fn view(s: &App, _cx: &mut Cx<App>, id: &str, kind: &str) -> El {
     if is_series && !s.details.seasons.is_empty() {
         page = page.child(episodes_section(s, id, kind));
     }
-    page = page.child(cast_section(s));
+    if !s.details.cast.is_empty() {
+        page = page.child(cast_section(s));
+    }
     if !s.details.similar.is_empty() {
         page = page.child(similar_section(s));
     }
@@ -594,13 +630,79 @@ fn hero(s: &App, is_series: bool, id: &str, kind: &str) -> El {
         },
     ));
 
+    let title = match d.logo.as_deref() {
+        Some(logo) => art::img(t, Some(logo), 280.0, 84.0, 0.0),
+        None => text(d.name.as_str())
+            .font(TextStyle::new(52.0, 700.0).tracking(-1.4))
+            .color(t.text)
+            .max_w(760.0)
+            .max_lines(2),
+    };
+
+    let mut meta_items: Vec<El> = vec![
+        text(if is_series { "Series" } else { "Movie" })
+            .font(TextStyle::new(13.5, 600.0))
+            .color(t.text),
+    ];
+    if !d.year.is_empty() {
+        meta_items.push(plain_meta(t, &d.year));
+    }
+    if !d.runtime.is_empty() {
+        meta_items.push(plain_meta(t, &d.runtime));
+    }
+    if !d.rating.is_empty() {
+        meta_items.push(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(d.rating.as_str())
+                        .font(TextStyle::new(13.5, 400.0))
+                        .color(t.accent),
+                )
+                .child(imdb_mark(t)),
+        );
+    }
+    if !d.status.is_empty() {
+        meta_items.push(plain_meta(t, &d.status));
+    }
+    for genre in d.genres.iter().take(3) {
+        meta_items.push(plain_meta(t, genre));
+    }
+
     col()
         .key("detail-hero")
         .w_full()
-        .h(640.0)
+        .h(HERO_H)
         .justify_end()
         .fill(t.bg)
-        .gradient(t.surface_2, t.bg)
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .child(art::backdrop(t, d.background.as_deref())),
+        )
+        .child(el().absolute(0.0, 0.0).w_full().h_full().linear_gradient(
+            0.0,
+            [
+                (0.0, t.bg),
+                (0.14, Color::BLACK.alpha(0.97)),
+                (0.30, Color::BLACK.alpha(0.90)),
+                (0.46, Color::BLACK.alpha(0.72)),
+                (0.62, Color::BLACK.alpha(0.42)),
+                (0.80, Color::BLACK.alpha(0.14)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        ))
+        .child(el().absolute(0.0, 0.0).w_full().h_full().linear_gradient(
+            90.0,
+            [
+                (0.0, Color::BLACK.alpha(0.52)),
+                (0.42, Color::BLACK.alpha(0.22)),
+                (0.72, Color::TRANSPARENT),
+                (1.0, Color::TRANSPARENT),
+            ],
+        ))
         .child(band(
             row()
                 .w_full()
@@ -608,43 +710,14 @@ fn hero(s: &App, is_series: bool, id: &str, kind: &str) -> El {
                 .padding(PAD)
                 .gap(36.0)
                 .items_end()
-                .child(poster(t, &d.name, 200.0, 300.0))
+                .child(poster_tile(t, &d.name, d.poster.as_deref(), 200.0, 300.0))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(14.0)
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(8.0)
-                                .child(pill(
-                                    t,
-                                    if is_series { "Series" } else { "Movie" },
-                                    ToastTone::Info,
-                                ))
-                                .child(pill(t, &d.year, ToastTone::Info))
-                                .child(pill(t, &d.runtime, ToastTone::Info))
-                                .child(rating_pill(t, &d.rating)),
-                        )
-                        .child(
-                            text(d.name.as_str())
-                                .font(TextStyle::new(52.0, 700.0).tracking(-1.4))
-                                .color(t.text)
-                                .max_w(760.0)
-                                .max_lines(2),
-                        )
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .gap(14.0)
-                                .children(d.genres.iter().map(|genre| {
-                                    text(genre.as_str())
-                                        .font(TextStyle::new(13.5, 500.0))
-                                        .color(t.muted)
-                                })),
-                        )
+                        .child(meta_line(t, meta_items))
+                        .child(title)
                         .child(
                             text(d.synopsis.as_str())
                                 .font(TextStyle::new(14.5, 400.0).lh(24.0))
@@ -657,22 +730,37 @@ fn hero(s: &App, is_series: bool, id: &str, kind: &str) -> El {
         ))
 }
 
-fn rating_pill(t: Theme, score: &str) -> El {
-    el().radius(PILL)
-        .padding(4.0)
-        .px(10.0)
-        .items_center()
-        .gap(5.0)
-        .fill(t.accent.alpha(0.12))
-        .child(
-            text(score)
-                .font(TextStyle::new(12.0, 600.0))
-                .color(t.accent),
-        )
+fn plain_meta(t: Theme, value: &str) -> El {
+    text(value).font(TextStyle::new(13.5, 400.0)).color(t.muted)
+}
+
+fn meta_line(t: Theme, items: Vec<El>) -> El {
+    let mut line = row().flex_wrap().items_center();
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            line = line.child(
+                text("·")
+                    .font(TextStyle::new(13.5, 400.0))
+                    .color(t.text.alpha(0.30))
+                    .mx(10.0),
+            );
+        }
+        line = line.child(item);
+    }
+    line
+}
+
+fn imdb_mark(t: Theme) -> El {
+    el().h(12.0)
+        .padding(2.0)
+        .px(4.0)
+        .radius(3.0)
+        .center()
+        .fill(t.warn)
         .child(
             text("IMDb")
-                .font(TextStyle::new(11.0, 700.0))
-                .color(t.accent),
+                .font(TextStyle::new(9.0, 800.0))
+                .color(Color::BLACK),
         )
 }
 
@@ -683,14 +771,19 @@ fn round_action(
     label: &str,
     on_press: impl Fn(&mut App) + 'static,
 ) -> El {
-    let ink = if active { t.bg } else { t.text };
+    let ink = if active {
+        t.accent_ink
+    } else {
+        t.text.alpha(0.9)
+    };
     el().key(label.to_string())
         .size(44.0, 44.0)
         .radius(22.0)
         .center()
         .fill(if active { t.text } else { t.text.alpha(0.10) })
+        .border(1.0, if active { Color::TRANSPARENT } else { t.line })
         .hover_fill(if active {
-            t.text.alpha(0.85)
+            t.text.alpha(0.82)
         } else {
             t.text.alpha(0.16)
         })
@@ -704,6 +797,11 @@ fn round_action(
 fn episodes_section(s: &App, id: &str, kind: &str) -> El {
     let t = s.theme;
     let episodes = s.details.season_episodes();
+    let has_art = s
+        .details
+        .seasons
+        .iter()
+        .any(|season| season.poster.is_some());
     band(
         page_column()
             .gap(14.0)
@@ -716,11 +814,12 @@ fn episodes_section(s: &App, id: &str, kind: &str) -> El {
                     .gap(12.0)
                     .child(
                         text("Episodes")
-                            .font(TextStyle::new(22.0, 600.0))
+                            .font(TextStyle::new(22.0, 700.0).tracking(-0.4))
                             .color(t.text),
                     )
-                    .child(season_tabs(s)),
+                    .child(if has_art { el().w(0.0) } else { season_tabs(s) }),
             )
+            .child(if has_art { season_rail(s) } else { el().h(0.0) })
             .child(
                 row().w_full().gap(16.0).padding(4.0).scroll_x().children(
                     episodes
@@ -751,11 +850,68 @@ fn season_tabs(s: &App) -> El {
                 .border(1.0, if active { t.line_strong } else { t.line })
                 .hover_fill(t.text.alpha(0.10))
                 .motion(motion::SNAPPY)
+                .role("button")
+                .label(format!("Season {number}"))
                 .on_press(move |s: &mut App| s.details.season = number)
                 .child(
                     text(format!("Season {number}"))
-                        .font(TextStyle::new(13.0, if active { 600.0 } else { 400.0 }))
+                        .font(TextStyle::new(12.5, 600.0))
                         .color(if active { t.text } else { t.muted }),
+                )
+        }))
+}
+
+fn season_rail(s: &App) -> El {
+    let t = s.theme;
+    row()
+        .w_full()
+        .gap(12.0)
+        .mb(18.0)
+        .scroll_x()
+        .children(s.details.seasons.iter().map(|season| {
+            let active = s.details.season == season.number;
+            let number = season.number;
+            col()
+                .key(format!("season-art-{number}"))
+                .w(118.0)
+                .gap(7.0)
+                .role("button")
+                .label(format!("Season {number}"))
+                .on_press(move |s: &mut App| s.details.season = number)
+                .child(
+                    el().w(118.0)
+                        .h(177.0)
+                        .radius(RADIUS_SM)
+                        .clip_rounded(RADIUS_SM)
+                        .fill(t.surface_2)
+                        .outline(
+                            if active { 2.0 } else { 1.0 },
+                            -1.0,
+                            if active { t.accent } else { t.line },
+                        )
+                        .center()
+                        .child(
+                            text(if number == 0 {
+                                "S".to_string()
+                            } else {
+                                number.to_string()
+                            })
+                            .font(TextStyle::new(26.0, 600.0))
+                            .color(t.faint),
+                        )
+                        .child(
+                            art::img(t, season.poster.as_deref(), 118.0, 177.0, RADIUS_SM)
+                                .absolute(0.0, 0.0),
+                        ),
+                )
+                .child(
+                    text(if number == 0 {
+                        "Specials".to_string()
+                    } else {
+                        format!("Season {number}")
+                    })
+                    .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active { t.text } else { t.faint }),
                 )
         }))
 }
@@ -779,12 +935,11 @@ fn episode_card(s: &App, episode: &Episode, id: &str, kind: &str) -> El {
     };
 
     el().key(format!("episode-{season}-{number}"))
-        .w(340.0)
-        .h(208.0)
+        .w(EPISODE_W)
+        .h(EPISODE_H)
         .radius(RADIUS_SM)
         .clip_rounded(RADIUS_SM)
         .fill(t.surface_2)
-        .gradient(t.text.alpha(0.08), t.surface_2)
         .child(
             el().absolute(0.0, 0.0).w_full().h_full().center().child(
                 text(format!("{number:02}"))
@@ -793,10 +948,14 @@ fn episode_card(s: &App, episode: &Episode, id: &str, kind: &str) -> El {
             ),
         )
         .child(
+            art::img(t, episode.still.as_deref(), EPISODE_W, EPISODE_H, RADIUS_SM)
+                .absolute(0.0, 0.0),
+        )
+        .child(
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .gradient(Color::TRANSPARENT, Color::BLACK.alpha(0.82)),
+                .gradient(Color::TRANSPARENT, Color::BLACK.alpha(0.88)),
         )
         .child(
             col()
@@ -835,7 +994,7 @@ fn episode_card(s: &App, episode: &Episode, id: &str, kind: &str) -> El {
                     text(episode.title.as_str())
                         .font(TextStyle::new(16.0, 700.0))
                         .color(t.text)
-                        .max_lines(1),
+                        .max_lines(2),
                 )
                 .child(
                     text(episode.overview.as_str())
@@ -863,7 +1022,14 @@ fn episode_card(s: &App, episode: &Episode, id: &str, kind: &str) -> El {
                 } else {
                     Color::BLACK.alpha(0.46)
                 })
-                .border(1.0, t.text.alpha(0.26))
+                .border(
+                    1.0,
+                    if marked {
+                        Color::TRANSPARENT
+                    } else {
+                        t.text.alpha(0.26)
+                    },
+                )
                 .hover_fill(if marked {
                     t.accent.alpha(0.9)
                 } else {
@@ -908,20 +1074,29 @@ fn toggle_episode(s: &mut App, season: u32, number: u32) {
 
 fn cast_section(s: &App) -> El {
     let t = s.theme;
-    band(page_column().child(rail(
-        t,
-        "Cast",
-        None,
-        s.details.cast.iter().map(|member| cast_card(s, member)),
-    )))
+    band(
+        page_column()
+            .gap(16.0)
+            .child(
+                text("Cast")
+                    .font(TextStyle::new(21.0, 700.0).tracking(-0.4))
+                    .color(t.text),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(18.0)
+                    .scroll_x()
+                    .children(s.details.cast.iter().map(|member| cast_card(s, member))),
+            ),
+    )
 }
 
 fn cast_card(s: &App, member: &CastMember) -> El {
     let t = s.theme;
     let name = member.name.as_str();
     let role = member.role.as_str();
-    let mut card = col()
-        .key(name.to_string())
+    let face = col()
         .w(112.0)
         .items_center()
         .gap(8.0)
@@ -930,37 +1105,40 @@ fn cast_card(s: &App, member: &CastMember) -> El {
                 .radius(50.0)
                 .clip_rounded(50.0)
                 .fill(t.surface_2)
-                .border(1.0, t.line)
-                .hover_fill(t.surface)
-                .motion(motion::SNAPPY)
+                .outline(1.0, -1.0, t.line)
                 .center()
                 .child(
                     text(letter(name))
                         .font(TextStyle::new(28.0, 600.0))
                         .color(t.faint),
-                ),
+                )
+                .child(art::img(t, member.photo.as_deref(), 100.0, 100.0, 50.0).absolute(0.0, 0.0)),
         )
         .child(
             text(name)
                 .font(TextStyle::new(14.0, 500.0))
                 .color(t.text)
-                .max_lines(1),
+                .max_lines(1)
+                .truncate(),
         )
         .child(
             text(role)
                 .font(TextStyle::new(12.5, 400.0))
                 .color(t.faint)
-                .max_lines(1),
+                .max_lines(1)
+                .truncate(),
         );
     // A face without a person id has nowhere to go.
-    if !member.person.is_empty() {
+    if member.person.is_empty() {
+        face
+    } else {
         let person = member.person.clone();
-        card = card
+        let label = format!("{name}, {role}");
+        face.key(name.to_string())
             .role("button")
-            .label(format!("{name}, {role}"))
-            .on_press(move |s: &mut App| s.navigate(Route::Person { id: person.clone() }));
+            .label(label)
+            .on_press(move |s: &mut App| s.navigate(Route::Person { id: person.clone() }))
     }
-    card
 }
 
 fn similar_section(s: &App) -> El {
@@ -982,24 +1160,77 @@ fn similar_section(s: &App) -> El {
                     "Movie"
                 }
             );
-            poster_card(t, &item.name, &sub, None, false, move |s: &mut App| {
-                s.navigate(Route::Details {
-                    id: id.clone(),
-                    kind: kind.clone(),
-                    preview: None,
-                });
-            })
+            poster_art_card(
+                t,
+                &item.name,
+                &sub,
+                item.poster.as_deref(),
+                move |s: &mut App| {
+                    s.navigate(Route::Details {
+                        id: id.clone(),
+                        kind: kind.clone(),
+                        preview: None,
+                    });
+                },
+            )
         }),
     )))
 }
 
-fn poster(t: Theme, name: &str, w: f32, h: f32) -> El {
+/// A 2:3 poster with real artwork and a caption, matching `.poster-card`.
+fn poster_art_card(
+    t: Theme,
+    name: &str,
+    sub: &str,
+    poster: Option<&str>,
+    on_press: impl Fn(&mut App) + 'static,
+) -> El {
+    let (w, h) = (200.0, 300.0);
+    col()
+        .w(w)
+        .gap(9.0)
+        .child(
+            el().key(name.to_string())
+                .w(w)
+                .h(h)
+                .radius(RADIUS)
+                .clip_rounded(RADIUS)
+                .fill(t.text.alpha(0.05))
+                .hover_fill(t.text.alpha(0.09))
+                .motion(motion::SNAPPY)
+                .role("button")
+                .label(name)
+                .on_press(move |s: &mut App| on_press(s))
+                .center()
+                .child(
+                    text(initials(name))
+                        .font(TextStyle::new(34.0, 600.0))
+                        .color(t.muted),
+                )
+                .child(art::img(t, poster, w, h, RADIUS).absolute(0.0, 0.0)),
+        )
+        .child(
+            text(name.to_string())
+                .font(TextStyle::new(15.0, 600.0))
+                .color(t.text)
+                .max_lines(1)
+                .truncate(),
+        )
+        .child(
+            text(sub.to_string())
+                .font(TextStyle::new(13.0, 400.0))
+                .color(t.faint)
+                .max_lines(1)
+                .truncate(),
+        )
+}
+
+fn poster_tile(t: Theme, name: &str, poster: Option<&str>, w: f32, h: f32) -> El {
     el().w(w)
         .h(h)
         .radius(RADIUS)
         .clip_rounded(RADIUS)
         .fill(t.surface_2)
-        .gradient(t.text.alpha(0.12), t.surface_2)
         .border(1.0, t.line)
         .center()
         .child(
@@ -1007,6 +1238,7 @@ fn poster(t: Theme, name: &str, w: f32, h: f32) -> El {
                 .font(TextStyle::new(w * 0.18, 600.0))
                 .color(t.muted),
         )
+        .child(art::img(t, poster, w, h, RADIUS).absolute(0.0, 0.0))
 }
 
 fn initials(name: &str) -> String {
@@ -1054,6 +1286,8 @@ mod tests {
         assert_eq!(rt.state.details.season, 1);
         press(&mut rt, "season-2");
         assert_eq!(rt.state.details.season, 2);
+        press(&mut rt, "Show actions");
+        assert!(rt.state.details.actions_open);
         press(&mut rt, "Add to library");
         assert!(rt.state.details.in_library);
         assert!(!rt.state.toasts.is_empty());

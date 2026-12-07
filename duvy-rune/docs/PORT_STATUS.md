@@ -23,14 +23,18 @@ reference until the rewrite reaches parity.
 - `duvy-app` opens `duvy-core` at launch (settings, accent, onboarding state,
   event bus) and keeps its data in `%APPDATA%\app.duvy.desktop.dev` for debug builds.
 
+## Screens
+
+Every screen matches the original Tauri layout: same tokens, type scale,
+spacing and composition, with real artwork loaded from the addons.
+
 ## In progress
 
-- Wiring each view to live `duvy-core` data through per-view `poll` functions.
+- Subtitle track management and the full player panel set (audio tracks,
+  chapters) where Rune's player exposes them.
 
 ## Not yet
 
-- Addon artwork loading into posters (the artwork cache exists; the views use
-  tonal placeholders until real image bytes arrive).
 - Subtitle track management and the full player panel set (audio, subtitle
   styling, chapters, keyboard sheet).
 - Update checks (the Tauri updater is intentionally dropped; the Rune app owns

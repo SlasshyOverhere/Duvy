@@ -11,11 +11,12 @@ use duvy_core::models::PersonDetails;
 use rune::tok::motion;
 use rune::{Cx, El, TextStyle, Tx, col, el, row, text};
 
-use crate::components::media::{poster_card, rail};
+use crate::components::art;
+use crate::components::media::rail;
 use crate::components::ui::{IconName, empty, icon};
 use crate::route::Route;
 use crate::state::App;
-use crate::theme::{PAGE_MAX, RADIUS_SM, Theme};
+use crate::theme::{PAGE_MAX, RADIUS, RADIUS_SM, Theme};
 
 const PAD: f32 = 48.0;
 
@@ -25,6 +26,7 @@ pub struct Credit {
     pub name: String,
     pub kind: String,
     pub year: String,
+    pub poster: Option<String>,
 }
 
 #[derive(Clone)]
@@ -39,6 +41,7 @@ pub struct PersonProfile {
     pub credits: u32,
     pub since: String,
     pub biography: String,
+    pub photo: Option<String>,
     pub popular: Vec<Credit>,
     pub latest: Vec<Credit>,
     pub upcoming: Vec<Credit>,
@@ -113,6 +116,7 @@ impl PersonProfile {
             credits: person.credits as u32,
             since: person.since.clone().unwrap_or_default(),
             biography: person.biography.clone().unwrap_or_default(),
+            photo: person.photo.clone(),
             popular: credits(&person.popular),
             latest: credits(&person.latest),
             upcoming: credits(&person.upcoming),
@@ -133,6 +137,7 @@ fn credits(items: &[MetaPreview]) -> Vec<Credit> {
                 .filter(|info| info.chars().count() >= 4)
                 .map(|info| info.chars().take(4).collect())
                 .unwrap_or_default(),
+            poster: item.poster.clone(),
         })
         .collect()
 }
@@ -265,6 +270,7 @@ fn profile(
         credits,
         since: since.into(),
         biography: biography.into(),
+        photo: None,
         popular: vec![
             credit("glass-harbor", "Glass Harbor", "series", "2024"),
             credit("the-long-pier", "The Long Pier", "movie", "2022"),
@@ -290,6 +296,7 @@ fn credit(id: &str, name: &str, kind: &str, year: &str) -> Credit {
         name: name.into(),
         kind: kind.into(),
         year: year.into(),
+        poster: None,
     }
 }
 
@@ -327,6 +334,8 @@ fn back_button(t: Theme) -> El {
         .items_center()
         .hover_fill(t.text.alpha(0.06))
         .motion(motion::SNAPPY)
+        .role("button")
+        .label("Back")
         .on_press(|s: &mut App| s.go_back())
         .child(icon(IconName::Back, 16.0).color(t.muted))
         .child(
@@ -337,12 +346,14 @@ fn back_button(t: Theme) -> El {
 }
 
 fn sidebar(t: Theme, person: &PersonProfile) -> El {
-    let born = match &person.died {
-        Some(died) => format!("{} · died {}", person.born, died),
-        None if !person.born.is_empty() && person.age > 0 => {
-            format!("{} · {} years", person.born, person.age)
+    let born = match (&person.died, person.age) {
+        (Some(died), age) if !person.born.is_empty() => {
+            format!("{} · died {} · {} years", person.born, died, age)
         }
-        None => person.born.clone(),
+        (None, age) if !person.born.is_empty() && age > 0 => {
+            format!("{} · {} years", person.born, age)
+        }
+        _ => person.born.clone(),
     };
     let credits = if person.since.is_empty() {
         format!("{} titles", person.credits)
@@ -359,13 +370,14 @@ fn sidebar(t: Theme, person: &PersonProfile) -> El {
                 .radius(95.0)
                 .clip_rounded(95.0)
                 .fill(t.surface_2)
-                .border(1.0, t.line)
+                .outline(1.0, -1.0, t.line)
                 .center()
                 .child(
                     text(letter(&person.name))
                         .font(TextStyle::new(48.0, 600.0))
                         .color(t.faint),
-                ),
+                )
+                .child(art::img(t, person.photo.as_deref(), 190.0, 190.0, 95.0).absolute(0.0, 0.0)),
         )
         .child(
             text(person.name.as_str())
@@ -475,13 +487,75 @@ fn credit_card(t: Theme, credit: &Credit) -> El {
             "Movie"
         }
     );
-    poster_card(t, &credit.name, &sub, None, false, move |s: &mut App| {
-        s.navigate(Route::Details {
-            id: id.clone(),
-            kind: kind.clone(),
-            preview: None,
-        });
-    })
+    poster_art_card(
+        t,
+        &credit.name,
+        &sub,
+        credit.poster.as_deref(),
+        move |s: &mut App| {
+            s.navigate(Route::Details {
+                id: id.clone(),
+                kind: kind.clone(),
+                preview: None,
+            });
+        },
+    )
+}
+
+/// A 2:3 poster with real artwork and a caption, matching `.poster-card`.
+fn poster_art_card(
+    t: Theme,
+    name: &str,
+    sub: &str,
+    poster: Option<&str>,
+    on_press: impl Fn(&mut App) + 'static,
+) -> El {
+    let (w, h) = (200.0, 300.0);
+    col()
+        .w(w)
+        .gap(9.0)
+        .child(
+            el().key(name.to_string())
+                .w(w)
+                .h(h)
+                .radius(RADIUS)
+                .clip_rounded(RADIUS)
+                .fill(t.text.alpha(0.05))
+                .hover_fill(t.text.alpha(0.09))
+                .motion(motion::SNAPPY)
+                .role("button")
+                .label(name)
+                .on_press(move |s: &mut App| on_press(s))
+                .center()
+                .child(
+                    text(initial(name))
+                        .font(TextStyle::new(34.0, 600.0))
+                        .color(t.muted),
+                )
+                .child(art::img(t, poster, w, h, RADIUS).absolute(0.0, 0.0)),
+        )
+        .child(
+            text(name.to_string())
+                .font(TextStyle::new(15.0, 600.0))
+                .color(t.text)
+                .max_lines(1)
+                .truncate(),
+        )
+        .child(
+            text(sub.to_string())
+                .font(TextStyle::new(13.0, 400.0))
+                .color(t.faint)
+                .max_lines(1)
+                .truncate(),
+        )
+}
+
+fn initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string()
 }
 
 fn letter(name: &str) -> String {

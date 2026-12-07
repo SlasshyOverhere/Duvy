@@ -3,14 +3,15 @@
 use std::time::Duration;
 
 use duvy_core::Job;
-use duvy_core::db::WatchedItem;
+use duvy_core::db::{ProgressItem, WatchedItem};
 use rune::tok::motion;
 use rune::{Cx, El, TextStyle, Tx, col, el, row, text};
 
+use crate::components::art;
 use crate::components::ui::{ButtonKind, IconName, button, empty, icon};
 use crate::route::Route;
 use crate::state::{App, ToastTone};
-use crate::theme::{PILL, RADIUS, RADIUS_SM, Theme};
+use crate::theme::{NAV_H, PILL, RADIUS, RADIUS_SM, Theme};
 
 struct Entry {
     key: String,
@@ -19,6 +20,8 @@ struct Entry {
     episode: Option<String>,
     day: String,
     time: String,
+    poster: Option<String>,
+    background: Option<String>,
     position: u32,
     duration: u32,
 }
@@ -58,6 +61,8 @@ fn seed_entry(
         episode: episode.map(Into::into),
         day: day.into(),
         time: time.into(),
+        poster: None,
+        background: None,
         position,
         duration,
     }
@@ -181,22 +186,37 @@ fn day_label(at: i64, now: i64) -> String {
     }
 }
 
-fn from_core(item: &WatchedItem, now: i64) -> Entry {
+fn from_core(item: &WatchedItem, progress: Option<&ProgressItem>, now: i64) -> Entry {
     let at = item.watched_at / 1000;
+    let episode = match (item.season, item.episode) {
+        (Some(season), Some(episode)) => {
+            let code = format!("S{season} · E{episode}");
+            match progress
+                .and_then(|entry| entry.episode_title.clone())
+                .filter(|title| !title.is_empty())
+            {
+                Some(title) => Some(format!("{code} · {title}")),
+                None => Some(code),
+            }
+        }
+        (Some(season), None) => Some(format!("S{season}")),
+        _ => None,
+    };
     Entry {
         key: item.key.clone(),
         meta_id: item.meta_id.clone(),
         name: item.name.clone(),
-        episode: match (item.season, item.episode) {
-            (Some(season), Some(episode)) => Some(format!("S{season} · E{episode}")),
-            (Some(season), None) => Some(format!("S{season}")),
-            _ => None,
-        },
+        episode,
         day: day_label(at, now),
         time: String::new(),
-        // A watched row is finished; no stored playhead is needed.
-        position: 0,
-        duration: 0,
+        poster: item.poster.clone(),
+        background: item.background.clone(),
+        position: progress
+            .map(|entry| entry.position.max(0.0).round() as u32)
+            .unwrap_or(0),
+        duration: progress
+            .map(|entry| entry.duration.max(0.0).round() as u32)
+            .unwrap_or(0),
     }
 }
 
@@ -224,13 +244,30 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         }
     }
     if !s.watched.loaded && s.core.is_some() {
-        let listed = s.core.as_ref().map(|core| core.watched_list());
+        let listed = s
+            .core
+            .as_ref()
+            .map(|core| (core.watched_list(), core.progress_list()));
         match listed {
-            Some(Ok(items)) => {
+            Some((Ok(items), progress)) => {
+                let progress = progress.unwrap_or_default();
                 let now = now_secs();
-                s.watched.entries = items.iter().map(|item| from_core(item, now)).collect();
+                s.watched.entries = items
+                    .iter()
+                    .map(|item| {
+                        // The exact episode first, then the title's newest row.
+                        let entry =
+                            progress
+                                .iter()
+                                .find(|entry| entry.key == item.key)
+                                .or_else(|| {
+                                    progress.iter().find(|entry| entry.meta_id == item.meta_id)
+                                });
+                        from_core(item, entry, now)
+                    })
+                    .collect();
             }
-            Some(Err(error)) => {
+            Some((Err(error), _)) => {
                 s.toast(ToastTone::Error, format!("History could not load: {error}"))
             }
             None => {}
@@ -248,11 +285,11 @@ fn tab(t: Theme, label: &str, active: bool, target: Route) -> El {
         .px(22.0)
         .radius(PILL)
         .fill(if active {
-            t.text.alpha(0.10)
+            t.text.alpha(0.12)
         } else {
             rune::Color::TRANSPARENT
         })
-        .hover_fill(t.text.alpha(0.07))
+        .hover_fill(t.text.alpha(0.06))
         .motion(motion::SNAPPY)
         .role("tab")
         .label(label.to_string())
@@ -273,8 +310,8 @@ fn tabs(t: Theme) -> El {
         .radius(PILL)
         .padding(4.0)
         .gap(4.0)
-        .fill(t.surface)
-        .border(1.0, t.line)
+        .fill(t.text.alpha(0.04))
+        .border(1.0, t.text.alpha(0.08))
         .child(tab(t, "Library", false, Route::Library))
         .child(tab(t, "Watched", true, Route::Watched))
 }
@@ -295,16 +332,16 @@ fn header(s: &App) -> El {
         .gap(24.0)
         .child(
             col()
-                .gap(8.0)
                 .items_start()
-                .child(tabs(t))
+                .child(tabs(t).mb(16.0))
                 .child(
                     text("Finished, not forgotten")
-                        .font(TextStyle::new(30.0, 700.0))
+                        .font(TextStyle::new(48.0, 700.0))
                         .color(t.text),
                 )
                 .child(
                     text(status)
+                        .mt(8.0)
                         .font(TextStyle::new(13.0, 400.0))
                         .color(t.faint),
                 ),
@@ -320,10 +357,11 @@ fn length(seconds: u32) -> String {
     }
 }
 
-fn still(t: Theme, seed: &str) -> El {
+fn still(t: Theme, seed: &str, url: Option<&str>) -> El {
+    let (w, h) = (112.0, 63.0);
     let lift = 0.045 + (seed.len() % 4) as f32 * 0.012;
-    el().w(112.0)
-        .h(63.0)
+    el().w(w)
+        .h(h)
         .radius(RADIUS_SM)
         .clip_rounded(RADIUS_SM)
         .linear_gradient(
@@ -342,6 +380,7 @@ fn still(t: Theme, seed: &str) -> El {
             .font(TextStyle::new(18.0, 600.0))
             .color(t.faint),
         )
+        .child(art::img(t, url, w, h, RADIUS_SM).absolute(0.0, 0.0))
 }
 
 fn action(
@@ -442,29 +481,33 @@ fn entry_row(s: &App, entry: &Entry) -> El {
         .role("button")
         .label(format!("Resume {name}"))
         .on_press(|s: &mut App| resume(s))
-        .child(still(t, &name))
+        .child(still(
+            t,
+            &name,
+            entry.background.as_deref().or(entry.poster.as_deref()),
+        ))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(5.0)
-                .child(
-                    row()
-                        .gap(10.0)
-                        .items_center()
-                        .child(
-                            text(name)
-                                .font(TextStyle::new(15.0, 600.0))
-                                .color(t.text)
-                                .max_lines(1)
-                                .truncate(),
-                        )
-                        .child(
+                .child({
+                    let mut line = row().gap(10.0).items_center().child(
+                        text(name)
+                            .font(TextStyle::new(15.0, 600.0))
+                            .color(t.text)
+                            .max_lines(1)
+                            .truncate(),
+                    );
+                    if !entry.time.is_empty() {
+                        line = line.child(
                             text(entry.time.clone())
                                 .font(TextStyle::new(12.0, 400.0))
                                 .color(t.faint),
-                        ),
-                )
+                        );
+                    }
+                    line
+                })
                 .child(
                     text(meta)
                         .font(TextStyle::new(13.0, 400.0))
@@ -567,8 +610,9 @@ pub fn view(s: &App, _cx: &mut Cx<App>) -> El {
     let mut page = col()
         .key("watched-page")
         .w_full()
-        .padding(48.0)
-        .max_w(1200.0)
+        .pt(NAV_H + 40.0)
+        .px(48.0)
+        .pb(96.0)
         .gap(12.0)
         .child(header(s));
 

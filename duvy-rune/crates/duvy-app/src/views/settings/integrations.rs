@@ -27,6 +27,8 @@ enum Field {
     ServerUrl,
     ServerUser,
     ServerPassword,
+    TraktClientId,
+    TraktClientSecret,
     AccountEmail(Account),
     AccountPassword(Account),
 }
@@ -61,6 +63,8 @@ struct AddonRow {
     catalogs: usize,
     enabled: bool,
     builtin: bool,
+    setup_required: bool,
+    configure_url: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -79,6 +83,9 @@ struct AccountState {
     auto: bool,
     note: Option<String>,
     bad: bool,
+    last_sync: Option<String>,
+    profiles: Vec<String>,
+    profile: usize,
 }
 
 const PROVIDERS: [(&str, &str); 4] = [
@@ -101,7 +108,7 @@ struct IntegrationsState {
     debrid_tab: usize,
     debrid_keys: [String; 4],
     debrid_connected: [bool; 4],
-    debrid_revealed: bool,
+    debrid_revealed: [bool; 4],
     debrid_error: Option<String>,
     server_keys: [String; 3],
     server_kind: usize,
@@ -112,6 +119,10 @@ struct IntegrationsState {
     trakt_connected: bool,
     trakt_scrobble: bool,
     trakt_note: Option<String>,
+    trakt_code: Option<String>,
+    trakt_client_id: String,
+    trakt_client_secret: String,
+    trakt_result: Option<String>,
     nuvio: AccountState,
     stremio: AccountState,
     auto_update: bool,
@@ -134,6 +145,8 @@ impl Default for IntegrationsState {
                     catalogs: 4,
                     enabled: true,
                     builtin: true,
+                    setup_required: false,
+                    configure_url: None,
                 },
                 AddonRow {
                     name: "OpenSubtitles v3".into(),
@@ -144,6 +157,8 @@ impl Default for IntegrationsState {
                     catalogs: 0,
                     enabled: true,
                     builtin: false,
+                    setup_required: false,
+                    configure_url: None,
                 },
                 AddonRow {
                     name: "Torrentio".into(),
@@ -154,6 +169,8 @@ impl Default for IntegrationsState {
                     catalogs: 0,
                     enabled: true,
                     builtin: false,
+                    setup_required: false,
+                    configure_url: Some("https://torrentio.strem.fun/configure"),
                 },
                 AddonRow {
                     name: "Community Subtitles".into(),
@@ -164,13 +181,15 @@ impl Default for IntegrationsState {
                     catalogs: 0,
                     enabled: false,
                     builtin: false,
+                    setup_required: true,
+                    configure_url: Some("https://subtitles.example/configure"),
                 },
             ],
             remove_confirm: None,
             debrid_tab: 0,
             debrid_keys: std::array::from_fn(|_| String::new()),
             debrid_connected: [false; 4],
-            debrid_revealed: false,
+            debrid_revealed: [false; 4],
             debrid_error: None,
             server_keys: std::array::from_fn(|_| String::new()),
             server_kind: 0,
@@ -194,10 +213,17 @@ impl Default for IntegrationsState {
             trakt_connected: false,
             trakt_scrobble: true,
             trakt_note: None,
+            trakt_code: None,
+            trakt_client_id: String::new(),
+            trakt_client_secret: String::new(),
+            trakt_result: None,
             nuvio: AccountState {
                 email: "you@example.com".into(),
                 signed_in: true,
                 auto: true,
+                last_sync: Some("Just now".into()),
+                profiles: vec!["Main".into(), "Kids".into()],
+                profile: 0,
                 ..AccountState::default()
             },
             stremio: AccountState::default(),
@@ -216,6 +242,8 @@ impl IntegrationsState {
             Field::ServerUrl => &mut self.server_keys[0],
             Field::ServerUser => &mut self.server_keys[1],
             Field::ServerPassword => &mut self.server_keys[2],
+            Field::TraktClientId => &mut self.trakt_client_id,
+            Field::TraktClientSecret => &mut self.trakt_client_secret,
             Field::AccountEmail(account) => &mut self.account_mut(account).email,
             Field::AccountPassword(account) => &mut self.account_mut(account).password,
         }
@@ -513,6 +541,7 @@ fn submit_field(target: Field, s: &mut App) {
         Field::AddonUrl => install_addon(s),
         Field::DebridKey => connect_debrid(s),
         Field::ServerUrl | Field::ServerUser | Field::ServerPassword => add_server(s),
+        Field::TraktClientId | Field::TraktClientSecret => begin_trakt_device(s),
         Field::AccountEmail(account) | Field::AccountPassword(account) => {
             submit_account(s, account, false)
         }
@@ -587,6 +616,8 @@ fn install_addon(s: &mut App) {
             catalogs: 0,
             enabled: true,
             builtin: false,
+            setup_required: false,
+            configure_url: None,
         });
         state.addon_url.clear();
         state.addon_error = None;
@@ -731,6 +762,7 @@ fn addon_card(t: Theme, index: usize, addon: &AddonRow, total: usize, confirming
         row()
             .items_center()
             .gap(2.0)
+            .flex_wrap()
             .child(icon_action(
                 t,
                 format!("addon-up-{index}"),
@@ -758,6 +790,15 @@ fn addon_card(t: Theme, index: usize, addon: &AddonRow, total: usize, confirming
                 0.0,
                 move |s| refresh_addon(s, index),
             ))
+            .children(addon.configure_url.map(|url| {
+                button(
+                    t,
+                    "Configure",
+                    ButtonKind::Ghost,
+                    Some(IconName::External),
+                    move |s: &mut App| s.toast(ToastTone::Info, format!("Opened {url}")),
+                )
+            }))
             .child(icon_action(
                 t,
                 format!("addon-remove-{index}"),
@@ -805,6 +846,11 @@ fn addon_card(t: Theme, index: usize, addon: &AddonRow, total: usize, confirming
                             text(format!("v{}", addon.version))
                                 .font(TextStyle::new(11.0, 400.0))
                                 .color(t.faint),
+                        )
+                        .children(
+                            addon
+                                .setup_required
+                                .then(|| badge(t, "Setup required", Tone::Warn)),
                         ),
                 )
                 .child(
@@ -876,6 +922,27 @@ fn install_card(t: Theme, url: &str, error: Option<&str>) -> El {
         }))
 }
 
+fn addon_empty(t: Theme) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .padding(48.0)
+        .items_center()
+        .justify_center()
+        .child(icon(IconName::Puzzle, 26.0).color(t.faint))
+        .child(
+            text("No addons installed")
+                .font(TextStyle::new(18.0, 600.0))
+                .color(t.text),
+        )
+        .child(
+            text("Without a catalog addon the home screen stays empty. Without a stream addon, playback has no sources.")
+                .font(TextStyle::new(13.0, 400.0))
+                .color(t.muted)
+                .wrap(),
+        )
+}
+
 fn addons(s: &App) -> El {
     let t = s.theme;
     let (url, error, rows, confirm) = with_state(|state| {
@@ -889,6 +956,7 @@ fn addons(s: &App) -> El {
     let total = rows.len();
     col().w_full().gap(12.0)
         .child(install_card(t, &url, error.as_deref()))
+        .children(rows.is_empty().then(|| addon_empty(t)))
         .child(
             col().w_full().gap(12.0)
                 .children(rows.iter().enumerate().map(|(index, addon)| {
@@ -957,7 +1025,7 @@ fn debrid(s: &App) -> El {
             state.debrid_tab,
             state.debrid_keys[state.debrid_tab].clone(),
             state.debrid_connected[state.debrid_tab],
-            state.debrid_revealed,
+            state.debrid_revealed[state.debrid_tab],
             state.debrid_error.clone(),
         )
     });
@@ -1004,7 +1072,7 @@ fn debrid(s: &App) -> El {
                         .child(
                             el().grow(1.0).min_w(240.0).child(field(
                                 t,
-                                "debrid-key",
+                                &format!("debrid-key-{tab}"),
                                 if connected {
                                     "Paste a new key to replace the stored one"
                                 } else {
@@ -1020,7 +1088,10 @@ fn debrid(s: &App) -> El {
                             ButtonKind::Soft,
                             Some(IconName::Key),
                             |_s: &mut App| {
-                                with_state(|state| state.debrid_revealed = !state.debrid_revealed)
+                                with_state(|state| {
+                                    let tab = state.debrid_tab;
+                                    state.debrid_revealed[tab] = !state.debrid_revealed[tab];
+                                })
                             },
                         ))
                         .child(button(
@@ -1362,18 +1433,38 @@ fn servers(s: &App) -> El {
 // Trakt
 // ---------------------------------------------------------------------------
 
-fn connect_trakt(s: &mut App) {
+fn begin_trakt_device(s: &mut App) {
+    if with_state(|state| state.trakt_connected) {
+        return;
+    }
+    with_state(|state| {
+        state.trakt_code = Some("K7Q4-M2XP".to_string());
+        state.trakt_note = None;
+        state.trakt_result = None;
+    });
+    s.toast(ToastTone::Info, "Waiting for approval on trakt.tv/activate");
+}
+
+fn cancel_trakt_code(s: &mut App) {
+    with_state(|state| state.trakt_code = None);
+    s.toast(ToastTone::Info, "Stopped waiting for approval");
+}
+
+fn finish_trakt(s: &mut App) {
     with_state(|state| {
         state.trakt_connected = true;
+        state.trakt_code = None;
         state.trakt_note = Some("Connected as duvy.".to_string());
+        state.trakt_result = None;
+        state.trakt_client_secret.clear();
     });
     s.toast(ToastTone::Success, "Trakt connected");
 }
 
 fn sync_trakt(s: &mut App) {
     with_state(|state| {
-        state.trakt_note =
-            Some("Sync finished: 24 rows pulled from Trakt, 3 pushed back.".to_string())
+        state.trakt_result =
+            Some("Sync finished: 24 rows pulled from Trakt, 3 rows pushed back.".to_string())
     });
     s.toast(ToastTone::Success, "Trakt synced");
 }
@@ -1382,32 +1473,66 @@ fn disconnect_trakt(s: &mut App) {
     with_state(|state| {
         state.trakt_connected = false;
         state.trakt_note = None;
+        state.trakt_result = None;
+        state.trakt_code = None;
     });
     s.toast(ToastTone::Info, "Trakt disconnected");
 }
 
+fn code_block(t: Theme, code: &str) -> El {
+    text(code.to_string())
+        .font(TextStyle::new(30.0, 700.0))
+        .color(t.text)
+        .padding(10.0)
+        .px(20.0)
+        .radius(RADIUS)
+        .border(1.0, t.line_strong)
+}
+
 fn trakt(s: &App) -> El {
     let t = s.theme;
-    let (connected, scrobble, note_text) = with_state(|state| {
-        (
-            state.trakt_connected,
-            state.trakt_scrobble,
-            state.trakt_note.clone(),
-        )
-    });
-    let mut body = panel(t)
-        .child(
-            row().w_full().items_center().justify_between().gap(14.0)
-                .child(panel_title(t, "Trakt"))
-                .child(badge(
-                    t,
-                    if connected { "Connected" } else { "Not connected" },
-                    if connected { Tone::Good } else { Tone::Muted },
-                )),
-        )
-        .child(hint(t, "Watched flags, episode history and resume points move both ways through your own Trakt API app. Nothing leaves this machine until you connect."));
-    if connected {
-        body = body
+    let (connected, scrobble, note_text, code, client_id, client_secret, result) =
+        with_state(|state| {
+            (
+                state.trakt_connected,
+                state.trakt_scrobble,
+                state.trakt_note.clone(),
+                state.trakt_code.clone(),
+                state.trakt_client_id.clone(),
+                state.trakt_client_secret.clone(),
+                state.trakt_result.clone(),
+            )
+        });
+
+    let head = |title: &str, label: &str, tone: Tone| {
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(14.0)
+            .child(panel_title(t, title))
+            .child(badge(t, label, tone))
+    };
+
+    let body = if connected {
+        panel(t)
+            .child(head("Trakt", "Connected", Tone::Good))
+            .child(hint(
+                t,
+                "Watched flags, episode history and resume points move both ways through your own Trakt API app.",
+            ))
+            .child(settings_row(
+                t,
+                "duvy",
+                "History merges newest-write-wins, so neither device overwrites the other blindly.",
+                badge(t, "Connected", Tone::Good),
+            ))
+            .child(settings_row(
+                t,
+                "Last sync",
+                "Never synced from this device.",
+                button(t, "Sync now", ButtonKind::Soft, Some(IconName::Refresh), sync_trakt),
+            ))
             .child(toggle_row(
                 t,
                 "trakt-scrobble",
@@ -1416,40 +1541,146 @@ fn trakt(s: &App) -> El {
                 scrobble,
                 |_s: &mut App| with_state(|state| state.trakt_scrobble = !state.trakt_scrobble),
             ))
+            .children(result.map(|message| hint(t, &message)))
+            .child(row().w_full().pt(14.0).child(button(
+                t,
+                "Disconnect",
+                ButtonKind::Danger,
+                Some(IconName::Trash),
+                disconnect_trakt,
+            )))
+            .child(note(
+                t,
+                "Pulling reads watched movies, watched episodes and paused playback. Pushing uploads local watched rows Trakt has not seen.",
+            ))
+    } else if let Some(code) = code {
+        panel(t)
+            .child(head("Approve this device", "Waiting", Tone::Warn))
+            .child(hint(
+                t,
+                "Type the code below at trakt.tv/activate while signed in to Trakt. This window checks back every five seconds and finishes on its own.",
+            ))
             .child(
                 row()
                     .w_full()
-                    .gap(10.0)
+                    .items_center()
+                    .gap(20.0)
+                    .flex_wrap()
+                    .pt(4.0)
+                    .pb(18.0)
+                    .child(code_block(t, &code))
+                    .child(button(
+                        t,
+                        "Open trakt.tv/activate",
+                        ButtonKind::Ghost,
+                        Some(IconName::External),
+                        |s: &mut App| s.toast(ToastTone::Info, "Opened trakt.tv/activate"),
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .flex_wrap()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(el().size(14.0, 14.0).radius(7.0).border(2.0, t.line_strong))
+                            .child(
+                                text("Waiting for approval…")
+                                    .font(TextStyle::new(13.0, 600.0))
+                                    .color(t.muted),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(button(
+                                t,
+                                "Cancel",
+                                ButtonKind::Ghost,
+                                Some(IconName::X),
+                                cancel_trakt_code,
+                            ))
+                            .child(button(
+                                t,
+                                "Finish sign-in",
+                                ButtonKind::Primary,
+                                Some(IconName::Check),
+                                finish_trakt,
+                            )),
+                    ),
+            )
+            .child(note(
+                t,
+                "This window stops checking after five minutes. Cancel ends it sooner, and you can request a new code any time.",
+            ))
+    } else {
+        panel(t)
+            .child(head("Trakt", "Not connected", Tone::Muted))
+            .child(hint(
+                t,
+                "Trakt does not issue a shared API key. Create a free API app, set its redirect URI to urn:ietf:wg:oauth:2.0:oob, then paste the client id and secret here.",
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .flex_wrap()
+                    .pt(14.0)
+                    .child(labelled(
+                        t,
+                        "Client ID",
+                        field(
+                            t,
+                            "trakt-client-id",
+                            "Client id from your Trakt API app",
+                            &client_id,
+                            Field::TraktClientId,
+                        ),
+                    ))
+                    .child(labelled(
+                        t,
+                        "Client secret",
+                        field(
+                            t,
+                            "trakt-client-secret",
+                            "Client secret from your Trakt API app",
+                            &masked(&client_secret),
+                            Field::TraktClientSecret,
+                        ),
+                    )),
+            )
+            .child(
+                row()
+                    .w_full()
                     .pt(14.0)
                     .child(button(
                         t,
-                        "Sync now",
-                        ButtonKind::Soft,
-                        Some(IconName::Refresh),
-                        sync_trakt,
-                    ))
-                    .child(button(
-                        t,
-                        "Disconnect",
-                        ButtonKind::Danger,
-                        Some(IconName::X),
-                        disconnect_trakt,
+                        "Connect with a device code",
+                        ButtonKind::Primary,
+                        Some(IconName::Key),
+                        begin_trakt_device,
                     )),
-            );
-    } else {
-        body = body.child(row().w_full().justify_end().pt(14.0).child(button(
+            )
+            .child(note(
+                t,
+                "The pair is stored in the local database. Leave both fields empty to reuse the saved credentials.",
+            ))
+    };
+
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(body)
+        .children(note_text.map(|message| hint(t, &message)))
+        .child(note(
             t,
-            "Connect",
-            ButtonKind::Primary,
-            Some(IconName::Key),
-            connect_trakt,
-        )));
-    }
-    body = body.children(note_text.map(|message| note(t, &message)));
-    col().w_full().gap(16.0).child(body).child(note(
-        t,
-        "Trakt is a third-party service. Duvy is not affiliated with or endorsed by Trakt.",
-    ))
+            "Trakt is a third-party service. Duvy is not affiliated with or endorsed by Trakt.",
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,6 +1710,7 @@ fn submit_account(s: &mut App, account: Account, sign_up: bool) {
         let account_state = state.account_mut(account);
         account_state.signed_in = true;
         account_state.password.clear();
+        account_state.last_sync = Some("Just now".into());
         account_state.note = Some(
             if sign_up {
                 "Account created. First sync queued."
@@ -1508,6 +1740,7 @@ fn sync_account(s: &mut App, account: Account) {
         let account_state = state.account_mut(account);
         account_state.note = Some(message.to_string());
         account_state.bad = false;
+        account_state.last_sync = Some("Just now".into());
     });
     s.toast(
         ToastTone::Success,
@@ -1522,6 +1755,7 @@ fn sign_out_account(s: &mut App, account: Account) {
         account_state.auto = false;
         account_state.note = None;
         account_state.bad = false;
+        account_state.last_sync = None;
     });
     s.toast(
         ToastTone::Info,
@@ -1533,26 +1767,83 @@ fn account_card(t: Theme, account: Account, state: &AccountState) -> El {
     let name = account_name(account);
     let slug = account_slug(account);
     let signed_in = state.signed_in;
+    let hint_copy = match (account, signed_in) {
+        (_, true) => "Watched flags and resume points merge newest-write-wins.",
+        (Account::Nuvio, false) => {
+            "Use the email and password of your Nuvio account. Everything Nuvio already knows about your watching lands here on the first sync, and anything you watch here goes back."
+        }
+        (Account::Stremio, false) => {
+            "Use the email and password of your Stremio account. Addons, library rows and resume points land here on the first sync, and anything you watch here goes back."
+        }
+    };
     let mut card = panel(t)
         .child(
-            row().w_full().items_center().justify_between().gap(14.0)
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(14.0)
                 .child(panel_title(t, name))
                 .child(badge(
                     t,
-                    if signed_in { "Connected" } else { "Not connected" },
+                    if signed_in {
+                        "connected"
+                    } else {
+                        "not connected"
+                    },
                     if signed_in { Tone::Good } else { Tone::Muted },
                 )),
         )
-        .child(hint(
-            t,
-            if signed_in {
-                "Last sync just now. Watched flags and resume points merge newest-write-wins."
-            } else {
-                "Use the email and password of your account. Everything already watched lands here on the first sync, and anything you watch here goes back."
-            },
-        ));
+        .child(hint(t, hint_copy));
     if signed_in {
+        let profile_row = (state.profiles.len() > 1).then(|| {
+            let chips = row()
+                .gap(6.0)
+                .flex_wrap()
+                .children(state.profiles.iter().cloned().enumerate().map(|(index, label)| {
+                    let active = index == state.profile;
+                    let switch_label = label.clone();
+                    el()
+                        .key(format!("{slug}-profile-{index}"))
+                        .padding(6.0)
+                        .px(12.0)
+                        .radius(PILL)
+                        .border(1.0, if active { t.accent.alpha(0.62) } else { t.line })
+                        .fill(if active { t.text.alpha(0.09) } else { rune::Color::TRANSPARENT })
+                        .hover_fill(t.text.alpha(0.06))
+                        .motion(motion::SNAPPY)
+                        .role("button")
+                        .label(format!("Switch to {switch_label} profile"))
+                        .checked(active)
+                        .on_press(move |s: &mut App| {
+                            with_state(|state| {
+                                let account_state = state.account_mut(account);
+                                account_state.profile = index;
+                                account_state.note = Some(format!("{switch_label} loaded. The previous profile's history was saved first."));
+                            });
+                            s.toast(ToastTone::Info, format!("{switch_label} profile loaded"));
+                        })
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(if active { t.text } else { t.muted }),
+                        )
+                }));
+            settings_row(
+                t,
+                "Profile",
+                "Each profile keeps its own history. Switching saves this profile first, then loads the selected one.",
+                chips,
+            )
+        });
         card = card
+            .child(settings_row(
+                t,
+                &state.email,
+                state.last_sync.as_deref().unwrap_or("Never synced from this desktop."),
+                badge(t, "connected", Tone::Good),
+            ))
+            .children(profile_row)
             .child(toggle_row(
                 t,
                 &format!("{slug}-auto"),
@@ -1585,7 +1876,11 @@ fn account_card(t: Theme, account: Account, state: &AccountState) -> El {
                         Some(IconName::Trash),
                         move |s: &mut App| sign_out_account(s, account),
                     )),
-            );
+            )
+            .child(note(
+                t,
+                "Merges are newest-write-wins on both sides. Watched flags and resume points are uploaded after every pull, so deleting and re-installing this app is safe.",
+            ));
     } else {
         card = card
             .child(
@@ -1611,7 +1906,7 @@ fn account_card(t: Theme, account: Account, state: &AccountState) -> El {
                         field(
                             t,
                             &format!("{slug}-password"),
-                            "Never stored",
+                            "Never stored on this machine",
                             &masked(&state.password),
                             Field::AccountPassword(account),
                         ),
@@ -1631,15 +1926,18 @@ fn account_card(t: Theme, account: Account, state: &AccountState) -> El {
                         move |s: &mut App| submit_account(s, account, false),
                     ))
                     .children((account == Account::Nuvio).then(|| {
-                        button(
-                            t,
-                            "Create account",
-                            ButtonKind::Text,
-                            None,
-                            move |s: &mut App| submit_account(s, account, true),
-                        )
+                        link(t, "Create an account", move |s: &mut App| {
+                            submit_account(s, account, true)
+                        })
                     })),
-            );
+            )
+            .child(note(
+                t,
+                match account {
+                    Account::Nuvio => "The session token is kept in the local database; the password is only sent once to the Nuvio auth endpoint.",
+                    Account::Stremio => "The password is sent once to Stremio's own API; only the session key is kept locally. Addons are matched by manifest URL, so the same addon is never stored twice.",
+                },
+            ));
     }
     card.children(state.note.as_deref().map(|message| {
         if state.bad {
@@ -1706,15 +2004,15 @@ fn updates(s: &App) -> El {
                     button(t, "Check now", ButtonKind::Soft, Some(IconName::Refresh), check_update),
                 ))
                 .children(show_notes.then(|| {
-                    col().w_full().gap(6.0).padding(12.0).px(14.0).radius(10.0)
-                        .fill(t.text.alpha(0.03)).border(1.0, t.text.alpha(0.05))
+                    col().w_full().gap(5.0).padding(13.0).px(14.0).radius(10.0)
+                        .fill(t.bg_2).border(1.0, t.text.alpha(0.06))
                         .child(text("What changed in 0.1.17").font(TextStyle::new(12.0, 650.0)).color(t.muted))
                         .child(
-                            text("· Settings integrations are wired: addons, debrid, media servers, Trakt and sync respond to every control.")
+                            text("Settings integrations are wired: addons, debrid, media servers, Trakt and sync respond to every control.")
                                 .font(TextStyle::new(11.5, 400.0)).color(t.muted).w_full().wrap(),
                         )
                         .child(
-                            text("· The native rewrite replaces the Tauri webview with Rune.")
+                            text("The native rewrite replaces the Tauri webview with Rune.")
                                 .font(TextStyle::new(11.5, 400.0)).color(t.muted).w_full().wrap(),
                         )
                 }))

@@ -1,12 +1,12 @@
 //! Floating top bar, routed page and footer.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, TextStyle, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Shadow, TextStyle, Tx, col, el, row, text};
 
-use crate::components::ui::{IconName, icon, icon_button};
+use crate::components::ui::{IconName, icon};
 use crate::route::Route;
 use crate::state::App;
-use crate::theme::PILL;
+use crate::theme::{PILL, Theme};
 use crate::views;
 
 const NAV: [(&str, Route); 4] = [
@@ -37,114 +37,214 @@ fn is_active(route: &Route, target: &Route) -> bool {
     }
 }
 
-fn dock_item(s: &App, label: &str, target: &Route) -> El {
+fn wordmark(s: &App) -> El {
+    let t = s.theme;
+    el().key("wordmark")
+        .hover_group()
+        .on_press(|s: &mut App| s.navigate(Route::Home))
+        .child(
+            text("Duvy")
+                .font(TextStyle::new(21.6, 700.0).tracking(-0.65))
+                .color(t.text)
+                .group_color(t.text.alpha(0.72)),
+        )
+}
+
+fn back_button(s: &App) -> El {
+    let t = s.theme;
+    el().key("back")
+        .size(40.0, 40.0)
+        .radius(8.0)
+        .center()
+        .hover_fill(t.text.alpha(0.08))
+        .motion(motion::SNAPPY)
+        .role("button")
+        .label("Back")
+        .on_press(|s: &mut App| s.go_back())
+        .child(icon(IconName::Back, 18.0).color(t.text.alpha(0.86)))
+}
+
+/// One window button: 40x40, radius 8, hover fill, danger glyph on close.
+pub(crate) fn win_button(
+    t: Theme,
+    label: &'static str,
+    name: IconName,
+    danger: bool,
+    action: fn(&mut App, &mut Tx),
+) -> El {
+    el().key(label)
+        .size(40.0, 40.0)
+        .radius(8.0)
+        .center()
+        .hover_fill(t.text.alpha(0.10))
+        .hover_group()
+        .motion(motion::SNAPPY)
+        .role("button")
+        .label(label)
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| action(s, tx))
+        .child(
+            icon(name, 17.0)
+                .color(t.text.alpha(0.60))
+                .group_color(if danger { t.danger } else { t.text.alpha(0.96) }),
+        )
+}
+
+/// The frameless window's controls, shared by the shell and first run.
+pub(crate) fn window_controls(s: &App) -> El {
+    let t = s.theme;
+    row()
+        .key("win-bar")
+        .items_center()
+        .gap(10.0)
+        .child(win_button(
+            t,
+            "Minimise",
+            IconName::Minus,
+            false,
+            |_, tx| tx.minimize(),
+        ))
+        .child(win_button(
+            t,
+            "Maximise",
+            IconName::Expand,
+            false,
+            |_, tx| tx.toggle_maximized(),
+        ))
+        .child(win_button(t, "Close", IconName::X, true, |_, tx| {
+            tx.close_window()
+        }))
+}
+
+fn now_playing(s: &App) -> Option<El> {
+    let t = s.theme;
+    s.player.clip.as_ref().map(|_| {
+        el().key("now-playing")
+            .items_center()
+            .gap(8.0)
+            .max_w(210.0)
+            .py(4.0)
+            .on_press(|s: &mut App| s.navigate(Route::Player))
+            .child(el().size(6.0, 6.0).radius(3.0).fill(t.accent))
+            .child(
+                text(s.player.title.clone())
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(t.text)
+                    .max_lines(1),
+            )
+    })
+}
+
+fn dock_item(s: &App, index: usize, label: &str, target: &Route) -> El {
     let t = s.theme;
     let active = is_active(&s.route, target);
-    el().key(label.to_string())
+    el().key(format!("dock-item-{index}"))
         .h(42.0)
         .px(18.0)
         .radius(PILL)
         .center()
-        .fill(if active {
-            t.text.alpha(0.10)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .border(
-            if active { 1.0 } else { 0.0 },
-            if active {
-                t.text.alpha(0.24)
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .motion(motion::SNAPPY)
+        .hover_group()
+        .press_fill(t.text.alpha(0.12))
         .on_press({
             let target = target.clone();
             move |s: &mut App| s.navigate(target.clone())
         })
         .child(
             text(label.to_string())
-                .font(TextStyle::new(16.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { t.text } else { t.text.alpha(0.85) }),
+                .font(TextStyle::new(16.0, if active { 600.0 } else { 500.0 }).tracking(-0.16))
+                .color(if active { t.text } else { t.text.alpha(0.85) })
+                .group_color(t.text)
+                .text_shadow(0.0, 1.0, 8.0, Color::BLACK.alpha(0.28)),
         )
 }
 
-fn top_bar(s: &App, _cx: &mut Cx<App>) -> El {
+/// The one sliding surface behind the active item, placed from last frame's layout.
+fn dock_pill(s: &App, cx: &mut Cx<App>, active: usize) -> Option<El> {
+    let dock = cx.layout("dock")?;
+    let item = cx.layout(&format!("dock-item-{active}"))?;
     let t = s.theme;
-    // The page gutter is 48pt; the bar pads 16, so the left group carries the rest.
-    let mut left = row().items_center().gap(8.0).pl(32.0);
-    if s.route != Route::Home {
-        left = left.child(
-            el().key("back")
-                .size(40.0, 40.0)
-                .radius(8.0)
-                .center()
-                .hover_fill(t.text.alpha(0.10))
-                .on_press(|s: &mut App| s.go_back())
-                .child(icon(IconName::Back, 18.0)),
-        );
-    }
-    left = left.child(
-        el().key("wordmark")
-            .padding(4.0)
-            .on_press(|s: &mut App| s.navigate(Route::Home))
-            .child(text("Duvy").font(TextStyle::new(21.6, 700.0)).color(t.text)),
-    );
+    Some(
+        el().key(format!("dock-pill-{active}"))
+            .absolute(item[0] - dock[0], item[1] - dock[1])
+            .size(item[2], item[3])
+            .radius(PILL)
+            .paint_order(-1)
+            .fill(t.text.alpha(0.10))
+            .border(1.0, t.text.alpha(0.24))
+            .backdrop_blur(12.0)
+            .box_shadow(Shadow {
+                y: 1.0,
+                color: t.text.alpha(0.18),
+                inset: true,
+                ..Shadow::default()
+            })
+            .box_shadow(Shadow {
+                y: -1.0,
+                color: Color::BLACK.alpha(0.06),
+                inset: true,
+                ..Shadow::default()
+            })
+            .matched("dock-pill")
+            .matched_in_place()
+            .matched_motion(motion::SNAPPY),
+    )
+}
 
-    let dock = row().key("dock").items_center().gap(4.0).children(
-        NAV.iter()
-            .map(|(label, target)| dock_item(s, label, target)),
-    );
+fn dock(s: &App, cx: &mut Cx<App>) -> El {
+    let active = NAV
+        .iter()
+        .position(|(_, target)| is_active(&s.route, target));
+    row()
+        .key("dock")
+        .items_center()
+        .gap(4.0)
+        .children(active.and_then(|index| dock_pill(s, cx, index)))
+        .children(
+            NAV.iter()
+                .enumerate()
+                .map(|(index, (label, target))| dock_item(s, index, label, target)),
+        )
+}
+
+fn top_bar(s: &App, cx: &mut Cx<App>) -> El {
+    let t = s.theme;
+    let mut left = row().items_center().gap(8.0);
+    if s.route != Route::Home {
+        left = left.child(back_button(s));
+    }
+    left = left.child(wordmark(s));
 
     let mut right = row().items_center().gap(12.0);
-    if s.player.clip.is_some() {
-        right = right.child(
-            el().key("now-playing")
-                .padding(4.0)
-                .gap(8.0)
-                .items_center()
-                .on_press(|s: &mut App| s.navigate(Route::Player))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(t.accent))
-                .child(
-                    text(s.player.title.clone())
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(t.text)
-                        .max_lines(1),
-                ),
-        );
+    if let Some(chip) = now_playing(s) {
+        right = right.child(chip);
     }
-    right = right
-        .child(icon_button(IconName::Minus, "Minimize", |_, tx| {
-            tx.minimize()
-        }))
-        .child(icon_button(IconName::Expand, "Maximize", |_, tx| {
-            tx.toggle_maximized()
-        }))
-        .child(icon_button(IconName::X, "Close", |_, tx| tx.close_window()));
+    right = right.child(window_controls(s));
 
     el().key("topbar")
         .absolute(0.0, 0.0)
         .w_full()
-        .h(116.0)
-        .linear_gradient(
-            180.0,
-            [
-                (0.0, t.bg.alpha(0.92)),
-                (0.46, t.bg.alpha(0.86)),
-                (0.72, t.bg.alpha(0.42)),
-                (1.0, rune::Color::TRANSPARENT),
-            ],
-        )
         .window_drag()
         .child(
-            row()
+            el().key("topbar-scrim")
                 .absolute(0.0, 0.0)
                 .w_full()
-                .h_full()
-                .padding(24.0)
+                .h(116.0)
+                .paint_order(-1)
+                .linear_gradient(
+                    180.0,
+                    [
+                        (0.0, t.bg.alpha(0.92)),
+                        (0.46, t.bg.alpha(0.86)),
+                        (0.72, t.bg.alpha(0.42)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                ),
+        )
+        .child(
+            row()
+                .w_full()
                 .pt(24.0)
-                .px(16.0)
+                .pr(16.0)
+                .pl(48.0)
                 .items_start()
                 .justify_between()
                 .child(left)
@@ -152,19 +252,26 @@ fn top_bar(s: &App, _cx: &mut Cx<App>) -> El {
         )
         .child(
             row()
+                .key("dock-slot")
                 .absolute(0.0, 16.0)
                 .w_full()
                 .justify_center()
-                .child(dock),
+                .child(dock(s, cx)),
         )
 }
 
 fn footer(s: &App) -> El {
     let t = s.theme;
-    col().w_full().padding(48.0).gap(6.0)
+    col()
+        .w_full()
+        .padding(48.0)
+        .gap(6.0)
         .child(text("Duvy").font(TextStyle::new(14.0, 600.0)).color(t.faint))
-        .child(text("Duvy does not host, store, or distribute any media files. All content is sourced from third-party providers.")
-            .font(TextStyle::new(12.0, 400.0)).color(t.faint))
+        .child(
+            text("Duvy does not host, store, or distribute any media files. All content is sourced from third-party providers.")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.faint),
+        )
 }
 
 fn page(s: &App, cx: &mut Cx<App>) -> El {
@@ -185,7 +292,7 @@ fn menu_item(
     label: &str,
     icon_name: IconName,
     disabled: bool,
-    on_press: impl Fn(&mut App, &mut rune::Tx) + 'static,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
     let t = s.theme;
     el().key(label.to_string())
@@ -195,13 +302,13 @@ fn menu_item(
         .radius(6.0)
         .gap(9.0)
         .items_center()
-        .fill(rune::Color::TRANSPARENT)
+        .fill(Color::TRANSPARENT)
         .hover_fill(if disabled {
-            rune::Color::TRANSPARENT
+            Color::TRANSPARENT
         } else {
             t.text.alpha(0.08)
         })
-        .on_press_tx(move |s: &mut App, tx: &mut rune::Tx| {
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             if !disabled {
                 s.menu = None;
                 on_press(s, tx);
@@ -234,7 +341,7 @@ fn context_menu(s: &App) -> El {
                 .padding(6.0)
                 .gap(2.0)
                 .radius(10.0)
-                .fill(t.surface_2)
+                .fill(t.surface)
                 .border(1.0, t.line_strong)
                 .child(menu_item(s, "Back", IconName::Back, on_home, |s, _| {
                     s.go_back()
@@ -281,4 +388,50 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(context_menu(s))
         .child(crate::components::ui::toasts(s))
         .child(crate::components::ui::confirm(s))
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+    use crate::state::App;
+    use rune::{Env, Runtime};
+
+    fn settle(rt: &mut Runtime<App>) {
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn pill_sits_on_the_active_item_and_moves_with_the_route() {
+        let mut rt = Runtime::new(
+            App::placeholder(),
+            view,
+            (1440.0, 920.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let item = rt.presented("dock-item-0").expect("home item").0;
+        let pill = rt.presented("dock-pill-0").expect("pill").0;
+        assert!(
+            (item[0] - pill[0]).abs() < 1.0,
+            "item {item:?} pill {pill:?}"
+        );
+        assert!(
+            (item[2] - pill[2]).abs() < 1.0,
+            "item {item:?} pill {pill:?}"
+        );
+        rt.update(|s: &mut App, _| s.route = Route::Library);
+        settle(&mut rt);
+        let item = rt.presented("dock-item-2").expect("library item").0;
+        let pill = rt.presented("dock-pill-2").expect("moved pill").0;
+        assert!(
+            (item[0] - pill[0]).abs() < 1.0,
+            "item {item:?} pill {pill:?}"
+        );
+        assert!(
+            (item[2] - pill[2]).abs() < 1.0,
+            "item {item:?} pill {pill:?}"
+        );
+    }
 }

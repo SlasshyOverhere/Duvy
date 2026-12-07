@@ -7,11 +7,11 @@ use duvy_core::db::{LibraryItem as CoreItem, ProgressItem};
 use rune::tok::motion;
 use rune::{Cx, El, TextStyle, Tx, col, el, row, text};
 
-use crate::components::media::{continue_card, poster_card, rail};
+use crate::components::media::poster_art;
 use crate::components::ui::{ButtonKind, IconName, button, empty, icon};
 use crate::route::{Preview, Route};
 use crate::state::{App, ToastTone};
-use crate::theme::{PILL, Theme};
+use crate::theme::{NAV_H, PILL, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -68,6 +68,8 @@ struct LibraryItem {
     year: String,
     synopsis: String,
     added: u64,
+    poster: Option<String>,
+    background: Option<String>,
     progress: Option<Progress>,
     /// The stored row, kept so Remove can toggle the exact record.
     stored: Option<CoreItem>,
@@ -115,6 +117,8 @@ fn seed_item(
         year: year.into(),
         synopsis: synopsis.into(),
         added,
+        poster: None,
+        background: None,
         progress: progress.map(|(episode, fraction)| Progress {
             episode: episode.into(),
             fraction,
@@ -244,6 +248,8 @@ fn from_core(item: &CoreItem, progress: Option<&ProgressItem>) -> LibraryItem {
         kind: Kind::of(&item.media_type),
         year: String::new(),
         synopsis: String::new(),
+        poster: item.poster.clone(),
+        background: item.background.clone(),
         added: item.added_at.max(0) as u64,
         progress: progress.map(|entry| Progress {
             episode: episode_label(entry),
@@ -350,11 +356,11 @@ fn tab(t: Theme, label: &str, active: bool, target: Route) -> El {
         .px(22.0)
         .radius(PILL)
         .fill(if active {
-            t.text.alpha(0.10)
+            t.text.alpha(0.12)
         } else {
             rune::Color::TRANSPARENT
         })
-        .hover_fill(t.text.alpha(0.07))
+        .hover_fill(t.text.alpha(0.06))
         .motion(motion::SNAPPY)
         .role("tab")
         .label(label.to_string())
@@ -375,8 +381,8 @@ fn tabs(t: Theme) -> El {
         .radius(PILL)
         .padding(4.0)
         .gap(4.0)
-        .fill(t.surface)
-        .border(1.0, t.line)
+        .fill(t.text.alpha(0.04))
+        .border(1.0, t.text.alpha(0.08))
         .child(tab(t, "Library", true, Route::Library))
         .child(tab(t, "Watched", false, Route::Watched))
 }
@@ -387,7 +393,7 @@ fn segmented(t: Theme, children: Vec<El>) -> El {
         .padding(3.0)
         .gap(2.0)
         .fill(t.text.alpha(0.04))
-        .border(1.0, t.line)
+        .border(1.0, t.text.alpha(0.06))
         .children(children)
 }
 
@@ -415,7 +421,7 @@ fn chip(
         .child(
             text(label)
                 .font(TextStyle::new(12.5, 600.0))
-                .color(if active { t.text } else { t.muted }),
+                .color(if active { t.text } else { t.text.alpha(0.62) }),
         )
 }
 
@@ -449,7 +455,7 @@ fn header(s: &App, total: usize, movies: usize, shows: usize, shown: usize) -> E
             chip(
                 t,
                 "filter-series",
-                format!("Shows {shows}"),
+                format!("Series {shows}"),
                 s.library.filter == Filter::Series,
                 |s: &mut App| s.library.filter = Filter::Series,
             ),
@@ -482,16 +488,16 @@ fn header(s: &App, total: usize, movies: usize, shows: usize, shown: usize) -> E
         .gap(24.0)
         .child(
             col()
-                .gap(8.0)
                 .items_start()
-                .child(tabs(t))
+                .child(tabs(t).mb(16.0))
                 .child(
                     text("Saved for later")
-                        .font(TextStyle::new(30.0, 700.0))
+                        .font(TextStyle::new(48.0, 700.0))
                         .color(t.text),
                 )
                 .child(
                     text(summary)
+                        .mt(8.0)
                         .font(TextStyle::new(13.0, 400.0))
                         .color(t.faint),
                 ),
@@ -514,8 +520,8 @@ fn open(s: &mut App, id: &str) {
         kind: item.kind.route().to_string(),
         preview: Some(Preview {
             name: (!item.name.is_empty()).then(|| item.name.clone()),
-            poster: None,
-            background: None,
+            poster: item.poster.clone(),
+            background: item.background.clone(),
             description: (!item.synopsis.is_empty()).then(|| item.synopsis.clone()),
             year: (!item.year.is_empty()).then(|| item.year.clone()),
         }),
@@ -540,8 +546,8 @@ fn remove(s: &mut App, id: &str) {
                 Kind::Series => "series".into(),
             },
             name: name.clone(),
-            poster: None,
-            background: None,
+            poster: item.poster.clone(),
+            background: item.background.clone(),
             added_at: item.added as i64,
             meta: None,
         });
@@ -568,7 +574,7 @@ fn card(s: &App, item: &LibraryItem) -> El {
     }
     sub_parts.push(item.kind.label().to_string());
     if let Some(progress) = &item.progress {
-        sub_parts.push(format!("{:.0}%", progress.fraction * 100.0));
+        sub_parts.push(progress.episode.clone());
     }
     let sub = sub_parts.join(" · ");
 
@@ -584,12 +590,12 @@ fn card(s: &App, item: &LibraryItem) -> El {
                 s.library.hovered = None;
             }
         })
-        .child(poster_card(
+        .child(poster_art(
             t,
             &name,
             &sub,
+            item.poster.as_deref(),
             item.progress.as_ref().map(|progress| progress.fraction),
-            false,
             move |s: &mut App| open(s, &press_id),
         ));
 
@@ -623,8 +629,7 @@ fn card(s: &App, item: &LibraryItem) -> El {
                 .radius(PILL)
                 .center()
                 .pin(None, Some(8.0), Some(8.0), None)
-                .fill(t.surface_2)
-                .border(1.0, t.line)
+                .fill(t.bg_2.alpha(0.78))
                 .hover_fill(t.danger.alpha(0.16))
                 .motion(motion::SNAPPY)
                 .role("button")
@@ -634,40 +639,6 @@ fn card(s: &App, item: &LibraryItem) -> El {
         );
     }
     cell
-}
-
-fn continue_rail(s: &App) -> Option<El> {
-    let t = s.theme;
-    let cards: Vec<El> = s
-        .library
-        .items
-        .iter()
-        .filter_map(|item| item.progress.as_ref().map(|progress| (item, progress)))
-        .take(5)
-        .map(|(item, progress)| {
-            continue_card(
-                t,
-                &item.name,
-                &format!(
-                    "{} · {:.0}% watched",
-                    progress.episode,
-                    progress.fraction * 100.0
-                ),
-                progress.fraction,
-                |s: &mut App| s.navigate(Route::Player),
-            )
-        })
-        .collect();
-    if cards.is_empty() {
-        None
-    } else {
-        Some(rail(
-            t,
-            "Continue watching",
-            Some("Pick up where you left off"),
-            cards,
-        ))
-    }
 }
 
 fn empty_state(s: &App) -> El {
@@ -682,8 +653,8 @@ fn empty_state(s: &App) -> El {
             "Movies you add from any catalog land here.",
         ),
         Filter::Series => (
-            "No shows saved",
-            "Shows you add from any catalog land here.",
+            "No series saved",
+            "Series you add from any catalog land here.",
         ),
     };
     let action = match s.library.filter {
@@ -737,14 +708,11 @@ pub fn view(s: &App, _cx: &mut Cx<App>) -> El {
     let mut page = col()
         .key("library-page")
         .w_full()
-        .padding(48.0)
-        .max_w(1200.0)
-        .gap(24.0)
+        .pt(NAV_H + 40.0)
+        .px(48.0)
+        .pb(96.0)
+        .gap(30.0)
         .child(header(s, total, movies, shows, list.len()));
-
-    if let Some(rail) = continue_rail(s) {
-        page = page.child(rail);
-    }
 
     if list.is_empty() {
         page = page.child(empty_state(s));

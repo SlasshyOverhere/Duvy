@@ -158,6 +158,7 @@ impl App {
     /// Runs before every frame: drains background results into state.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = views::player::poll(self, now, tx);
+        changed |= crate::components::art::poll(self.core.as_ref(), tx);
         changed |= views::home::poll(self, tx);
         changed |= views::search::poll(self, tx);
         changed |= views::details::poll(self, tx);
