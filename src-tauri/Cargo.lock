@@ -1052,12 +1052,15 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "duvy"
 version = "0.1.17"
 dependencies = [
+ "base64 0.23.1",
  "keyring",
  "libmpv2",
+ "rand",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

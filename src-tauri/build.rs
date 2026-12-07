@@ -72,6 +72,14 @@ const COMMANDS: &[&str] = &[
     "providers",
     "set_key",
     "resolve",
+    "cloud_drive_status",
+    "cloud_drive_account",
+    "cloud_drive_disconnect",
+    "cloud_drive_connect_start",
+    "cloud_drive_connect_finish",
+    "cloud_drive_cancel",
+    "cloud_settings_get",
+    "cloud_settings_set",
 ];
 
 fn main() {

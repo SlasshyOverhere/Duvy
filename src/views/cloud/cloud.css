@@ -1,0 +1,603 @@
+/* ---------------------------------------------------------------------------
+   Cloud
+   Scoped under .cloud; surfaces, edges and motion come from Duvy's tokens.
+   --------------------------------------------------------------------------- */
+
+.cloud {
+  padding: calc(var(--nav-h) + 16px) var(--pad) 56px;
+}
+
+.cloud-frame {
+  display: grid;
+  grid-template-columns: 212px minmax(0, 1fr);
+  gap: clamp(24px, 3.2vw, 44px);
+  align-items: start;
+  width: 100%;
+  max-width: 1180px;
+  margin-inline: auto;
+}
+
+/* --- Rail ---------------------------------------------------------------- */
+
+.cloud-rail {
+  position: sticky;
+  top: calc(var(--nav-h) - 16px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-rail-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 10px 14px;
+  min-width: 0;
+}
+
+.cloud-rail-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-rail-kicker svg {
+  color: var(--muted);
+}
+
+.cloud-rail-sub {
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cloud-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cloud-nav button {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
+}
+
+.cloud-nav button svg {
+  flex: 0 0 auto;
+  color: var(--faint);
+}
+
+.cloud-nav button:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.cloud-nav button[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--glass-fill-soft);
+  box-shadow: inset 0 0 0 1px var(--glass-edge-soft);
+}
+
+.cloud-nav button[aria-current="page"] svg {
+  color: var(--text);
+}
+
+.cloud-nav button:focus-visible {
+  outline-offset: -2px;
+}
+
+.cloud-rail-foot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 18px;
+  padding: 0 10px;
+  min-width: 0;
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+.cloud-rail-foot svg {
+  flex: 0 0 auto;
+}
+
+.cloud-rail-foot.is-on svg {
+  color: var(--good);
+}
+
+.cloud-rail-foot span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- Main ---------------------------------------------------------------- */
+
+.cloud-main {
+  min-width: 0;
+}
+
+.cloud-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 22px;
+}
+
+.cloud-head h1 {
+  font-size: clamp(1.6rem, 2.2vw, 2rem);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.cloud-head p {
+  margin-top: 7px;
+  max-width: 60ch;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* --- Home ---------------------------------------------------------------- */
+
+.cloud-home {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cloud-account {
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.cloud-account-head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 13px;
+}
+
+.cloud-account-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.cloud-account-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-account-copy h2 {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-account-copy p {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-account-head .badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.cloud-storage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.cloud-storage-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-storage-none {
+  margin-top: 12px;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.cloud-meter {
+  height: 5px;
+  border-radius: var(--pill);
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.cloud-meter span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.3s var(--ease);
+}
+
+.cloud-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+
+.cloud-blocks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+}
+
+.cloud-placeholder {
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.cloud-placeholder-icon {
+  color: var(--faint);
+}
+
+.cloud-placeholder h2 {
+  margin-top: 12px;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-placeholder p {
+  margin-top: 6px;
+  max-width: 44ch;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* --- Notice -------------------------------------------------------------- */
+
+.cloud-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cloud-notice svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--faint);
+}
+
+.cloud-notice span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cloud-notice .btn {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.cloud-notice.is-error {
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+}
+
+.cloud-notice.is-error svg {
+  color: var(--danger);
+}
+
+/* --- Settings ------------------------------------------------------------ */
+
+.cloud-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cloud-group {
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.cloud-group > h2 {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-hint {
+  margin-top: 5px;
+  max-width: 68ch;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.cloud-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px;
+  align-items: center;
+  gap: 16px 24px;
+  padding-top: 16px;
+}
+
+.cloud-row-copy {
+  min-width: 0;
+}
+
+.cloud-row-copy h3 {
+  margin-bottom: 3px;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.cloud-row-copy p {
+  max-width: 56ch;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.cloud-row-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-client {
+  margin-top: 16px;
+}
+
+.cloud-field-note {
+  margin-top: 8px;
+  max-width: 66ch;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.cloud-inline-field {
+  width: 120px;
+}
+
+.cloud-path {
+  margin-top: 16px;
+}
+
+.cloud-path .field {
+  flex: 1 1 260px;
+}
+
+.cloud-cache-fields {
+  margin-top: 14px;
+}
+
+.cloud-drive {
+  display: flex;
+  flex-direction: column;
+  margin-top: 16px;
+}
+
+.cloud-drive-id {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.cloud-drive-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.cloud-drive-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-drive-copy h3 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.cloud-drive-copy p {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.cloud-drive-id .badge {
+  flex: 0 0 auto;
+}
+
+.cloud-connect-wait {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cloud-connect-wait > span:not(.spinner) {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.cloud-connect-wait .spinner {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+
+.cloud-connect-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.cloud-savebar {
+  position: sticky;
+  bottom: 12px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.cloud-savebar p {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.cloud-savebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* --- Responsive ---------------------------------------------------------- */
+
+@media (max-width: 900px) {
+  .cloud {
+    padding-top: calc(var(--nav-h) + 8px);
+  }
+
+  .cloud-frame {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .cloud-rail {
+    position: static;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .cloud-rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .cloud-rail-head,
+  .cloud-rail-foot {
+    display: none;
+  }
+
+  .cloud-nav {
+    flex-direction: row;
+    gap: 4px;
+  }
+
+  .cloud-nav button {
+    height: 34px;
+    padding: 0 13px;
+    border-radius: var(--pill);
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 720px) {
+  .cloud-blocks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cloud-row {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: 10px;
+  }
+
+  .cloud-row-control {
+    justify-content: flex-start;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .cloud-group {
+    padding: 18px 16px;
+    border-radius: var(--radius);
+  }
+
+  .cloud-account {
+    padding: 18px 16px;
+  }
+
+  .cloud-path .field {
+    flex-basis: 100%;
+  }
+
+  .cloud-savebar {
+    bottom: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud-meter span {
+    transition: none;
+  }
+}

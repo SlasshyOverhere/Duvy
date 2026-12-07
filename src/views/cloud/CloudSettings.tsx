@@ -1,0 +1,433 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Badge, Button, Icon, Toggle } from "../../components/ui";
+import { useCloud } from "../../lib/cloud/store";
+import type {
+  CloudSettings as CloudSettingsData,
+  CloudSettingsPatch,
+} from "../../lib/cloud/types";
+import { useApp } from "../../lib/store";
+
+interface Draft {
+  driveClientId: string;
+  scanIntervalSeconds: string;
+  archiveCacheDir: string;
+  archiveCacheMaxGb: string;
+  archiveCacheExpiryDays: string;
+  resumePrompt: boolean;
+  preferredAudioLanguage: string;
+  preferredSubtitleLanguage: string;
+  tmdbApiKey: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function toDraft(settings: CloudSettingsData): Draft {
+  return {
+    driveClientId: settings.driveClientId,
+    scanIntervalSeconds: String(settings.scanIntervalSeconds),
+    archiveCacheDir: settings.archiveCacheDir,
+    archiveCacheMaxGb: String(settings.archiveCacheMaxGb),
+    archiveCacheExpiryDays: String(settings.archiveCacheExpiryDays),
+    resumePrompt: settings.resumePrompt,
+    preferredAudioLanguage: settings.preferredAudioLanguage,
+    preferredSubtitleLanguage: settings.preferredSubtitleLanguage,
+    tmdbApiKey: settings.tmdbApiKey,
+  };
+}
+
+/** Blank keeps the saved value; junk becomes NaN so the form stays dirty and save explains it. */
+function toNumber(value: string, fallback: number): number {
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  return Number(trimmed);
+}
+
+function toPatch(settings: CloudSettingsData, draft: Draft): CloudSettingsPatch {
+  const patch: CloudSettingsPatch = {};
+  const clientId = draft.driveClientId.trim();
+  if (clientId !== settings.driveClientId) patch.driveClientId = clientId;
+  const scan = toNumber(draft.scanIntervalSeconds, settings.scanIntervalSeconds);
+  if (scan !== settings.scanIntervalSeconds) patch.scanIntervalSeconds = scan;
+  const cacheDir = draft.archiveCacheDir.trim();
+  if (cacheDir !== settings.archiveCacheDir) patch.archiveCacheDir = cacheDir;
+  const maxGb = toNumber(draft.archiveCacheMaxGb, settings.archiveCacheMaxGb);
+  if (maxGb !== settings.archiveCacheMaxGb) patch.archiveCacheMaxGb = maxGb;
+  const expiry = toNumber(draft.archiveCacheExpiryDays, settings.archiveCacheExpiryDays);
+  if (expiry !== settings.archiveCacheExpiryDays) patch.archiveCacheExpiryDays = expiry;
+  if (draft.resumePrompt !== settings.resumePrompt) patch.resumePrompt = draft.resumePrompt;
+  const audio = draft.preferredAudioLanguage.trim();
+  if (audio !== settings.preferredAudioLanguage) patch.preferredAudioLanguage = audio;
+  const subs = draft.preferredSubtitleLanguage.trim();
+  if (subs !== settings.preferredSubtitleLanguage) patch.preferredSubtitleLanguage = subs;
+  const tmdb = draft.tmdbApiKey.trim();
+  if (tmdb !== settings.tmdbApiKey) patch.tmdbApiKey = tmdb;
+  return patch;
+}
+
+function Group({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="cloud-group">
+      <h2>{title}</h2>
+      {hint ? <p className="cloud-hint">{hint}</p> : null}
+      {children}
+    </section>
+  );
+}
+
+function Row({
+  title,
+  hint,
+  control,
+}: {
+  title: string;
+  hint?: string;
+  control?: ReactNode;
+}) {
+  return (
+    <div className="cloud-row">
+      <div className="cloud-row-copy">
+        <h3>{title}</h3>
+        {hint ? <p>{hint}</p> : null}
+      </div>
+      {control ? <div className="cloud-row-control">{control}</div> : null}
+    </div>
+  );
+}
+
+export function CloudSettings() {
+  const cloud = useCloud();
+  const { notify, confirm } = useApp();
+  const saved = cloud.settings;
+  const [draft, setDraft] = useState<Draft>(() => toDraft(saved));
+  const [saving, setSaving] = useState(false);
+
+  const patch = useMemo(() => toPatch(saved, draft), [saved, draft]);
+  const dirty = Object.keys(patch).length > 0;
+
+  function setField<K extends keyof Draft>(key: K, value: Draft[K]) {
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
+
+  const problem = (): string | null => {
+    const scan = Number(draft.scanIntervalSeconds);
+    if (!Number.isFinite(scan) || scan < 10) return "Scan interval must be at least 10 seconds.";
+    const maxGb = Number(draft.archiveCacheMaxGb);
+    if (!Number.isFinite(maxGb) || maxGb < 0) return "Archive cache size cannot be negative.";
+    const expiry = Number(draft.archiveCacheExpiryDays);
+    if (!Number.isFinite(expiry) || expiry < 0) return "Cache expiry cannot be negative.";
+    return null;
+  };
+
+  const save = async () => {
+    if (!dirty || saving) return;
+    const invalid = problem();
+    if (invalid) {
+      notify(invalid, "error");
+      return;
+    }
+    setSaving(true);
+    const result = await cloud.saveSettings(patch);
+    setSaving(false);
+    if (result) {
+      setDraft(toDraft(result));
+      notify("Cloud settings saved", "success");
+    } else {
+      notify("Could not save Cloud settings.", "error");
+    }
+  };
+
+  const startConnect = async () => {
+    if (cloud.connecting || !cloud.available) return;
+    const clientId = draft.driveClientId.trim();
+    if (clientId !== saved.driveClientId) {
+      const next = await cloud.saveSettings({ driveClientId: clientId });
+      if (!next) {
+        notify("Could not save the OAuth client ID.", "error");
+        return;
+      }
+      setField("driveClientId", next.driveClientId);
+    }
+    await cloud.connect();
+  };
+
+  const disconnect = async () => {
+    const ok = await confirm({
+      title: "Disconnect Google Drive?",
+      body: "Cloud stops scanning and streaming your Drive until you connect again. Indexed media stays on this machine.",
+      confirmLabel: "Disconnect",
+      danger: true,
+    });
+    if (!ok) return;
+    await cloud.disconnect();
+  };
+
+  const chooseFolder = async () => {
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose the archive cache folder",
+      });
+      if (typeof picked === "string") setField("archiveCacheDir", picked);
+    } catch {
+      notify("Could not open the folder picker.", "error");
+    }
+  };
+
+  const used = cloud.account?.storageUsed ?? 0;
+  const total = cloud.account?.storageTotal ?? 0;
+  const percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : null;
+
+  return (
+    <div className="cloud-settings">
+      {cloud.error ? (
+        <div className="cloud-notice is-error" role="alert">
+          <Icon name="alert" size={15} />
+          <span>{cloud.error}</span>
+          <Button variant="text" onClick={() => void cloud.refresh()}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
+
+      <Group
+        title="Google Drive"
+        hint="Cloud reads Drive through an installed-app OAuth flow. The token is stored in the OS keyring, never in the database or this page."
+      >
+        {cloud.drive.connected ? (
+          <div className="cloud-drive">
+            <div className="cloud-drive-id">
+              <Icon name="cloud" size={20} className="cloud-drive-icon" />
+              <div className="cloud-drive-copy">
+                <h3>Google Drive</h3>
+                <p>{cloud.account?.email ?? cloud.drive.email ?? "Connected account"}</p>
+              </div>
+              <Badge tone="good">Connected</Badge>
+            </div>
+
+            {percent !== null ? (
+              <div className="cloud-storage">
+                <div className="cloud-storage-line">
+                  <span>
+                    {formatBytes(used)} of {formatBytes(total)} used
+                  </span>
+                  <span>{percent}%</span>
+                </div>
+                <div
+                  className="cloud-meter"
+                  role="progressbar"
+                  aria-label="Google Drive storage used"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={percent}
+                >
+                  <span style={{ width: `${percent}%` }} />
+                </div>
+              </div>
+            ) : null}
+
+            <div className="cloud-account-actions">
+              <Button
+                icon="refresh"
+                onClick={() => void cloud.refreshAccount()}
+                disabled={cloud.loading}
+              >
+                {cloud.loading ? "Refreshing…" : "Refresh account"}
+              </Button>
+              <Button variant="danger" onClick={() => void disconnect()}>
+                Disconnect
+              </Button>
+            </div>
+          </div>
+        ) : cloud.connecting ? (
+          <div className="cloud-connect-wait" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <span>Waiting for Google sign-in in your browser. This card updates when it returns.</span>
+            <div className="cloud-connect-actions">
+              <Button variant="text" onClick={() => void cloud.cancelConnect()}>
+                Cancel sign-in
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <label className="field cloud-client">
+              <span>OAuth client ID</span>
+              <input
+                value={draft.driveClientId}
+                onChange={(event) => setField("driveClientId", event.target.value)}
+                placeholder="Paste your Google OAuth desktop client ID"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <p className="cloud-field-note">
+              Create a desktop OAuth client in the Google Cloud console and paste its id here. The
+              redirect runs on a loopback port, so nothing is exposed to the network.
+            </p>
+            <div className="cloud-account-actions">
+              <Button
+                variant="primary"
+                icon="cloud"
+                onClick={() => void startConnect()}
+                disabled={!cloud.available}
+              >
+                Connect Google Drive
+              </Button>
+            </div>
+          </>
+        )}
+      </Group>
+
+      <Group
+        title="Scanning"
+        hint="Cloud polls Drive for changes instead of rescanning everything. A longer interval protects your Drive quota."
+      >
+        <Row
+          title="Scan interval"
+          hint="Seconds between Drive change checks. 60 is the default."
+          control={
+            <label className="field cloud-inline-field">
+              <input
+                type="number"
+                min={10}
+                step={10}
+                value={draft.scanIntervalSeconds}
+                onChange={(event) => setField("scanIntervalSeconds", event.target.value)}
+                aria-label="Scan interval in seconds"
+              />
+            </label>
+          }
+        />
+      </Group>
+
+      <Group
+        title="Archive cache"
+        hint="Compressed archive entries are prepared here before playback. Stored entries stream without touching the cache. These apply when archive support arrives in P2."
+      >
+        <div className="field-row cloud-path">
+          <label className="field">
+            <span>Cache directory</span>
+            <input
+              value={draft.archiveCacheDir}
+              onChange={(event) => setField("archiveCacheDir", event.target.value)}
+              placeholder="App data folder"
+              spellCheck={false}
+            />
+          </label>
+          <Button onClick={() => void chooseFolder()}>Choose folder</Button>
+        </div>
+        <div className="field-grid cloud-cache-fields">
+          <label className="field">
+            <span>Maximum size (GB)</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={draft.archiveCacheMaxGb}
+              onChange={(event) => setField("archiveCacheMaxGb", event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Expiry (days)</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={draft.archiveCacheExpiryDays}
+              onChange={(event) => setField("archiveCacheExpiryDays", event.target.value)}
+            />
+          </label>
+        </div>
+      </Group>
+
+      <Group
+        title="Playback"
+        hint="Cloud playback uses Duvy's own player. Language fields take an ISO 639-2 code such as eng or jpn."
+      >
+        <Row
+          title="Resume prompt"
+          hint="Ask before continuing an unfinished title. A title counts as finished at 93%."
+          control={
+            <Toggle
+              checked={draft.resumePrompt}
+              onChange={(value) => setField("resumePrompt", value)}
+              label="Resume prompt"
+            />
+          }
+        />
+        <div className="field-grid">
+          <label className="field">
+            <span>Preferred audio language</span>
+            <input
+              value={draft.preferredAudioLanguage}
+              onChange={(event) => setField("preferredAudioLanguage", event.target.value)}
+              placeholder="eng"
+              spellCheck={false}
+            />
+          </label>
+          <label className="field">
+            <span>Preferred subtitle language</span>
+            <input
+              value={draft.preferredSubtitleLanguage}
+              onChange={(event) => setField("preferredSubtitleLanguage", event.target.value)}
+              placeholder="eng"
+              spellCheck={false}
+            />
+          </label>
+        </div>
+      </Group>
+
+      <Group
+        title="Metadata"
+        hint="Cloud matches Drive files against TMDB, with Cinemeta as the fallback."
+      >
+        <label className="field">
+          <span>TMDB API key</span>
+          <input
+            value={draft.tmdbApiKey}
+            onChange={(event) => setField("tmdbApiKey", event.target.value)}
+            placeholder="Leave blank to use the built-in catalog"
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </label>
+      </Group>
+
+      <div className="cloud-savebar" role="group" aria-label="Save Cloud settings">
+        <p>{dirty ? "Unsaved changes." : "All Cloud settings are saved."}</p>
+        <div className="cloud-savebar-actions">
+          <Button
+            variant="text"
+            onClick={() => setDraft(toDraft(saved))}
+            disabled={!dirty || saving}
+          >
+            Discard
+          </Button>
+          <Button variant="primary" onClick={() => void save()} disabled={!dirty || saving}>
+            {saving ? "Saving…" : "Save changes"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

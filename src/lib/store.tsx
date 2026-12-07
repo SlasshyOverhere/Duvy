@@ -49,6 +49,7 @@ export type Route =
   | { name: "settings"; section?: string }
   | { name: "details"; id: string; type: string; preview?: MetaPreview }
   | { name: "person"; id: number }
+  | { name: "cloud"; section?: string }
   | { name: "player" };
 
 type ToastTone = "info" | "success" | "error";
@@ -184,6 +185,7 @@ const ROUTE_NAMES = new Set<Route["name"]>([
   "settings",
   "details",
   "person",
+  "cloud",
   "player",
 ]);
 
@@ -202,6 +204,7 @@ function sameRoute(a: Route, b: Route): boolean {
   if (a.name === "search" && b.name === "search") return (a.query ?? "") === (b.query ?? "");
   if (a.name === "settings" && b.name === "settings")
     return (a.section ?? "") === (b.section ?? "");
+  if (a.name === "cloud" && b.name === "cloud") return (a.section ?? "") === (b.section ?? "");
   if (a.name === "details" && b.name === "details") return a.id === b.id && a.type === b.type;
   if (a.name === "person" && b.name === "person") return a.id === b.id;
   return true;

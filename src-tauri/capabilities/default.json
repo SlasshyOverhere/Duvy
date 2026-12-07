@@ -86,6 +86,14 @@
     "allow-sync",
     "allow-providers",
     "allow-set-key",
-    "allow-resolve"
+    "allow-resolve",
+    "allow-cloud-drive-status",
+    "allow-cloud-drive-account",
+    "allow-cloud-drive-disconnect",
+    "allow-cloud-drive-connect-start",
+    "allow-cloud-drive-connect-finish",
+    "allow-cloud-drive-cancel",
+    "allow-cloud-settings-get",
+    "allow-cloud-settings-set"
   ]
 }

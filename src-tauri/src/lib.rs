@@ -4,6 +4,7 @@
 //! store, addon HTTP calls, metadata enrichment and playback control.
 
 mod addons;
+mod cloud;
 mod commands;
 mod db;
 mod debrid;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub player: PlayerSlot,
     /// Decoded settings; `None` means "read it again from the database".
     pub settings: RwLock<Option<settings::Settings>>,
+    pub cloud: cloud::CloudState,
 }
 
 #[cfg(test)]
@@ -763,6 +765,7 @@ pub fn run() {
                 http,
                 player: PlayerSlot::new(),
                 settings: RwLock::new(None),
+                cloud: cloud::CloudState::new(),
             });
 
             updates::watch(app.handle().clone());
@@ -849,6 +852,14 @@ pub fn run() {
             debrid::providers,
             debrid::set_key,
             debrid::resolve,
+            cloud::drive::cloud_drive_status,
+            cloud::drive::cloud_drive_account,
+            cloud::drive::cloud_drive_disconnect,
+            cloud::oauth::cloud_drive_connect_start,
+            cloud::oauth::cloud_drive_connect_finish,
+            cloud::oauth::cloud_drive_cancel,
+            cloud::settings::cloud_settings_get,
+            cloud::settings::cloud_settings_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");

@@ -3,6 +3,11 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { rememberLogos } from "./art";
 import { sentry } from "./sentry";
 import type {
+  CloudDriveAccount,
+  CloudDriveStatus,
+  CloudSettings,
+} from "./cloud/types";
+import type {
   AddonInfo,
   AppInfo,
   CastMember,
@@ -562,5 +567,23 @@ export const api = {
     sync: () => call<{ pulled?: number; pushed?: number }>("sync"),
     scrobble: (action: string, key: string, progress: number) =>
       call<null>("scrobble", { action, key, progress }),
+  },
+
+  /**
+   * The Cloud section's commands. The backend is the source of truth for the
+   * shapes; `lib/cloud/store` normalizes every payload before rendering it.
+   */
+  cloud: {
+    driveStatus: () => call<CloudDriveStatus>("cloud_drive_status"),
+    /** Starts OAuth on a loopback listener and returns the authorization URL. */
+    driveConnectStart: () => call<string>("cloud_drive_connect_start"),
+    /** Waits for the browser callback and returns the linked account. */
+    driveConnectFinish: () => call<CloudDriveStatus>("cloud_drive_connect_finish"),
+    driveCancel: () => call<null>("cloud_drive_cancel"),
+    driveDisconnect: () => call<CloudDriveStatus>("cloud_drive_disconnect"),
+    driveAccount: () => call<CloudDriveAccount>("cloud_drive_account"),
+    settingsGet: () => call<CloudSettings>("cloud_settings_get"),
+    settingsSet: (settings: CloudSettings) =>
+      call<CloudSettings>("cloud_settings_set", { settings }),
   },
 };

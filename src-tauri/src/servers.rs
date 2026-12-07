@@ -884,6 +884,7 @@ mod tests {
             http: reqwest::Client::new(),
             player: crate::PlayerSlot::new(),
             settings: std::sync::RwLock::new(None),
+            cloud: crate::cloud::CloudState::new(),
         };
 
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
