@@ -1,0 +1,5 @@
+[build]
+rustc = "C:\\Users\\suman\\AppData\\Local\\Rust199\\Rust\\bin\\rustc.exe"
+
+[net]
+git-fetch-with-cli = true

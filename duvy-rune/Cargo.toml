@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/duvy-core", "crates/duvy-app"]
+
+[workspace.package]
+version = "0.1.17"
+edition = "2024"
+license = "MIT"
+authors = ["Duvy contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.41", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "json", "gzip", "brotli", "rustls", "http2", "charset", "form", "query",
+] }
+tokio = { version = "1", features = ["process", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
+url = "2"
+keyring = "4"
+rune = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+
+# Rune pins: every patch must share the same rev as the rune dependency.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "e821b305da3f5955a15e6a74e39e15c20fbdd67e" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "unwind"
+strip = true

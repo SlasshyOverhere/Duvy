@@ -1,0 +1,1047 @@
+//! Local SQLite store: addons, library, watch progress and settings.
+//!
+//! The store is deliberately small and synchronous. Every query here touches a
+//! few hundred rows at most, so a single WAL-mode connection behind a mutex is
+//! both simpler and faster than a pool.
+
+use crate::playback_log;
+use crate::secret::{self, SecretError};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Db(pub Mutex<Connection>);
+
+impl Db {
+    /// A lock a panic cannot brick, the same call `settings::load_cached` makes:
+    /// the payload is a connection handle, so a poisoned guard still works.
+    pub fn conn(&self) -> MutexGuard<'_, Connection> {
+        match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                playback_log::mark("database lock was poisoned; continuing");
+                poisoned.into_inner()
+            }
+        }
+    }
+}
+
+/// Share of a title's duration after which it counts as finished.
+pub const FINISHED_AT: f64 = 0.9;
+
+// A second instance holding the file must wait for the lock, not fail.
+const PRAGMAS: &str = r#"
+PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -16000;
+PRAGMA mmap_size = 134217728;
+PRAGMA temp_store = MEMORY;
+"#;
+
+// IF NOT EXISTS throughout: databases written before versioning existed already
+// hold these tables and must only be stamped as version 1, not rebuilt.
+const V1: &str = r#"
+CREATE TABLE IF NOT EXISTS addons (
+  url          TEXT PRIMARY KEY,
+  addon_id     TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  manifest     TEXT NOT NULL,
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  position     INTEGER NOT NULL DEFAULT 0,
+  installed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library (
+  id         TEXT PRIMARY KEY,
+  media_type TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  poster     TEXT,
+  background TEXT,
+  added_at   INTEGER NOT NULL,
+  meta       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS progress (
+  key           TEXT PRIMARY KEY,
+  meta_id       TEXT NOT NULL,
+  media_type    TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  poster        TEXT,
+  background    TEXT,
+  season        INTEGER,
+  episode       INTEGER,
+  episode_title TEXT,
+  position      REAL NOT NULL DEFAULT 0,
+  duration      REAL NOT NULL DEFAULT 0,
+  updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watched (
+  key        TEXT PRIMARY KEY,
+  meta_id    TEXT NOT NULL,
+  watched    INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS people (
+  key        TEXT PRIMARY KEY,
+  photo      TEXT NOT NULL,
+  checked_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_progress_meta ON progress(meta_id);
+CREATE INDEX IF NOT EXISTS idx_progress_updated ON progress(updated_at);
+CREATE INDEX IF NOT EXISTS idx_watched_meta ON watched(meta_id);
+CREATE INDEX IF NOT EXISTS idx_library_added ON library(added_at);
+"#;
+
+const V2: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_progress_meta_updated ON progress(meta_id, updated_at DESC);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2];
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    crate::platform::owner_only(path);
+    let conn = Connection::open(path)?;
+    conn.execute_batch(PRAGMAS)?;
+    migrate(&conn)?;
+    prune_progress(&conn)?;
+    Ok(conn)
+}
+
+/// Playheads older than a year are noise; watched history is the user's, kept.
+/// A finished row stays because the Watched list reads its name and artwork
+/// from it, and losing that would leave a bare id on screen.
+fn prune_progress(conn: &Connection) -> rusqlite::Result<()> {
+    const YEAR_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+    conn.execute(
+        "DELETE FROM progress
+          WHERE updated_at < ?1
+            AND NOT (duration > 0 AND position >= duration * ?2)",
+        params![now() - YEAR_MS, FINISHED_AT],
+    )?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", index as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Addons
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAddon {
+    pub url: String,
+    pub addon_id: String,
+    pub name: String,
+    pub manifest: Value,
+    pub enabled: bool,
+    pub position: i64,
+}
+
+impl StoredAddon {
+    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        let manifest: String = row.get(3)?;
+        Ok(Self {
+            url: row.get(0)?,
+            addon_id: row.get(1)?,
+            name: row.get(2)?,
+            manifest: serde_json::from_str(&manifest).unwrap_or(Value::Null),
+            enabled: row.get::<_, i64>(4)? != 0,
+            position: row.get(5)?,
+        })
+    }
+}
+
+pub fn list_addons(conn: &Connection) -> rusqlite::Result<Vec<StoredAddon>> {
+    let mut stmt = conn.prepare(
+        "SELECT url, addon_id, name, manifest, enabled, position FROM addons ORDER BY position, name",
+    )?;
+    let rows = stmt.query_map([], StoredAddon::from_row)?;
+    rows.collect()
+}
+
+/// Just the URLs: dedupe and lookup work has no use for the parsed manifest.
+pub fn list_addon_urls(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT url FROM addons ORDER BY position, name")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+pub fn upsert_addon(
+    conn: &Connection,
+    url: &str,
+    addon_id: &str,
+    name: &str,
+    manifest: &Value,
+) -> rusqlite::Result<()> {
+    let position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM addons",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO addons (url, addon_id, name, manifest, enabled, position, installed_at)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
+         ON CONFLICT(url) DO UPDATE SET addon_id = ?2, name = ?3, manifest = ?4",
+        params![
+            url,
+            addon_id,
+            name,
+            serde_json::to_string(manifest).unwrap_or_default(),
+            position,
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn remove_addon(conn: &Connection, url: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM addons WHERE url = ?1", params![url])?;
+    Ok(())
+}
+
+pub fn set_addon_enabled(conn: &Connection, url: &str, enabled: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE addons SET enabled = ?2 WHERE url = ?1",
+        params![url, enabled as i64],
+    )?;
+    Ok(())
+}
+
+/// Swap an addon with its neighbour. Positions are flattened to row order first
+/// so rows that share a value still move exactly one step.
+pub fn move_addon(conn: &Connection, url: &str, delta: i32) -> rusqlite::Result<()> {
+    // Only the urls are needed here: parsing every manifest would be wasted work.
+    let urls = list_addon_urls(conn)?;
+    let Some(index) = urls.iter().position(|u| u == url) else {
+        return Ok(());
+    };
+    let target = index as i64 + delta as i64;
+    if delta == 0 || target < 0 || target as usize >= urls.len() {
+        return Ok(());
+    }
+    let target = target as usize;
+    let tx = conn.unchecked_transaction()?;
+    for (slot, addon_url) in urls.iter().enumerate() {
+        tx.execute(
+            "UPDATE addons SET position = ?2 WHERE url = ?1",
+            params![addon_url, slot as i64],
+        )?;
+    }
+    tx.execute(
+        "UPDATE addons SET position = ?2 WHERE url = ?1",
+        params![urls[index], target as i64],
+    )?;
+    tx.execute(
+        "UPDATE addons SET position = ?2 WHERE url = ?1",
+        params![urls[target], index as i64],
+    )?;
+    tx.commit()
+}
+
+// ---------------------------------------------------------------------------
+// Library
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItem {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub name: String,
+    pub poster: Option<String>,
+    pub background: Option<String>,
+    pub added_at: i64,
+    pub meta: Option<Value>,
+}
+
+pub fn list_library(conn: &Connection) -> rusqlite::Result<Vec<LibraryItem>> {
+    // `meta` is write-only: nothing reads it back, so the blob stays in the row.
+    let mut stmt = conn.prepare(
+        "SELECT id, media_type, name, poster, background, added_at
+         FROM library ORDER BY added_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(LibraryItem {
+            id: row.get(0)?,
+            media_type: row.get(1)?,
+            name: row.get(2)?,
+            poster: row.get(3)?,
+            background: row.get(4)?,
+            added_at: row.get(5)?,
+            meta: None,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn add_to_library(conn: &Connection, item: &LibraryItem) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO library (id, media_type, name, poster, background, added_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+           name = ?3, poster = ?4, background = ?5, meta = ?7",
+        params![
+            item.id,
+            item.media_type,
+            item.name,
+            item.poster,
+            item.background,
+            now(),
+            item.meta.as_ref().map(|m| m.to_string())
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn remove_from_library(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM library WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressItem {
+    pub key: String,
+    pub meta_id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub name: String,
+    pub poster: Option<String>,
+    pub background: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub episode_title: Option<String>,
+    pub position: f64,
+    pub duration: f64,
+    pub updated_at: i64,
+}
+
+impl ProgressItem {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            key: row.get(0)?,
+            meta_id: row.get(1)?,
+            media_type: row.get(2)?,
+            name: row.get(3)?,
+            poster: row.get(4)?,
+            background: row.get(5)?,
+            season: row.get(6)?,
+            episode: row.get(7)?,
+            episode_title: row.get(8)?,
+            position: row.get(9)?,
+            duration: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+}
+
+pub fn list_progress(conn: &Connection) -> rusqlite::Result<Vec<ProgressItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, meta_id, media_type, name, poster, background, season, episode,
+                episode_title, position, duration, updated_at
+         FROM progress
+         WHERE duration > 0 AND position > 5
+         ORDER BY updated_at DESC LIMIT 60",
+    )?;
+    let rows = stmt.query_map([], ProgressItem::from_row)?;
+    rows.collect()
+}
+
+/// Every progress row, newest first. Sync needs the full set, not the 60 the
+/// Continue Watching row shows.
+pub fn all_progress(conn: &Connection) -> rusqlite::Result<Vec<ProgressItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, meta_id, media_type, name, poster, background, season, episode,
+                episode_title, position, duration, updated_at
+         FROM progress ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], ProgressItem::from_row)?;
+    rows.collect()
+}
+
+/// One card per title for the home screen: the newest episode for the title,
+/// unless that one is finished. Anything marked watched, or played past 90%,
+/// belongs in the Watched list.
+pub fn list_continue_watching(conn: &Connection) -> rusqlite::Result<Vec<ProgressItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, meta_id, media_type, name, poster, background, season, episode,
+                episode_title, position, duration, updated_at
+         FROM (
+           SELECT progress.*,
+                  ROW_NUMBER() OVER (
+             PARTITION BY meta_id ORDER BY updated_at DESC, season DESC, episode DESC, key DESC
+           ) AS rn
+           FROM progress
+           WHERE duration > 0
+         )
+         -- The newest row is picked first: excluding finished rows before the
+         -- ranking would promote an older episode and move the card backwards.
+         WHERE rn = 1
+           AND position > 5
+           AND position < duration * ?1
+           -- Only a finished mark newer than the position hides the title.
+           -- One left over from an earlier run must not outrank playback
+           -- that happened after it.
+           AND key NOT IN (
+             SELECT w.key FROM watched w
+             JOIN progress p ON p.key = w.key
+             WHERE w.watched = 1 AND w.updated_at > p.updated_at
+           )
+         ORDER BY updated_at DESC, season DESC, episode DESC, key DESC
+         LIMIT 30",
+    )?;
+    let rows = stmt.query_map(params![FINISHED_AT], ProgressItem::from_row)?;
+    rows.collect()
+}
+
+pub fn get_progress(conn: &Connection, key: &str) -> rusqlite::Result<Option<ProgressItem>> {
+    conn.query_row(
+        "SELECT key, meta_id, media_type, name, poster, background, season, episode,
+                episode_title, position, duration, updated_at
+         FROM progress WHERE key = ?1",
+        params![key],
+        ProgressItem::from_row,
+    )
+    .optional()
+}
+
+#[cfg(test)]
+pub fn save_progress(conn: &Connection, p: &ProgressItem) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    write_progress(&tx, p)?;
+    tx.commit()
+}
+
+/// One transaction for the ticker: the watched mark and the playhead together.
+pub fn save_playback(conn: &Connection, p: &ProgressItem, watched: bool) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if watched {
+        mark_watched(&tx, &p.key, &p.meta_id)?;
+    } else {
+        // A whole-show mark from the card menu has to go too: it carries the
+        // meta id as its key, so the per-episode delete in write_progress
+        // never reaches it.
+        unwatch(&tx, &p.meta_id, &p.meta_id)?;
+    }
+    write_progress(&tx, p)?;
+    tx.commit()
+}
+
+fn write_progress(conn: &Connection, p: &ProgressItem) -> rusqlite::Result<()> {
+    // Container metadata can report a duration shorter than the playhead.
+    let position = if p.duration > 0.0 {
+        p.position.clamp(0.0, p.duration)
+    } else {
+        p.position
+    };
+    // A caller that stamped the row keeps its stamp; the ticker passes its own.
+    let updated_at = if p.updated_at > 0 {
+        p.updated_at
+    } else {
+        now()
+    };
+    conn.execute(
+        "INSERT INTO progress (key, meta_id, media_type, name, poster, background, season,
+                               episode, episode_title, position, duration, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(key) DO UPDATE SET
+           meta_id = ?2, media_type = ?3, name = ?4, poster = ?5, background = ?6,
+           season = ?7, episode = ?8, episode_title = ?9, position = ?10,
+           duration = ?11, updated_at = ?12",
+        params![
+            p.key,
+            p.meta_id,
+            p.media_type,
+            p.name,
+            p.poster,
+            p.background,
+            p.season,
+            p.episode,
+            p.episode_title,
+            position,
+            p.duration,
+            updated_at
+        ],
+    )?;
+    // A position short of the end means the title is being watched again, so a
+    // finished mark from an earlier run no longer applies. A tombstone keeps
+    // that decision through a later sync.
+    if p.duration > 0.0 && position < p.duration * FINISHED_AT {
+        unwatch(conn, &p.key, &p.meta_id)?;
+    }
+    Ok(())
+}
+
+pub fn clear_progress(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    // The mark and the playhead both leave tombstones, not holes: the next
+    // Stremio, Nuvio or Trakt pull would otherwise put the remote rows back.
+    let meta_id: Option<String> = match tx
+        .query_row(
+            "SELECT meta_id FROM progress WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        Some(meta_id) => Some(meta_id),
+        None => tx
+            .query_row(
+                "SELECT meta_id FROM watched WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    if let Some(meta_id) = meta_id {
+        // A watched row can arrive without a playhead, so the tombstone is
+        // inserted rather than only updated.
+        let (season, episode) = episode_of(key);
+        tx.execute(
+            "INSERT INTO progress (key, meta_id, media_type, name, season, episode,
+                                   position, duration, updated_at)
+             VALUES (?1, ?2, ?3, ?2, ?4, ?5, 0, 0, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+               position = 0, duration = 0, episode_title = NULL, updated_at = ?6",
+            params![
+                key,
+                meta_id,
+                if season.is_some() { "series" } else { "movie" },
+                season,
+                episode,
+                now()
+            ],
+        )?;
+        unwatch(&tx, key, &meta_id)?;
+    }
+    tx.commit()
+}
+
+/// When a local clear tombstoned `key`, so a pull can tell how old a remote
+/// row must be before it is allowed to bring the title back.
+pub fn cleared_at(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT updated_at FROM progress WHERE key = ?1 AND duration <= 0",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Drops watching history only. Library, addons, settings and people stay, so
+/// switching Nuvio profile or account starts from a clean slate.
+pub fn clear_history(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM progress", [])?;
+    tx.execute("DELETE FROM watched", [])?;
+    tx.commit()
+}
+
+/// Progress rows that arrived from the account with nothing but an id, one
+/// entry per title so a 40-episode show costs one lookup instead of forty.
+pub fn progress_missing_meta(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT meta_id, media_type FROM progress
+         WHERE meta_id LIKE 'tt%'
+           AND (name IS NULL OR name = '' OR name LIKE 'tt%'
+                OR poster IS NULL OR poster = '')
+         GROUP BY meta_id
+         ORDER BY MAX(updated_at) DESC LIMIT 40",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+/// Patch the identity of every row of a title without touching playheads.
+pub fn set_progress_meta(
+    conn: &Connection,
+    meta_id: &str,
+    name: &str,
+    poster: Option<&str>,
+    background: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE progress
+         SET name = CASE WHEN name IS NULL OR name = '' OR name LIKE 'tt%' THEN ?2 ELSE name END,
+             poster = COALESCE(NULLIF(poster, ''), ?3),
+             background = COALESCE(NULLIF(background, ''), ?4)
+         WHERE meta_id = ?1",
+        params![meta_id, name, poster, background],
+    )?;
+    Ok(())
+}
+
+/// One title can arrive under two ids: the IMDb one addons stream and the TMDB
+/// one a list row carried. Fold the stale id's rows onto the real one.
+pub fn adopt_meta(conn: &Connection, stale: &str, real: &str) -> rusqlite::Result<()> {
+    if stale == real || !stale.starts_with("tmdb:") || !real.starts_with("tt") {
+        return Ok(());
+    }
+    // Nothing to fold in the common case, so skip the write transaction.
+    let present: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM progress WHERE meta_id = ?1)
+             OR EXISTS (SELECT 1 FROM watched WHERE meta_id = ?1)
+             OR EXISTS (SELECT 1 FROM library WHERE id = ?1)",
+        params![stale],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO progress (key, meta_id, media_type, name, poster, background, season,
+                               episode, episode_title, position, duration, updated_at)
+         SELECT ?2 || substr(key, length(?1) + 1), ?2, media_type, name, poster, background,
+                season, episode, episode_title, position, duration, updated_at
+         FROM progress WHERE meta_id = ?1
+         ON CONFLICT(key) DO UPDATE SET
+           meta_id = ?2, media_type = excluded.media_type, name = excluded.name,
+           poster = excluded.poster, background = excluded.background, season = excluded.season,
+           episode = excluded.episode, episode_title = excluded.episode_title,
+           position = excluded.position, duration = excluded.duration,
+           updated_at = excluded.updated_at
+         -- A tie goes to the real playhead, not the zero-duration placeholder.
+         WHERE excluded.updated_at > progress.updated_at
+            OR (excluded.updated_at = progress.updated_at
+                AND excluded.duration > progress.duration)",
+        params![stale, real],
+    )?;
+    tx.execute("DELETE FROM progress WHERE meta_id = ?1", params![stale])?;
+    tx.execute(
+        "INSERT INTO watched (key, meta_id, watched, updated_at)
+         SELECT ?2 || substr(key, length(?1) + 1), ?2, watched, updated_at
+         FROM watched WHERE meta_id = ?1
+         ON CONFLICT(key) DO UPDATE SET
+           meta_id = ?2, watched = excluded.watched, updated_at = excluded.updated_at
+         -- A tie goes to the mark; a tombstone only blocks an older remote one.
+         WHERE excluded.updated_at > watched.updated_at
+            OR (excluded.updated_at = watched.updated_at
+                AND excluded.watched > watched.watched)",
+        params![stale, real],
+    )?;
+    tx.execute("DELETE FROM watched WHERE meta_id = ?1", params![stale])?;
+    tx.execute(
+        "UPDATE OR IGNORE library SET id = ?2 WHERE id = ?1",
+        params![stale, real],
+    )?;
+    tx.execute("DELETE FROM library WHERE id = ?1", params![stale])?;
+    tx.commit()
+}
+
+/// Library rows that arrived from the account with nothing but an id.
+pub fn library_missing_meta(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, media_type FROM library
+         WHERE id LIKE 'tt%'
+           AND (name IS NULL OR name = '' OR name LIKE 'tt%'
+                OR poster IS NULL OR poster = '')
+         ORDER BY added_at DESC LIMIT 40",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn set_library_meta(
+    conn: &Connection,
+    id: &str,
+    name: &str,
+    poster: Option<&str>,
+    background: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE library
+         SET name = CASE WHEN name IS NULL OR name = '' OR name LIKE 'tt%' THEN ?2 ELSE name END,
+             poster = COALESCE(NULLIF(poster, ''), ?3),
+             background = COALESCE(NULLIF(background, ''), ?4)
+         WHERE id = ?1",
+        params![id, name, poster, background],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Watched
+// ---------------------------------------------------------------------------
+
+pub fn set_watched(
+    conn: &Connection,
+    key: &str,
+    meta_id: &str,
+    watched: bool,
+) -> rusqlite::Result<()> {
+    if watched {
+        let tx = conn.unchecked_transaction()?;
+        mark_watched(&tx, key, meta_id)?;
+        tx.commit()?;
+    } else {
+        // The mark goes either way; the playhead only when it is what made the
+        // title count as watched, so unmarking keeps the resume point.
+        let tx = conn.unchecked_transaction()?;
+        unwatch(&tx, key, meta_id)?;
+        tx.execute(
+            "DELETE FROM progress WHERE key = ?1
+               AND duration > 0 AND position >= duration * ?2",
+            params![key, FINISHED_AT],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Clearing a mark leaves a tombstone rather than a hole, so an older remote
+/// mark cannot resurrect the title on the next sync.
+fn unwatch(conn: &Connection, key: &str, meta_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO watched (key, meta_id, watched, updated_at) VALUES (?1, ?2, 0, ?3)
+         ON CONFLICT(key) DO UPDATE SET watched = 0, updated_at = ?3",
+        params![key, meta_id, now()],
+    )?;
+    Ok(())
+}
+
+/// Every explicit mark for one title, keyed per episode. `list_watched_items`
+/// collapses to one row per title for history; episode ticks need them all.
+pub fn list_watched_marks(
+    conn: &Connection,
+    meta_id: &str,
+) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut stmt =
+        conn.prepare("SELECT key, updated_at FROM watched WHERE watched = 1 AND meta_id = ?1")?;
+    let rows = stmt.query_map(params![meta_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// Every explicit mark, per episode. `list_watched_items` collapses to one row
+/// per title, which hides the earlier finished episodes of a show.
+pub fn all_watched_keys(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT key FROM watched WHERE watched = 1")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// `metaId`, or `metaId:season:episode` for an episode. Ids may contain colons.
+fn episode_of(key: &str) -> (Option<i64>, Option<i64>) {
+    let parts: Vec<&str> = key.rsplitn(3, ':').collect();
+    if parts.len() == 3
+        && let (Ok(episode), Ok(season)) = (parts[0].parse(), parts[1].parse())
+    {
+        return (Some(season), Some(episode));
+    }
+    (None, None)
+}
+
+fn mark_watched(conn: &Connection, key: &str, meta_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO watched (key, meta_id, watched, updated_at) VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(key) DO UPDATE SET meta_id = ?2, watched = 1, updated_at = ?3",
+        params![key, meta_id, now()],
+    )?;
+    // A mark with no playhead still needs a row to borrow a name and art from,
+    // and to be repaired later. Zero duration keeps it out of every list.
+    let (season, episode) = episode_of(key);
+    conn.execute(
+        "INSERT INTO progress (key, meta_id, media_type, name, season, episode,
+                               position, duration, updated_at)
+         VALUES (?1, ?2, ?3, ?2, ?4, ?5, 0, 0, ?6)
+         ON CONFLICT(key) DO NOTHING",
+        params![
+            key,
+            meta_id,
+            if season.is_some() { "series" } else { "movie" },
+            season,
+            episode,
+            now()
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn list_watched(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT key FROM watched WHERE watched = 1")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedItem {
+    /// The exact episode or movie key the mark belongs to.
+    pub key: String,
+    pub meta_id: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub name: String,
+    pub poster: Option<String>,
+    pub background: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub watched_at: i64,
+}
+
+/// Everything already finished, one row per title: the account's explicit
+/// watched marks plus anything played past 90%. Titles that only ever existed
+/// as an id in the account borrow their name and artwork from the library.
+pub fn list_watched_items(conn: &Connection) -> rusqlite::Result<Vec<WatchedItem>> {
+    let mut stmt = conn.prepare(
+        "WITH marks AS (
+           SELECT w.key, w.meta_id, w.updated_at AS at, p.season, p.episode FROM watched w
+           LEFT JOIN progress p ON p.key = w.key
+           WHERE w.watched = 1
+             -- Playback after a mark means the title is being watched again,
+             -- so the completed entry has to go.
+             AND NOT EXISTS (
+               SELECT 1 FROM progress p
+               WHERE p.key = w.key
+                 AND p.duration > 0
+                 AND p.position < p.duration * ?1
+                 AND p.updated_at > w.updated_at
+             )
+           UNION ALL
+           SELECT key, meta_id, updated_at, season, episode FROM progress
+           WHERE duration > 0 AND position >= duration * ?1
+         ),
+         newest AS (
+           SELECT key, meta_id, at FROM (
+             SELECT key, meta_id, at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY meta_id
+                      ORDER BY at DESC, season DESC, episode DESC, key DESC
+                    ) AS rn
+             FROM marks
+           ) WHERE rn = 1
+         )
+         SELECT n.meta_id, n.key, n.at,
+                COALESCE(p.media_type, b.media_type, 'movie'),
+                COALESCE(NULLIF(p.name, ''), NULLIF(b.name, ''), n.meta_id),
+                COALESCE(p.poster, b.poster),
+                COALESCE(p.background, b.background),
+                p.season, p.episode
+         FROM newest n
+         LEFT JOIN progress p ON p.key = n.key
+         LEFT JOIN library b ON b.id = n.meta_id
+         ORDER BY n.at DESC
+         LIMIT 300",
+    )?;
+    let rows = stmt.query_map(params![FINISHED_AT], |row| {
+        Ok(WatchedItem {
+            meta_id: row.get(0)?,
+            key: row.get(1)?,
+            watched_at: row.get(2)?,
+            media_type: row.get(3)?,
+            name: row.get(4)?,
+            poster: row.get(5)?,
+            background: row.get(6)?,
+            season: row.get(7)?,
+            episode: row.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Every title the viewer has touched in any way: finished, marked watched, or
+/// only started. Used to keep recommendations clear of anything already seen.
+pub fn touched_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT meta_id FROM progress UNION SELECT meta_id FROM watched")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    rows.collect()
+}
+
+// ---------------------------------------------------------------------------
+// People (headshots)
+// ---------------------------------------------------------------------------
+
+/// Headshots are keyed by title and name, because a lookup that missed is worth
+/// remembering too: an empty string means "asked, nothing found".
+pub fn people_photo(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT photo FROM people WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub fn set_people_photo(conn: &Connection, key: &str, photo: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO people (key, photo, checked_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET photo = ?2, checked_at = ?3",
+        params![key, photo, now()],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+pub fn read_kv(conn: &Connection, key: &str) -> Result<Option<Value>, SecretError> {
+    let Some(raw) = read_row(conn, key)? else {
+        return Ok(None);
+    };
+    let json = if secret::is_protected(&raw) {
+        secret::load(key)?
+    } else if secret::is_legacy(&raw) {
+        secret::decode_legacy(&raw)?
+    } else {
+        raw
+    };
+    parse(key, json)
+}
+
+/// Credentials: the row holds a marker and the value lives in the protected
+/// store. Legacy rows are moved over on first read.
+pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, SecretError> {
+    let Some(raw) = read_row(conn, key)? else {
+        return Ok(None);
+    };
+    if secret::is_protected(&raw) {
+        return parse(key, secret::load(key)?);
+    }
+    let plain = if secret::is_legacy(&raw) {
+        secret::decode_legacy(&raw)?
+    } else {
+        raw
+    };
+    secret::store(key, &plain)?;
+    conn.execute(
+        "UPDATE settings SET value = ?2 WHERE key = ?1",
+        params![key, secret::marker()],
+    )?;
+    parse(key, plain)
+}
+
+fn read_row(conn: &Connection, key: &str) -> Result<Option<String>, SecretError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn parse(key: &str, json: String) -> Result<Option<Value>, SecretError> {
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|error| SecretError::Decode(format!("{key}: {error}")))
+}
+
+pub fn write_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), SecretError> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
+pub fn write_secret_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), SecretError> {
+    secret::store(key, &value.to_string())?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        params![key, secret::marker()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+pub fn delete_secret_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
+    delete_kv(conn, key)?;
+    secret::remove(key)
+}
+
+/// `Ok(None)` is a fresh install; an error means the row exists but its value
+/// could not be recovered, which the caller must not overwrite.
+pub fn read_settings(conn: &Connection) -> Result<Option<Value>, SecretError> {
+    read_secret_kv(conn, "app")
+}
+
+pub fn write_settings(conn: &Connection, value: &Value) -> Result<(), SecretError> {
+    write_secret_kv(conn, "app", value)
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+
+    fn urls(conn: &Connection) -> Vec<String> {
+        list_addons(conn)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.url)
+            .collect()
+    }
+
+    #[test]
+    fn moving_swaps_one_neighbour() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1).unwrap();
+        for url in ["https://a", "https://b", "https://c"] {
+            upsert_addon(&conn, url, url, url, &Value::Null).unwrap();
+        }
+
+        move_addon(&conn, "https://b", -1).unwrap();
+        assert_eq!(urls(&conn), ["https://b", "https://a", "https://c"]);
+        move_addon(&conn, "https://b", -1).unwrap();
+        assert_eq!(
+            urls(&conn),
+            ["https://b", "https://a", "https://c"],
+            "top stays put"
+        );
+        move_addon(&conn, "https://a", 1).unwrap();
+        assert_eq!(urls(&conn), ["https://b", "https://c", "https://a"]);
+
+        // Rows left sharing a position still move a single step.
+        conn.execute("UPDATE addons SET position = 0", []).unwrap();
+        move_addon(&conn, "https://c", -1).unwrap();
+        assert_eq!(urls(&conn), ["https://a", "https://c", "https://b"]);
+    }
+}
+
+// Nested under db so the db:: test filter reaches the store tests.
+#[cfg(test)]
+#[path = "db_tests.rs"]
+mod db_tests;

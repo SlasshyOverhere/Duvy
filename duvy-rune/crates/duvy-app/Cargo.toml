@@ -1,0 +1,12 @@
+[package]
+name = "duvy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+duvy-core = { path = "../duvy-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
