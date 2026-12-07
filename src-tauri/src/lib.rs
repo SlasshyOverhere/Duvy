@@ -46,6 +46,8 @@ pub struct AppState {
 #[cfg(test)]
 mod command_tests;
 #[cfg(test)]
+mod cloud_tests;
+#[cfg(test)]
 mod db_tests;
 
 /// Irreversible actions ask first, in a native dialog no page script can press.
@@ -860,6 +862,27 @@ pub fn run() {
             cloud::oauth::cloud_drive_cancel,
             cloud::settings::cloud_settings_get,
             cloud::settings::cloud_settings_set,
+            cloud::library::cloud_folders,
+            cloud::library::cloud_add_folder,
+            cloud::library::cloud_remove_folder,
+            cloud::library::cloud_library,
+            cloud::library::cloud_episodes,
+            cloud::library::cloud_media_info,
+            cloud::library::cloud_recently_added,
+            cloud::library::cloud_continue_watching,
+            cloud::library::cloud_stats,
+            cloud::library::cloud_search,
+            cloud::library::cloud_resume_info,
+            cloud::library::cloud_update_progress,
+            cloud::library::cloud_clear_progress,
+            cloud::library::cloud_mark_complete,
+            cloud::library::cloud_fix_match,
+            cloud::library::cloud_refresh_series,
+            cloud::scan::cloud_scan_folder,
+            cloud::scan::cloud_scan_all,
+            cloud::scan::cloud_check_changes,
+            cloud::scan::cloud_scan_status,
+            cloud::scan::cloud_cancel_scan,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");

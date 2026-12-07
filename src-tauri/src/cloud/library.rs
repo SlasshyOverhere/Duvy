@@ -1,0 +1,1246 @@
+//! Cloud library: the `cloud_*` tables' shared queries and the library
+//! commands. The scan pipeline in `scan.rs` writes through these helpers.
+
+use super::{drive, enrich, parse, settings};
+use crate::AppState;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+/// SlasshyVault parity: playback past this share of the duration is finished.
+pub(crate) const COMPLETE_AT: f64 = 0.93;
+
+// ---------------------------------------------------------------------------
+// IPC types
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudFolder {
+    pub id: i64,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub auto_scan: bool,
+    pub last_scanned: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMedia {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub episode_title: Option<String>,
+    pub still_path: Option<String>,
+    pub duration_seconds: Option<f64>,
+    pub resume_position_seconds: f64,
+    pub last_watched: Option<String>,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub is_cloud: bool,
+    pub cloud_file_id: Option<String>,
+    pub file_size_bytes: Option<i64>,
+    pub indexed_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStats {
+    pub movies: i64,
+    pub shows: i64,
+    pub episodes: i64,
+    pub bytes: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudResume {
+    pub position: f64,
+    pub duration: f64,
+    pub percent: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudLibraryFilter {
+    pub media_type: Option<String>,
+    pub query: Option<String>,
+    pub parent_id: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/// Milliseconds to `YYYY-MM-DDTHH:MM:SSZ`. `last_watched` is ISO text for
+/// SlasshyVault parity, and ISO sorts like the clock it describes.
+pub(crate) fn iso_timestamp(millis: i64) -> String {
+    let secs = millis.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (time / 3600, (time % 3600) / 60, time % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn iso_now() -> String {
+    iso_timestamp(crate::db::now())
+}
+
+// ---------------------------------------------------------------------------
+// cloud_kv
+// ---------------------------------------------------------------------------
+
+pub(crate) fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM cloud_kv WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn kv_set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO cloud_kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        params![key, value],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn kv_delete(conn: &Connection, key: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM cloud_kv WHERE key = ?1", params![key])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tracked folders
+// ---------------------------------------------------------------------------
+
+fn folder_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudFolder> {
+    Ok(CloudFolder {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        folder_name: row.get(2)?,
+        auto_scan: row.get::<_, i64>(3)? != 0,
+        last_scanned: row.get(4)?,
+    })
+}
+
+const FOLDER_COLUMNS: &str = "id, folder_id, folder_name, auto_scan, last_scanned";
+
+pub(crate) fn list_folders(conn: &Connection) -> rusqlite::Result<Vec<CloudFolder>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FOLDER_COLUMNS} FROM cloud_folders ORDER BY folder_name COLLATE NOCASE, id"
+    ))?;
+    let rows = stmt.query_map([], folder_from_row)?;
+    rows.collect()
+}
+
+pub(crate) fn folder_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<CloudFolder>> {
+    conn.query_row(
+        &format!("SELECT {FOLDER_COLUMNS} FROM cloud_folders WHERE id = ?1"),
+        params![id],
+        folder_from_row,
+    )
+    .optional()
+}
+
+fn folder_by_drive_id(conn: &Connection, folder_id: &str) -> rusqlite::Result<Option<CloudFolder>> {
+    conn.query_row(
+        &format!("SELECT {FOLDER_COLUMNS} FROM cloud_folders WHERE folder_id = ?1"),
+        params![folder_id],
+        folder_from_row,
+    )
+    .optional()
+}
+
+pub(crate) fn add_folder(
+    conn: &Connection,
+    folder_id: &str,
+    folder_name: &str,
+) -> rusqlite::Result<CloudFolder> {
+    conn.execute(
+        "INSERT INTO cloud_folders (folder_id, folder_name, auto_scan, created_at)
+         VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(folder_id) DO UPDATE SET folder_name = excluded.folder_name",
+        params![folder_id, folder_name, crate::db::now()],
+    )?;
+    folder_by_drive_id(conn, folder_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub(crate) fn remove_folder(conn: &Connection, id: i64) -> rusqlite::Result<Vec<CloudFolder>> {
+    conn.execute("DELETE FROM cloud_folders WHERE id = ?1", params![id])?;
+    list_folders(conn)
+}
+
+pub(crate) fn mark_folder_scanned(
+    conn: &Connection,
+    id: i64,
+    at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE cloud_folders SET last_scanned = ?2 WHERE id = ?1",
+        params![id, at],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Index failures
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudFailure {
+    pub cloud_file_id: String,
+    pub file_name: Option<String>,
+    pub last_error: Option<String>,
+}
+
+pub(crate) fn record_failure(
+    conn: &Connection,
+    file_id: &str,
+    file_name: &str,
+    error: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO cloud_index_failures (cloud_file_id, file_name, last_error, last_attempt)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(cloud_file_id) DO UPDATE SET
+           file_name = excluded.file_name,
+           last_error = excluded.last_error,
+           last_attempt = excluded.last_attempt",
+        params![file_id, file_name, error, crate::db::now()],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn clear_failure(conn: &Connection, file_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM cloud_index_failures WHERE cloud_file_id = ?1",
+        params![file_id],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn pending_failures(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<CloudFailure>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT cloud_file_id, file_name, last_error FROM cloud_index_failures
+             ORDER BY last_attempt ASC, cloud_file_id LIMIT ?1",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            Ok(CloudFailure {
+                cloud_file_id: row.get(0)?,
+                file_name: row.get(1)?,
+                last_error: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Media rows
+// ---------------------------------------------------------------------------
+
+/// The columns `CloudMedia` reads, always with the table aliased as `m`.
+const MEDIA_COLUMNS: &str = "m.id, m.parent_id, m.media_type, m.title, m.year, m.overview,
+    m.poster_path, m.season_number, m.episode_number, m.episode_title, m.still_path,
+    m.duration_seconds, m.resume_position_seconds, m.last_watched, m.tmdb_id, m.imdb_id,
+    m.is_cloud, m.cloud_file_id, m.file_size_bytes, m.indexed_at";
+
+fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudMedia> {
+    Ok(CloudMedia {
+        id: row.get(0)?,
+        parent_id: row.get(1)?,
+        media_type: row.get(2)?,
+        title: row.get(3)?,
+        year: row.get(4)?,
+        overview: row.get(5)?,
+        poster_path: row.get(6)?,
+        season_number: row.get(7)?,
+        episode_number: row.get(8)?,
+        episode_title: row.get(9)?,
+        still_path: row.get(10)?,
+        duration_seconds: row.get(11)?,
+        resume_position_seconds: row.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
+        last_watched: row.get(13)?,
+        tmdb_id: row.get(14)?,
+        imdb_id: row.get(15)?,
+        is_cloud: row.get::<_, i64>(16)? != 0,
+        cloud_file_id: row.get(17)?,
+        file_size_bytes: row.get(18)?,
+        indexed_at: row.get(19)?,
+    })
+}
+
+/// One media row to upsert. Direct Drive videos fill the cloud fields; archive
+/// entries will add the zip fields in P2.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MediaRow {
+    pub parent_id: Option<i64>,
+    pub file_path: Option<String>,
+    pub media_type: String,
+    pub title: String,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub cast_names: Option<String>,
+    pub director: Option<String>,
+    pub poster_path: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub episode_title: Option<String>,
+    pub still_path: Option<String>,
+    pub duration_seconds: Option<f64>,
+    pub tmdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub cloud_file_id: Option<String>,
+    pub cloud_folder_id: Option<String>,
+    pub file_size_bytes: Option<i64>,
+}
+
+/// Inserts or updates one Drive-backed row. Identity is the Drive file id, so a
+/// rescan lands on the same row; playback progress is never overwritten.
+pub(crate) fn upsert_media(conn: &Connection, row: &MediaRow) -> Result<i64, String> {
+    let file_id = row
+        .cloud_file_id
+        .as_deref()
+        .ok_or("a Cloud media row needs a Drive file id")?;
+    conn.query_row(
+        "INSERT INTO cloud_media (
+           parent_id, file_path, media_type, title, year, overview, cast_names, director,
+           poster_path, season_number, episode_number, episode_title, still_path,
+           duration_seconds, tmdb_id, imdb_id, is_cloud, cloud_file_id, cloud_folder_id,
+           file_size_bytes, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 1, ?17, ?18, ?19, ?20)
+         ON CONFLICT(cloud_file_id, COALESCE(zip_entry_path, '')) DO UPDATE SET
+           parent_id = excluded.parent_id,
+           file_path = excluded.file_path,
+           media_type = excluded.media_type,
+           title = excluded.title,
+           year = COALESCE(excluded.year, cloud_media.year),
+           overview = COALESCE(excluded.overview, cloud_media.overview),
+           cast_names = COALESCE(excluded.cast_names, cloud_media.cast_names),
+           director = COALESCE(excluded.director, cloud_media.director),
+           poster_path = COALESCE(excluded.poster_path, cloud_media.poster_path),
+           season_number = COALESCE(excluded.season_number, cloud_media.season_number),
+           episode_number = COALESCE(excluded.episode_number, cloud_media.episode_number),
+           episode_title = COALESCE(excluded.episode_title, cloud_media.episode_title),
+           still_path = COALESCE(excluded.still_path, cloud_media.still_path),
+           duration_seconds = COALESCE(cloud_media.duration_seconds, excluded.duration_seconds),
+           tmdb_id = COALESCE(excluded.tmdb_id, cloud_media.tmdb_id),
+           imdb_id = COALESCE(excluded.imdb_id, cloud_media.imdb_id),
+           cloud_folder_id = COALESCE(excluded.cloud_folder_id, cloud_media.cloud_folder_id),
+           file_size_bytes = COALESCE(excluded.file_size_bytes, cloud_media.file_size_bytes),
+           indexed_at = excluded.indexed_at
+         RETURNING id",
+        params![
+            row.parent_id,
+            row.file_path,
+            row.media_type,
+            row.title,
+            row.year,
+            row.overview,
+            row.cast_names,
+            row.director,
+            row.poster_path,
+            row.season_number,
+            row.episode_number,
+            row.episode_title,
+            row.still_path,
+            row.duration_seconds,
+            row.tmdb_id,
+            row.imdb_id,
+            file_id,
+            row.cloud_folder_id,
+            row.file_size_bytes,
+            crate::db::now(),
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Finds the show by TMDB id first, then by title, and fills in what it is
+/// missing. One show row per show, however many episodes point at it.
+pub(crate) fn find_or_create_show(
+    conn: &Connection,
+    folder_id: Option<&str>,
+    parsed: &parse::ParsedMedia,
+    metadata: Option<&enrich::MediaMetadata>,
+) -> Result<i64, String> {
+    let title = metadata
+        .map(|meta| meta.title.trim().to_string())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| parsed.title.clone());
+    let year = metadata.and_then(|meta| meta.year).or(parsed.year);
+    let tmdb_id = metadata.and_then(|meta| meta.tmdb_id);
+
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT m.id FROM cloud_media m
+             WHERE m.media_type = 'tvshow'
+               AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
+                    OR lower(m.title) = lower(?2)
+                    OR lower(m.title) = lower(?3))
+             ORDER BY CASE WHEN ?1 IS NOT NULL AND m.tmdb_id = ?1 THEN 0 ELSE 1 END, m.id
+             LIMIT 1",
+            params![tmdb_id, title, parsed.title],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+
+    if let Some(id) = existing {
+        conn.execute(
+            "UPDATE cloud_media SET
+               year = COALESCE(year, ?2),
+               overview = COALESCE(overview, ?3),
+               poster_path = COALESCE(poster_path, ?4),
+               cast_names = COALESCE(cast_names, ?5),
+               director = COALESCE(director, ?6),
+               tmdb_id = COALESCE(tmdb_id, ?7),
+               imdb_id = COALESCE(imdb_id, ?8),
+               cloud_folder_id = COALESCE(cloud_folder_id, ?9),
+               indexed_at = ?10
+             WHERE id = ?1",
+            params![
+                id,
+                year,
+                metadata.and_then(|meta| meta.overview.clone()),
+                metadata.and_then(|meta| meta.poster.clone()),
+                metadata.and_then(|meta| meta.cast_names.clone()),
+                metadata.and_then(|meta| meta.director.clone()),
+                tmdb_id,
+                metadata.and_then(|meta| meta.imdb_id.clone()),
+                folder_id,
+                crate::db::now(),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        return Ok(id);
+    }
+
+    conn.query_row(
+        "INSERT INTO cloud_media (
+           media_type, title, year, overview, cast_names, director, poster_path, tmdb_id,
+           imdb_id, is_cloud, cloud_folder_id, indexed_at)
+         VALUES ('tvshow', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
+         RETURNING id",
+        params![
+            title,
+            year,
+            metadata.and_then(|meta| meta.overview.clone()),
+            metadata.and_then(|meta| meta.cast_names.clone()),
+            metadata.and_then(|meta| meta.director.clone()),
+            metadata.and_then(|meta| meta.poster.clone()),
+            tmdb_id,
+            metadata.and_then(|meta| meta.imdb_id.clone()),
+            folder_id,
+            crate::db::now(),
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn media_by_cloud_file(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id FROM cloud_media WHERE cloud_file_id = ?1 LIMIT 1",
+        params![file_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn folder_of_cloud_file(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT cloud_folder_id FROM cloud_media
+         WHERE cloud_file_id = ?1 AND cloud_folder_id IS NOT NULL LIMIT 1",
+        params![file_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+/// Removes every row a Drive file owns, archive children included (they share
+/// the archive's Drive id). Show rows cascade through `parent_id`.
+pub(crate) fn delete_by_cloud_file(conn: &Connection, file_id: &str) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM cloud_media WHERE cloud_file_id = ?1",
+        params![file_id],
+    )
+    .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Episode metadata cache
+// ---------------------------------------------------------------------------
+
+pub(crate) fn save_episode_metadata(
+    conn: &Connection,
+    series_tmdb_id: i64,
+    season: i64,
+    episode: i64,
+    metadata: &enrich::MediaMetadata,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO cloud_episode_metadata
+           (series_tmdb_id, season_number, episode_number, episode_title, overview,
+            still_path, air_date, vote_average)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(series_tmdb_id, season_number, episode_number) DO UPDATE SET
+           episode_title = COALESCE(excluded.episode_title, cloud_episode_metadata.episode_title),
+           overview = COALESCE(excluded.overview, cloud_episode_metadata.overview),
+           still_path = COALESCE(excluded.still_path, cloud_episode_metadata.still_path),
+           air_date = COALESCE(excluded.air_date, cloud_episode_metadata.air_date),
+           vote_average = COALESCE(excluded.vote_average, cloud_episode_metadata.vote_average)",
+        params![
+            series_tmdb_id,
+            season,
+            episode,
+            metadata.episode_title,
+            metadata.overview,
+            metadata.still,
+            metadata.air_date,
+            metadata.rating,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn cached_episode_metadata(
+    conn: &Connection,
+    series_tmdb_id: i64,
+    season: i64,
+    episode: i64,
+) -> Result<Option<enrich::MediaMetadata>, String> {
+    conn.query_row(
+        "SELECT episode_title, overview, still_path, air_date, vote_average
+         FROM cloud_episode_metadata
+         WHERE series_tmdb_id = ?1 AND season_number = ?2 AND episode_number = ?3",
+        params![series_tmdb_id, season, episode],
+        |row| {
+            Ok(enrich::MediaMetadata {
+                episode_title: row.get(0)?,
+                overview: row.get(1)?,
+                still: row.get(2)?,
+                air_date: row.get(3)?,
+                rating: row.get(4)?,
+                ..enrich::MediaMetadata::default()
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Library queries
+// ---------------------------------------------------------------------------
+
+pub(crate) fn media_info(conn: &Connection, id: i64) -> Result<CloudMedia, String> {
+    conn.query_row(
+        &format!("SELECT {MEDIA_COLUMNS} FROM cloud_media m WHERE m.id = ?1"),
+        params![id],
+        media_from_row,
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "That Cloud item no longer exists.".to_string())
+}
+
+pub(crate) fn episodes(conn: &Connection, show_id: i64) -> Result<Vec<CloudMedia>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MEDIA_COLUMNS} FROM cloud_media m
+             WHERE m.parent_id = ?1
+             ORDER BY m.season_number, m.episode_number, m.id"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![show_id], media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn escape_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn kind_filter(media_type: Option<&str>, parent: Option<i64>) -> Vec<&'static str> {
+    match media_type.map(str::to_ascii_lowercase).as_deref() {
+        Some("movie") | Some("movies") => vec!["movie"],
+        Some("tv") | Some("series") | Some("show") | Some("shows") | Some("tvshow") => {
+            vec!["tvshow"]
+        }
+        Some("episode") | Some("episodes") | Some("tvepisode") => vec!["tvepisode"],
+        Some(_) => Vec::new(),
+        None if parent.is_some() => vec!["tvepisode"],
+        None => vec!["movie", "tvshow"],
+    }
+}
+
+pub(crate) fn query_library(
+    conn: &Connection,
+    filter: &CloudLibraryFilter,
+) -> Result<Vec<CloudMedia>, String> {
+    let limit = filter.limit.unwrap_or(200).clamp(1, 500);
+    let kinds = kind_filter(filter.media_type.as_deref(), filter.parent_id);
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = format!("SELECT {MEDIA_COLUMNS} FROM cloud_media m WHERE 1 = 1");
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    let placeholders = vec!["?"; kinds.len()].join(", ");
+    sql.push_str(&format!(" AND m.media_type IN ({placeholders})"));
+    for kind in kinds {
+        values.push(rusqlite::types::Value::Text(kind.to_string()));
+    }
+    if let Some(parent) = filter.parent_id {
+        sql.push_str(" AND m.parent_id = ?");
+        values.push(parent.into());
+    }
+    if let Some(query) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+    {
+        let pattern = format!("%{}%", escape_like(query));
+        sql.push_str(
+            " AND (m.title LIKE ? ESCAPE '\\'
+                  OR COALESCE(m.episode_title, '') LIKE ? ESCAPE '\\'
+                  OR COALESCE(m.cast_names, '') LIKE ? ESCAPE '\\')",
+        );
+        for _ in 0..3 {
+            values.push(pattern.clone().into());
+        }
+    }
+    sql.push_str(
+        " ORDER BY m.title COLLATE NOCASE, m.season_number, m.episode_number, m.id LIMIT ?",
+    );
+    values.push(limit.into());
+
+    let mut stmt = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+pub(crate) fn search(conn: &Connection, query: &str) -> Result<Vec<CloudMedia>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{}%", escape_like(query));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MEDIA_COLUMNS} FROM cloud_media m
+             WHERE m.title LIKE ?1 ESCAPE '\\'
+                OR COALESCE(m.episode_title, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(m.cast_names, '') LIKE ?1 ESCAPE '\\'
+             ORDER BY m.indexed_at DESC, m.id DESC LIMIT 100"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![pattern], media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+pub(crate) fn recently_added(conn: &Connection, limit: i64) -> Result<Vec<CloudMedia>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MEDIA_COLUMNS} FROM cloud_media m
+             WHERE m.media_type IN ('movie', 'tvepisode')
+             ORDER BY m.indexed_at DESC, m.id DESC LIMIT ?1"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![limit.clamp(1, 200)], media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+pub(crate) fn continue_watching(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<CloudMedia>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MEDIA_COLUMNS} FROM cloud_media m
+             WHERE m.media_type IN ('movie', 'tvepisode')
+               AND m.resume_position_seconds > 0
+               AND m.last_watched IS NOT NULL
+               AND (m.duration_seconds IS NULL
+                    OR m.duration_seconds <= 0
+                    OR m.resume_position_seconds / m.duration_seconds < ?2)
+             ORDER BY m.last_watched DESC, m.id DESC LIMIT ?1"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![limit.clamp(1, 200), COMPLETE_AT], media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+pub(crate) fn stats(conn: &Connection) -> Result<CloudStats, String> {
+    conn.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM cloud_media WHERE media_type = 'movie'),
+           (SELECT COUNT(*) FROM cloud_media WHERE media_type = 'tvshow'),
+           (SELECT COUNT(*) FROM cloud_media WHERE media_type = 'tvepisode'),
+           (SELECT COALESCE(SUM(file_size_bytes), 0) FROM cloud_media)",
+        [],
+        |row| {
+            Ok(CloudStats {
+                movies: row.get(0)?,
+                shows: row.get(1)?,
+                episodes: row.get(2)?,
+                bytes: row.get(3)?,
+            })
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn resume_info(conn: &Connection, id: i64) -> Result<CloudResume, String> {
+    let (position, duration): (f64, Option<f64>) = conn
+        .query_row(
+            "SELECT resume_position_seconds, duration_seconds FROM cloud_media WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get::<_, Option<f64>>(0)?.unwrap_or(0.0), row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "That Cloud item no longer exists.".to_string())?;
+    let duration = duration.unwrap_or(0.0).max(0.0);
+    let percent = if duration > 0.0 {
+        (position / duration * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    Ok(CloudResume {
+        position,
+        duration,
+        percent,
+    })
+}
+
+/// SV parity: at 93% the resume point clears and the title counts as watched.
+pub(crate) fn update_progress(
+    conn: &Connection,
+    id: i64,
+    position: f64,
+    duration: f64,
+) -> Result<(), String> {
+    let position = position.max(0.0);
+    let duration = duration.max(0.0);
+    let complete = duration > 0.0 && position >= duration * COMPLETE_AT;
+    let resume = if complete {
+        0.0
+    } else if duration > 0.0 {
+        position.min(duration)
+    } else {
+        position
+    };
+    let changed = conn
+        .execute(
+            "UPDATE cloud_media SET
+               duration_seconds = CASE WHEN ?2 > 0 THEN ?2 ELSE duration_seconds END,
+               resume_position_seconds = ?3,
+               last_watched = ?4
+             WHERE id = ?1",
+            params![id, duration, resume, iso_now()],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That Cloud item no longer exists.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_progress(conn: &Connection, id: i64) -> Result<(), String> {
+    let changed = conn
+        .execute(
+            "UPDATE cloud_media SET resume_position_seconds = 0, last_watched = NULL
+             WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That Cloud item no longer exists.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn mark_complete(conn: &Connection, id: i64, watched: bool) -> Result<(), String> {
+    let changed = if watched {
+        conn.execute(
+            "UPDATE cloud_media SET resume_position_seconds = 0, last_watched = ?2
+             WHERE id = ?1",
+            params![id, iso_now()],
+        )
+    } else {
+        conn.execute(
+            "UPDATE cloud_media SET resume_position_seconds = 0, last_watched = NULL
+             WHERE id = ?1",
+            params![id],
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That Cloud item no longer exists.".into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fix Match / series refresh
+// ---------------------------------------------------------------------------
+
+fn apply_show_metadata(
+    conn: &Connection,
+    id: i64,
+    metadata: &enrich::MediaMetadata,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE cloud_media SET
+           title = CASE WHEN trim(?2) <> '' THEN ?2 ELSE title END,
+           year = COALESCE(?3, year),
+           overview = COALESCE(?4, overview),
+           poster_path = COALESCE(?5, poster_path),
+           cast_names = COALESCE(?6, cast_names),
+           director = COALESCE(?7, director),
+           tmdb_id = COALESCE(?8, tmdb_id),
+           imdb_id = COALESCE(?9, imdb_id),
+           indexed_at = ?10
+         WHERE id = ?1",
+        params![
+            id,
+            metadata.title,
+            metadata.year,
+            metadata.overview,
+            metadata.poster,
+            metadata.cast_names,
+            metadata.director,
+            metadata.tmdb_id,
+            metadata.imdb_id,
+            crate::db::now(),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn apply_playable_metadata(
+    conn: &Connection,
+    id: i64,
+    metadata: &enrich::MediaMetadata,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE cloud_media SET
+           title = CASE WHEN trim(?2) <> '' THEN ?2 ELSE title END,
+           year = COALESCE(?3, year),
+           overview = COALESCE(?4, overview),
+           poster_path = COALESCE(?5, poster_path),
+           cast_names = COALESCE(?6, cast_names),
+           director = COALESCE(?7, director),
+           tmdb_id = COALESCE(?8, tmdb_id),
+           imdb_id = COALESCE(?9, imdb_id),
+           duration_seconds = COALESCE(NULLIF(duration_seconds, 0), ?10),
+           indexed_at = ?11
+         WHERE id = ?1",
+        params![
+            id,
+            metadata.title,
+            metadata.year,
+            metadata.overview,
+            metadata.poster,
+            metadata.cast_names,
+            metadata.director,
+            metadata.tmdb_id,
+            metadata.imdb_id,
+            metadata.runtime_seconds,
+            crate::db::now(),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn apply_episode_list(
+    conn: &Connection,
+    show_id: i64,
+    series_tmdb_id: Option<i64>,
+    episodes: &[enrich::EpisodeEntry],
+) -> Result<(), String> {
+    for entry in episodes {
+        conn.execute(
+            "UPDATE cloud_media SET
+               episode_title = COALESCE(?2, episode_title),
+               still_path = COALESCE(?3, still_path),
+               overview = COALESCE(?4, overview)
+             WHERE parent_id = ?1 AND season_number = ?5 AND episode_number = ?6",
+            params![
+                show_id,
+                entry.metadata.episode_title,
+                entry.metadata.still,
+                entry.metadata.overview,
+                entry.season,
+                entry.episode,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        if let Some(tmdb_id) = series_tmdb_id {
+            save_episode_metadata(conn, tmdb_id, entry.season, entry.episode, &entry.metadata)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn cloud_folders(state: State<'_, AppState>) -> Result<Vec<CloudFolder>, String> {
+    let conn = state.db.conn();
+    list_folders(&conn).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_add_folder(
+    input: String,
+    state: State<'_, AppState>,
+) -> Result<CloudFolder, String> {
+    let folder_id = drive::folder_id_from_input(&input)?;
+    let file = drive::file_meta(&state, &folder_id).await?;
+    if !file.is_folder() {
+        return Err("That Drive item is not a folder.".into());
+    }
+    if file.trashed {
+        return Err("That Drive folder is in the trash.".into());
+    }
+    let conn = state.db.conn();
+    add_folder(&conn, &folder_id, &file.name).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_remove_folder(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudFolder>, String> {
+    let conn = state.db.conn();
+    remove_folder(&conn, id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_library(
+    filter: CloudLibraryFilter,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudMedia>, String> {
+    let conn = state.db.conn();
+    query_library(&conn, &filter)
+}
+
+#[tauri::command]
+pub async fn cloud_episodes(
+    show_id: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudMedia>, String> {
+    let conn = state.db.conn();
+    episodes(&conn, show_id)
+}
+
+#[tauri::command]
+pub async fn cloud_media_info(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<CloudMedia, String> {
+    let conn = state.db.conn();
+    media_info(&conn, id)
+}
+
+#[tauri::command]
+pub async fn cloud_recently_added(
+    limit: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudMedia>, String> {
+    let conn = state.db.conn();
+    recently_added(&conn, limit)
+}
+
+#[tauri::command]
+pub async fn cloud_continue_watching(
+    limit: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudMedia>, String> {
+    let conn = state.db.conn();
+    continue_watching(&conn, limit)
+}
+
+#[tauri::command]
+pub async fn cloud_stats(state: State<'_, AppState>) -> Result<CloudStats, String> {
+    let conn = state.db.conn();
+    stats(&conn)
+}
+
+#[tauri::command]
+pub async fn cloud_search(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudMedia>, String> {
+    let conn = state.db.conn();
+    search(&conn, &query)
+}
+
+#[tauri::command]
+pub async fn cloud_resume_info(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<CloudResume, String> {
+    let conn = state.db.conn();
+    resume_info(&conn, id)
+}
+
+#[tauri::command]
+pub async fn cloud_update_progress(
+    id: i64,
+    position: f64,
+    duration: f64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let conn = state.db.conn();
+    update_progress(&conn, id, position, duration)
+}
+
+#[tauri::command]
+pub async fn cloud_clear_progress(
+    id: i64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let conn = state.db.conn();
+    clear_progress(&conn, id)
+}
+
+#[tauri::command]
+pub async fn cloud_mark_complete(
+    id: i64,
+    watched: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let conn = state.db.conn();
+    mark_complete(&conn, id, watched)
+}
+
+#[tauri::command]
+pub async fn cloud_fix_match(
+    id: i64,
+    tmdb_id: i64,
+    media_type: String,
+    state: State<'_, AppState>,
+) -> Result<CloudMedia, String> {
+    let item = {
+        let conn = state.db.conn();
+        media_info(&conn, id)?
+    };
+    let series = matches!(
+        media_type.to_ascii_lowercase().as_str(),
+        "tv" | "series" | "tvshow" | "show"
+    );
+    if !series && media_type.to_ascii_lowercase() != "movie" {
+        return Err("media_type must be movie or tv".into());
+    }
+    if series && item.media_type != "tvshow" {
+        return Err("That Cloud item is not a show.".into());
+    }
+    if !series && item.media_type != "movie" {
+        return Err("That Cloud item is not a movie.".into());
+    }
+
+    let key = settings::load(&state)?.tmdb_api_key;
+    let metadata = enrich::title_by_tmdb(&state.http, &key, tmdb_id, series)
+        .await
+        .ok_or_else(|| "TMDB has no record for that id.".to_string())?;
+    let episode_list = if series {
+        enrich::show_episodes(&state.http, &metadata).await
+    } else {
+        Vec::new()
+    };
+
+    {
+        let conn = state.db.conn();
+        if series {
+            apply_show_metadata(&conn, id, &metadata)?;
+            apply_episode_list(&conn, id, metadata.tmdb_id, &episode_list)?;
+        } else {
+            apply_playable_metadata(&conn, id, &metadata)?;
+        }
+    }
+    let conn = state.db.conn();
+    media_info(&conn, id)
+}
+
+#[tauri::command]
+pub async fn cloud_refresh_series(
+    show_id: i64,
+    state: State<'_, AppState>,
+) -> Result<CloudMedia, String> {
+    let show = {
+        let conn = state.db.conn();
+        media_info(&conn, show_id)?
+    };
+    if show.media_type != "tvshow" {
+        return Err("That Cloud item is not a show.".into());
+    }
+    if show.tmdb_id.is_none() && show.imdb_id.is_none() {
+        return Err("This show has no metadata match yet. Use Fix Match first.".into());
+    }
+
+    let key = settings::load(&state)?.tmdb_api_key;
+    let mut metadata = enrich::MediaMetadata {
+        title: show.title.clone(),
+        year: show.year,
+        overview: show.overview.clone(),
+        poster: show.poster_path.clone(),
+        tmdb_id: show.tmdb_id,
+        imdb_id: show.imdb_id.clone(),
+        ..enrich::MediaMetadata::default()
+    };
+    if let Some(tmdb_id) = show.tmdb_id
+        && let Some(fresh) = enrich::title_by_tmdb(&state.http, &key, tmdb_id, true).await
+    {
+        metadata = merge_metadata(&metadata, fresh);
+    }
+    let episode_list = enrich::show_episodes(&state.http, &metadata).await;
+
+    {
+        let conn = state.db.conn();
+        apply_show_metadata(&conn, show_id, &metadata)?;
+        apply_episode_list(&conn, show_id, metadata.tmdb_id, &episode_list)?;
+    }
+    let conn = state.db.conn();
+    media_info(&conn, show_id)
+}
+
+/// Keeps the old value wherever the fresh record has nothing.
+fn merge_metadata(old: &enrich::MediaMetadata, fresh: enrich::MediaMetadata) -> enrich::MediaMetadata {
+    enrich::MediaMetadata {
+        title: if fresh.title.trim().is_empty() {
+            old.title.clone()
+        } else {
+            fresh.title
+        },
+        year: fresh.year.or(old.year),
+        overview: fresh.overview.or_else(|| old.overview.clone()),
+        poster: fresh.poster.or_else(|| old.poster.clone()),
+        cast_names: fresh.cast_names.or_else(|| old.cast_names.clone()),
+        director: fresh.director.or_else(|| old.director.clone()),
+        tmdb_id: fresh.tmdb_id.or(old.tmdb_id),
+        imdb_id: fresh.imdb_id.or_else(|| old.imdb_id.clone()),
+        runtime_seconds: fresh.runtime_seconds.or(old.runtime_seconds),
+        episode_title: fresh.episode_title.or_else(|| old.episode_title.clone()),
+        still: fresh.still.or_else(|| old.still.clone()),
+        air_date: fresh.air_date.or_else(|| old.air_date.clone()),
+        rating: fresh.rating.or(old.rating),
+    }
+}
+
+/// Whether a scan may run: Cloud has a Drive session (scan.rs checks the lock).
+pub(crate) async fn require_drive(state: &AppState) -> Result<(), String> {
+    match drive::load_token(state)? {
+        Some(_) => Ok(()),
+        None => Err(drive::NOT_CONNECTED.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_timestamps_round_through_the_clock() {
+        assert_eq!(iso_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_timestamp(86_400_000), "1970-01-02T00:00:00Z");
+        assert_eq!(iso_timestamp(1_700_000_000_000), "2023-11-14T22:13:20Z");
+        // ISO text sorts like the clock it describes.
+        assert!(iso_timestamp(1_000) < iso_timestamp(2_000));
+    }
+
+    #[test]
+    fn like_patterns_escape_their_wildcards() {
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("back\\slash"), "back\\\\slash");
+        assert_eq!(escape_like("plain"), "plain");
+    }
+
+    #[test]
+    fn kind_filters_follow_the_frontend_names() {
+        assert_eq!(kind_filter(Some("movie"), None), vec!["movie"]);
+        assert_eq!(kind_filter(Some("tv"), None), vec!["tvshow"]);
+        assert_eq!(kind_filter(Some("series"), None), vec!["tvshow"]);
+        assert_eq!(kind_filter(None, Some(7)), vec!["tvepisode"]);
+        assert_eq!(kind_filter(None, None), vec!["movie", "tvshow"]);
+        assert!(kind_filter(Some("nonsense"), None).is_empty());
+    }
+}

@@ -47,3 +47,146 @@ export type CloudSettingsPatch = Partial<CloudSettings>;
 
 /** The Cloud sidebar's destinations. */
 export type CloudSection = "home" | "library" | "direct-links" | "downloads" | "settings";
+
+/** A Drive folder Cloud indexes. `lastScanned` is epoch milliseconds, or null. */
+export interface CloudFolder {
+  id: number;
+  folderId: string;
+  folderName: string;
+  autoScan: boolean;
+  lastScanned?: number | null;
+}
+
+/** What one scan did. `folderId` is absent for a scan-all or change sync. */
+export interface CloudScanReport {
+  folderId?: number | null;
+  scanned: number;
+  indexed: number;
+  skipped: number;
+  failed: number;
+  message: string;
+}
+
+/** Live scan state, mirrored from the `cloud:scan` event. */
+export interface CloudScanStatus {
+  running: boolean;
+  message: string;
+  scanned: number;
+  indexed: number;
+  skipped: number;
+  failed: number;
+}
+
+export const IDLE_SCAN_STATUS: CloudScanStatus = {
+  running: false,
+  message: "",
+  scanned: 0,
+  indexed: 0,
+  skipped: 0,
+  failed: 0,
+};
+
+/** The filter `cloud_library` accepts. Omitted fields mean no restriction. */
+export interface CloudLibraryFilter {
+  mediaType?: string;
+  query?: string;
+  parentId?: number;
+  limit?: number;
+}
+
+export const EMPTY_LIBRARY_FILTER: CloudLibraryFilter = {};
+
+/** SlasshyVault's media kinds: a movie, a series, or one episode of one. */
+export type CloudMediaType = "movie" | "tvshow" | "tvepisode";
+
+/**
+ * One indexed Cloud entry. The backend sends TMDB/IMDb metadata already
+ * resolved; art fields are full remote URLs when present.
+ */
+export interface CloudMedia {
+  id: number;
+  parentId?: number | null;
+  mediaType: CloudMediaType;
+  title: string;
+  year?: string | null;
+  overview?: string | null;
+  posterPath?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  episodeTitle?: string | null;
+  stillPath?: string | null;
+  durationSeconds?: number;
+  resumePositionSeconds: number;
+  lastWatched?: number | null;
+  tmdbId?: number | null;
+  imdbId?: string | null;
+  isCloud: boolean;
+  cloudFileId?: string | null;
+  fileSizeBytes?: number | null;
+  indexedAt?: number | null;
+}
+
+/** Library totals across Drive. `bytes` is the indexed media size. */
+export interface CloudStats {
+  movies: number;
+  shows: number;
+  episodes: number;
+  bytes: number;
+}
+
+export const EMPTY_CLOUD_STATS: CloudStats = {
+  movies: 0,
+  shows: 0,
+  episodes: 0,
+  bytes: 0,
+};
+
+/** Where an unfinished title left off. */
+export interface CloudResume {
+  position: number;
+  duration: number;
+  percent: number;
+}
+
+/** SlasshyVault's completion rule, kept for parity: 93% counts as watched. */
+export const CLOUD_COMPLETE_PERCENT = 93;
+
+/** 0-100, rounded; a title with no known runtime reads as 0. */
+export function cloudMediaProgress(
+  media: Pick<CloudMedia, "resumePositionSeconds" | "durationSeconds">,
+): number {
+  const duration = media.durationSeconds ?? 0;
+  const position = media.resumePositionSeconds;
+  if (!(duration > 0) || !(position > 0)) return 0;
+  return Math.min(100, Math.round((position / duration) * 100));
+}
+
+/** A title at or past the 93% mark counts as watched, like SlasshyVault. */
+export function isCloudMediaWatched(
+  media: Pick<CloudMedia, "resumePositionSeconds" | "durationSeconds">,
+): boolean {
+  return cloudMediaProgress(media) >= CLOUD_COMPLETE_PERCENT;
+}
+
+/** "S01E02" for an episode, empty for anything without both numbers. */
+export function cloudEpisodeCode(
+  media: Pick<CloudMedia, "seasonNumber" | "episodeNumber">,
+): string {
+  const season = media.seasonNumber;
+  const episode = media.episodeNumber;
+  if (season == null || episode == null) return "";
+  return `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}`;
+}
+
+/** "Movie", "Series" or "Episode", for a quiet meta line. */
+export function cloudMediaKind(media: Pick<CloudMedia, "mediaType">): string {
+  if (media.mediaType === "tvshow") return "Series";
+  if (media.mediaType === "tvepisode") return "Episode";
+  return "Movie";
+}
+
+/** The line a card shows under its title: year, then the kind. */
+export function cloudMediaSubtitle(media: CloudMedia): string {
+  const code = cloudEpisodeCode(media);
+  return [media.year, code || cloudMediaKind(media)].filter(Boolean).join(" · ");
+}

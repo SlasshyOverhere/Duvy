@@ -3,10 +3,12 @@ import { Icon, type IconName } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
 import type { CloudSection } from "../../lib/cloud/types";
 import { CloudDirectLinks } from "./CloudDirectLinks";
+import { CloudDetails } from "./CloudDetails";
 import { CloudDownloads } from "./CloudDownloads";
 import { CloudHome } from "./CloudHome";
 import { CloudLibrary } from "./CloudLibrary";
 import { CloudSettings } from "./CloudSettings";
+import { CloudShow } from "./CloudShow";
 import "./cloud.css";
 
 const SECTIONS: ReadonlyArray<{
@@ -60,7 +62,7 @@ export function CloudShell({
 }) {
   const [active, setActive] = useState<CloudSection>(() => known(section) ?? "home");
   const routeSection = useRef(section);
-  const { drive } = useCloud();
+  const { drive, showId, mediaId, closeShow, closeMedia } = useCloud();
 
   useEffect(() => {
     if (section === routeSection.current) return;
@@ -70,6 +72,9 @@ export function CloudShell({
   }, [section]);
 
   const select = (next: CloudSection) => {
+    // A section click leaves any open show or details panel.
+    closeShow();
+    closeMedia();
     setActive(next);
     onSection?.(next);
   };
@@ -110,19 +115,37 @@ export function CloudShell({
           </p>
         </aside>
 
-        <section className="cloud-main" aria-labelledby="cloud-section-title">
-          <header className="cloud-head">
-            <div>
-              <h1 id="cloud-section-title">{current.label}</h1>
-              <p>{current.blurb}</p>
-            </div>
-          </header>
+        <section
+          className="cloud-main"
+          aria-label={showId !== null || mediaId !== null ? "Cloud" : undefined}
+          aria-labelledby={
+            showId === null && mediaId === null ? "cloud-section-title" : undefined
+          }
+        >
+          {showId === null && mediaId === null ? (
+            <header className="cloud-head">
+              <div>
+                <h1 id="cloud-section-title">{current.label}</h1>
+                <p>{current.blurb}</p>
+              </div>
+            </header>
+          ) : null}
 
-          {active === "home" ? <CloudHome onOpenSettings={() => select("settings")} /> : null}
-          {active === "library" ? <CloudLibrary /> : null}
-          {active === "direct-links" ? <CloudDirectLinks /> : null}
-          {active === "downloads" ? <CloudDownloads /> : null}
-          {active === "settings" ? <CloudSettings /> : null}
+          {mediaId !== null ? (
+            <CloudDetails key={mediaId} />
+          ) : showId !== null ? (
+            <CloudShow key={showId} />
+          ) : (
+            <>
+              {active === "home" ? <CloudHome onOpenSettings={() => select("settings")} /> : null}
+              {active === "library" ? (
+                <CloudLibrary onOpenSettings={() => select("settings")} />
+              ) : null}
+              {active === "direct-links" ? <CloudDirectLinks /> : null}
+              {active === "downloads" ? <CloudDownloads /> : null}
+              {active === "settings" ? <CloudSettings /> : null}
+            </>
+          )}
         </section>
       </div>
     </div>

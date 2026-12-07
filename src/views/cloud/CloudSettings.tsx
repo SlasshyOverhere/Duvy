@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Badge, Button, Icon, Toggle } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
 import type {
+  CloudFolder,
   CloudSettings as CloudSettingsData,
   CloudSettingsPatch,
 } from "../../lib/cloud/types";
@@ -119,6 +120,9 @@ export function CloudSettings() {
   const saved = cloud.settings;
   const [draft, setDraft] = useState<Draft>(() => toDraft(saved));
   const [saving, setSaving] = useState(false);
+  const [folderUrl, setFolderUrl] = useState("");
+  const [addingFolder, setAddingFolder] = useState(false);
+  const [removingFolder, setRemovingFolder] = useState<number | null>(null);
 
   const patch = useMemo(() => toPatch(saved, draft), [saved, draft]);
   const dirty = Object.keys(patch).length > 0;
@@ -191,6 +195,38 @@ export function CloudSettings() {
     } catch {
       notify("Could not open the folder picker.", "error");
     }
+  };
+
+  const addFolder = async () => {
+    const url = folderUrl.trim();
+    if (!url || addingFolder) return;
+    setAddingFolder(true);
+    const ok = await cloud.addFolder(url);
+    setAddingFolder(false);
+    if (ok) {
+      setFolderUrl("");
+      notify("Drive folder added", "success");
+    } else {
+      notify("Could not add that folder", "error");
+    }
+  };
+
+  const removeFolder = async (folder: CloudFolder) => {
+    if (removingFolder !== null) return;
+    const ok = await confirm({
+      title: `Stop tracking ${folder.folderName}?`,
+      body: "Cloud stops indexing this folder. Media already indexed stays in the library until it is removed.",
+      confirmLabel: "Remove folder",
+      danger: true,
+    });
+    if (!ok) return;
+    setRemovingFolder(folder.id);
+    const removed = await cloud.removeFolder(folder.id);
+    setRemovingFolder(null);
+    notify(
+      removed ? "Folder removed" : "Could not remove that folder",
+      removed ? "success" : "error",
+    );
   };
 
   const used = cloud.account?.storageUsed ?? 0;
@@ -294,6 +330,134 @@ export function CloudSettings() {
                 Connect Google Drive
               </Button>
             </div>
+          </>
+        )}
+      </Group>
+
+      <Group
+        title="Drive folders"
+        hint="Cloud indexes the videos and archives inside these Drive folders. Folder changes apply immediately, separate from the saved settings below."
+      >
+        {!cloud.drive.connected ? (
+          <p className="cloud-hint">Connect Google Drive above to track folders.</p>
+        ) : (
+          <>
+            <form
+              className="cloud-folder-add"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void addFolder();
+              }}
+            >
+              <label className="field">
+                <span>Drive folder URL or id</span>
+                <input
+                  value={folderUrl}
+                  onChange={(event) => setFolderUrl(event.target.value)}
+                  placeholder="https://drive.google.com/drive/folders/… or the folder id"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <Button
+                type="submit"
+                variant="primary"
+                icon="plus"
+                disabled={!folderUrl.trim() || addingFolder}
+              >
+                {addingFolder ? "Adding…" : "Add folder"}
+              </Button>
+            </form>
+
+            {cloud.folders.length === 0 ? (
+              <p className="cloud-folder-empty">
+                No folders tracked yet. Add one above, then scan it.
+              </p>
+            ) : (
+              <ul className="cloud-folder-list">
+                {cloud.folders.map((folder) => (
+                  <li className="cloud-folder" key={folder.id}>
+                    <div className="cloud-folder-copy">
+                      <h3>{folder.folderName}</h3>
+                      <p className="cloud-folder-id">
+                        {folder.folderId || `Folder ${folder.id}`}
+                      </p>
+                      <p className="cloud-folder-flags">
+                        <Icon name="refresh" size={12} />
+                        <span>{folder.autoScan ? "Auto-scan on" : "Auto-scan off"}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {folder.lastScanned
+                            ? `Last scanned ${new Date(folder.lastScanned).toLocaleDateString()}`
+                            : "Never scanned"}
+                        </span>
+                      </p>
+                    </div>
+                    <div
+                      className="cloud-folder-actions"
+                      role="group"
+                      aria-label={`Folder actions for ${folder.folderName}`}
+                    >
+                      <Button
+                        onClick={() => void cloud.scanFolder(folder.id)}
+                        disabled={cloud.scanBusy}
+                      >
+                        Scan
+                      </Button>
+                      <Button
+                        variant="danger"
+                        onClick={() => void removeFolder(folder)}
+                        disabled={removingFolder === folder.id}
+                      >
+                        {removingFolder === folder.id ? "Removing…" : "Remove"}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="cloud-scan-actions">
+              <Button
+                icon="refresh"
+                onClick={() => void cloud.scanAll()}
+                disabled={cloud.scanBusy || cloud.folders.length === 0}
+              >
+                Scan all folders
+              </Button>
+              <Button
+                variant="text"
+                icon="cloud"
+                onClick={() => void cloud.checkChanges()}
+                disabled={cloud.scanBusy || cloud.folders.length === 0}
+              >
+                Check Drive for changes
+              </Button>
+            </div>
+
+            {cloud.scanStatus.running || cloud.scanBusy ? (
+              <div className="cloud-scan" role="status" aria-live="polite">
+                <span className="spinner" aria-hidden="true" />
+                <div className="cloud-scan-copy">
+                  <p>{cloud.scanStatus.message || "Scanning Google Drive…"}</p>
+                  <p className="cloud-scan-counts">
+                    {cloud.scanStatus.scanned.toLocaleString()} seen ·{" "}
+                    {cloud.scanStatus.indexed.toLocaleString()} indexed ·{" "}
+                    {cloud.scanStatus.skipped.toLocaleString()} skipped ·{" "}
+                    {cloud.scanStatus.failed.toLocaleString()} failed
+                  </p>
+                </div>
+                {cloud.scanStatus.running ? (
+                  <Button
+                    variant="text"
+                    icon="stop"
+                    onClick={() => void cloud.cancelScan()}
+                  >
+                    Cancel
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
           </>
         )}
       </Group>

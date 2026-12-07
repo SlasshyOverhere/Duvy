@@ -109,7 +109,81 @@ const V2: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_progress_meta_updated ON progress(meta_id, updated_at DESC);
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2];
+// Cloud keeps its own tables: Duvy's library, progress and watched rows are
+// never mixed with Drive media. Mirrors SlasshyVault's media tree.
+const V3: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder_id TEXT NOT NULL UNIQUE,
+  folder_name TEXT NOT NULL,
+  auto_scan INTEGER NOT NULL DEFAULT 1,
+  last_scanned INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cloud_kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS cloud_index_failures (
+  cloud_file_id TEXT PRIMARY KEY,
+  file_name TEXT,
+  last_error TEXT,
+  last_attempt INTEGER
+);
+CREATE TABLE IF NOT EXISTS cloud_media (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent_id INTEGER REFERENCES cloud_media(id) ON DELETE CASCADE,
+  file_path TEXT,
+  media_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  year INTEGER,
+  overview TEXT,
+  cast_names TEXT,
+  director TEXT,
+  poster_path TEXT,
+  season_number INTEGER,
+  episode_number INTEGER,
+  episode_title TEXT,
+  still_path TEXT,
+  duration_seconds REAL,
+  resume_position_seconds REAL NOT NULL DEFAULT 0,
+  last_watched TEXT,
+  tmdb_id INTEGER,
+  imdb_id TEXT,
+  is_cloud INTEGER NOT NULL DEFAULT 1,
+  cloud_file_id TEXT,
+  cloud_folder_id TEXT,
+  archive_format TEXT,
+  parent_zip_id TEXT,
+  zip_entry_path TEXT,
+  zip_local_header_offset INTEGER,
+  zip_data_start_offset INTEGER,
+  zip_compressed_size INTEGER,
+  zip_uncompressed_size INTEGER,
+  zip_crc32 INTEGER,
+  zip_compression_method INTEGER,
+  file_size_bytes INTEGER,
+  ddl_source_id TEXT,
+  is_remote_library INTEGER NOT NULL DEFAULT 0,
+  indexed_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_media_identity
+  ON cloud_media(cloud_file_id, COALESCE(zip_entry_path, ''));
+CREATE INDEX IF NOT EXISTS idx_cloud_media_parent ON cloud_media(parent_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_media_title ON cloud_media(title);
+CREATE INDEX IF NOT EXISTS idx_cloud_media_watched ON cloud_media(last_watched);
+CREATE TABLE IF NOT EXISTS cloud_episode_metadata (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  series_tmdb_id INTEGER NOT NULL,
+  season_number INTEGER NOT NULL,
+  episode_number INTEGER NOT NULL,
+  episode_title TEXT,
+  overview TEXT,
+  still_path TEXT,
+  air_date TEXT,
+  vote_average REAL,
+  UNIQUE(series_tmdb_id, season_number, episode_number)
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);

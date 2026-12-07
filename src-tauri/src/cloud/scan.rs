@@ -1,0 +1,1007 @@
+//! Drive folder scanning: recursive walk, classification, indexing, change
+//! sync and the per-account scan lock.
+//!
+//! Everything that talks to the network yields; SQLite work happens in short
+//! synchronous scopes between those awaits, never inside one.
+
+use super::{drive, enrich, library, parse, settings};
+use crate::AppState;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter, State};
+
+/// The `changes.list` page token lives here between polls.
+pub(crate) const CHANGES_TOKEN_KEY: &str = "drive_changes_token";
+pub(crate) const ARCHIVE_REASON: &str = "Archive indexing arrives in P2";
+const SCAN_LOCKED: &str =
+    "A Cloud scan is already running. Wait for it to finish or cancel it.";
+/// Drive quota is the scarce thing here: four files in flight, not four hundred.
+const BATCH: usize = 4;
+const MAX_DEPTH: usize = 32;
+const MAX_FILES: usize = 100_000;
+const FAILURE_RETRY_LIMIT: i64 = 250;
+const EVENT: &str = "cloud:scan";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScanReport {
+    /// The tracked folder's local row id; absent for a whole-Drive sync.
+    pub folder_id: Option<i64>,
+    pub scanned: i64,
+    pub indexed: i64,
+    pub skipped: i64,
+    pub failed: i64,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScanStatus {
+    pub running: bool,
+    pub message: String,
+    pub scanned: i64,
+    pub indexed: i64,
+    pub skipped: i64,
+    pub failed: i64,
+}
+
+/// Scan lock, cancellation flag and the status `cloud_scan_status` reads.
+pub struct ScanState {
+    running: AtomicBool,
+    cancel: AtomicBool,
+    status: Mutex<CloudScanStatus>,
+}
+
+impl ScanState {
+    pub fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            status: Mutex::new(CloudScanStatus {
+                running: false,
+                message: "Idle".into(),
+                ..CloudScanStatus::default()
+            }),
+        }
+    }
+
+    pub fn status(&self) -> CloudScanStatus {
+        super::lock(&self.status).clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn set(&self, status: CloudScanStatus) {
+        *super::lock(&self.status) = status;
+    }
+
+    fn begin(&self, message: &str) -> Result<ScanGuard<'_>, String> {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(SCAN_LOCKED.into());
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        self.set(CloudScanStatus {
+            running: true,
+            message: message.to_string(),
+            ..CloudScanStatus::default()
+        });
+        Ok(ScanGuard { state: self })
+    }
+}
+
+impl Default for ScanState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ScanGuard<'a> {
+    state: &'a ScanState,
+}
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) {
+        self.state.running.store(false, Ordering::Release);
+        self.state.cancel.store(false, Ordering::SeqCst);
+        super::lock(&self.state.status).running = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+/// Duvy's own playable set plus the common containers libmpv also opens.
+pub(crate) const VIDEO_EXT: &[&str] = &[
+    "mkv", "mp4", "webm", "avi", "mov", "m4v", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "flv",
+    "ogv", "3gp", "vob",
+];
+const ARCHIVE_EXT: &[&str] = &["zip", "rar", "tar", "gz", "tgz", "7z", "bz2", "xz", "iso"];
+const ARCHIVE_MIME: &[&str] = &[
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    Video,
+    Archive,
+    Other,
+}
+
+fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub(crate) fn classify(file: &drive::DriveFile) -> FileKind {
+    let ext = extension(&file.name);
+    if ARCHIVE_EXT.contains(&ext.as_str()) || ARCHIVE_MIME.contains(&file.mime_type.as_str()) {
+        return FileKind::Archive;
+    }
+    if file.mime_type.starts_with("video/") || VIDEO_EXT.contains(&ext.as_str()) {
+        return FileKind::Video;
+    }
+    FileKind::Other
+}
+
+// ---------------------------------------------------------------------------
+// Walking
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DriveEntry {
+    file: drive::DriveFile,
+    /// Folder names from the tracked root down to this file's parent.
+    folders: Vec<String>,
+}
+
+async fn walk(
+    state: &AppState,
+    folder_id: &str,
+    path: &mut Vec<String>,
+    out: &mut Vec<DriveEntry>,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return Ok(());
+    }
+    let children = drive::list_folder(state, folder_id).await?;
+    for child in children {
+        if out.len() >= MAX_FILES || state.cloud.scan.cancelled() {
+            return Ok(());
+        }
+        if !seen.insert(child.id.clone()) {
+            continue;
+        }
+        if child.is_folder() {
+            path.push(child.name.clone());
+            Box::pin(walk(state, &child.id, path, out, seen, depth + 1)).await?;
+            path.pop();
+        } else {
+            out.push(DriveEntry {
+                file: child,
+                folders: path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    file: drive::DriveFile,
+    folders: Vec<String>,
+    /// The tracked Drive folder this file belongs to.
+    root: String,
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+fn summary(report: &CloudScanReport) -> String {
+    format!(
+        "Scanned {} files: {} indexed, {} skipped, {} failed.",
+        report.scanned, report.indexed, report.skipped, report.failed
+    )
+}
+
+fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message: &str) {
+    let status = CloudScanStatus {
+        running: true,
+        message: message.to_string(),
+        scanned: report.scanned,
+        indexed: report.indexed,
+        skipped: report.skipped,
+        failed: report.failed,
+    };
+    scan.set(status.clone());
+    let _ = app.emit(EVENT, status);
+}
+
+fn publish_done(app: &AppHandle, scan: &ScanState, report: &CloudScanReport) {
+    let status = CloudScanStatus {
+        running: false,
+        message: report.message.clone(),
+        scanned: report.scanned,
+        indexed: report.indexed,
+        skipped: report.skipped,
+        failed: report.failed,
+    };
+    scan.set(status.clone());
+    let _ = app.emit(EVENT, status);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+enum ScanScope {
+    Folder(i64),
+    All,
+    Changes,
+}
+
+async fn run_scan(
+    app: &AppHandle,
+    state: &AppState,
+    scope: ScanScope,
+) -> Result<Vec<CloudScanReport>, String> {
+    library::require_drive(state).await?;
+    let folders = {
+        let conn = state.db.conn();
+        library::list_folders(&conn).map_err(|error| error.to_string())?
+    };
+    let start = match &scope {
+        ScanScope::Folder(id) => folders
+            .iter()
+            .find(|folder| folder.id == *id)
+            .map(|folder| format!("Scanning {}", folder.folder_name))
+            .unwrap_or_else(|| "Scanning".into()),
+        ScanScope::All => "Scanning every Cloud folder".into(),
+        ScanScope::Changes => "Checking Drive changes".into(),
+    };
+    let _guard = state.cloud.scan.begin(&start)?;
+    publish(app, &state.cloud.scan, &CloudScanReport::default(), &start);
+
+    match scope {
+        ScanScope::Folder(id) => {
+            let folder = {
+                let conn = state.db.conn();
+                library::folder_by_id(&conn, id).map_err(|error| error.to_string())?
+            }
+            .ok_or_else(|| "That Cloud folder is not tracked.".to_string())?;
+            Ok(vec![scan_folder(app, state, &folder).await?])
+        }
+        ScanScope::All => {
+            if folders.is_empty() {
+                let report = CloudScanReport {
+                    message: "No Drive folders are tracked yet.".into(),
+                    ..CloudScanReport::default()
+                };
+                publish_done(app, &state.cloud.scan, &report);
+                return Ok(vec![report]);
+            }
+            let mut reports = Vec::new();
+            for folder in &folders {
+                if state.cloud.scan.cancelled() {
+                    break;
+                }
+                reports.push(scan_folder(app, state, folder).await?);
+            }
+            Ok(reports)
+        }
+        ScanScope::Changes => Ok(vec![sync_changes(app, state, &folders).await?]),
+    }
+}
+
+async fn scan_folder(
+    app: &AppHandle,
+    state: &AppState,
+    folder: &library::CloudFolder,
+) -> Result<CloudScanReport, String> {
+    let mut report = CloudScanReport {
+        folder_id: Some(folder.id),
+        ..CloudScanReport::default()
+    };
+    publish(
+        app,
+        &state.cloud.scan,
+        &report,
+        &format!("Listing {}", folder.folder_name),
+    );
+
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut path = Vec::new();
+    walk(
+        state,
+        &folder.folder_id,
+        &mut path,
+        &mut entries,
+        &mut seen,
+        0,
+    )
+    .await?;
+    report.scanned = entries.len() as i64;
+
+    let mut fresh_candidates = Vec::new();
+    let mut archive_ids = HashSet::new();
+    for entry in entries {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        match classify(&entry.file) {
+            FileKind::Archive => {
+                archive_ids.insert(entry.file.id.clone());
+                let conn = state.db.conn();
+                library::record_failure(&conn, &entry.file.id, &entry.file.name, ARCHIVE_REASON)?;
+                report.skipped += 1;
+            }
+            FileKind::Video => {
+                let existing = {
+                    let conn = state.db.conn();
+                    library::media_by_cloud_file(&conn, &entry.file.id)?
+                };
+                if existing.is_some() {
+                    let conn = state.db.conn();
+                    let _ = library::clear_failure(&conn, &entry.file.id);
+                    report.skipped += 1;
+                    continue;
+                }
+                fresh_candidates.push(Candidate {
+                    file: entry.file,
+                    folders: entry.folders,
+                    root: folder.folder_id.clone(),
+                });
+            }
+            FileKind::Other => {}
+        }
+    }
+
+    // The failure log gets one more chance, ahead of the fresh files.
+    let failures = {
+        let conn = state.db.conn();
+        library::pending_failures(&conn, FAILURE_RETRY_LIMIT)?
+    };
+    let mut retry_candidates = Vec::new();
+    for failure in failures {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        if seen.contains(&failure.cloud_file_id) || archive_ids.contains(&failure.cloud_file_id) {
+            continue;
+        }
+        if let Ok(file) = drive::file_meta(state, &failure.cloud_file_id).await
+            && classify(&file) == FileKind::Video
+        {
+            let root = {
+                let conn = state.db.conn();
+                library::folder_of_cloud_file(&conn, &file.id)?
+            }
+            .unwrap_or_else(|| folder.folder_id.clone());
+            report.scanned += 1;
+            retry_candidates.push(Candidate {
+                file,
+                folders: vec![folder.folder_name.clone()],
+                root,
+            });
+        }
+    }
+    retry_candidates.append(&mut fresh_candidates);
+    let candidates = retry_candidates;
+
+    index_candidates(app, state, candidates, &mut report).await?;
+
+    if !state.cloud.scan.cancelled() {
+        let conn = state.db.conn();
+        library::mark_folder_scanned(&conn, folder.id, crate::db::now())
+            .map_err(|error| error.to_string())?;
+    }
+    report.message = summary(&report);
+    if state.cloud.scan.cancelled() {
+        report.message = format!("Scan cancelled. {}", report.message);
+    }
+    publish_done(app, &state.cloud.scan, &report);
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Indexing
+// ---------------------------------------------------------------------------
+
+/// Bounded fan-out that keeps the input order: Drive quota is protected by
+/// running at most `limit` futures at once.
+async fn bounded_map<I, O, F, Fut>(items: Vec<I>, limit: usize, make: F) -> Vec<O>
+where
+    I: Send + 'static,
+    O: Send + 'static,
+    F: Fn(usize, I) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = (usize, O)> + Send + 'static,
+{
+    let limit = limit.max(1);
+    let mut slots: Vec<Option<O>> = (0..items.len()).map(|_| None).collect();
+    let mut pending = items.into_iter().enumerate();
+    let mut set = tokio::task::JoinSet::new();
+    loop {
+        while set.len() < limit {
+            let Some((index, item)) = pending.next() else {
+                break;
+            };
+            let make = make.clone();
+            set.spawn(async move { make(index, item).await });
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        if let Ok((index, output)) = joined
+            && let Some(slot) = slots.get_mut(index)
+        {
+            *slot = Some(output);
+        }
+    }
+    slots.into_iter().flatten().collect()
+}
+
+async fn index_candidates(
+    app: &AppHandle,
+    state: &AppState,
+    candidates: Vec<Candidate>,
+    report: &mut CloudScanReport,
+) -> Result<(), String> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Parse first: a name with no usable title is a stored failure, not a row.
+    let mut parsed: Vec<(Candidate, parse::ParsedMedia)> = Vec::new();
+    for candidate in candidates {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        let already_indexed = {
+            let conn = state.db.conn();
+            library::media_by_cloud_file(&conn, &candidate.file.id)?.is_some()
+        };
+        let Some(media) = parse::parse_with_folders(&candidate.file.name, &candidate.folders)
+        else {
+            if already_indexed {
+                // A changed file whose name no longer parses keeps its row.
+                report.skipped += 1;
+            } else {
+                let conn = state.db.conn();
+                library::record_failure(
+                    &conn,
+                    &candidate.file.id,
+                    &candidate.file.name,
+                    "Could not read a title from the file name",
+                )?;
+                report.failed += 1;
+            }
+            continue;
+        };
+        if media.kind == parse::MediaKind::Episode && !media.is_indexable_episode() {
+            if already_indexed {
+                report.skipped += 1;
+            } else {
+                let conn = state.db.conn();
+                library::record_failure(
+                    &conn,
+                    &candidate.file.id,
+                    &candidate.file.name,
+                    "Could not read a season and episode from the file name",
+                )?;
+                report.failed += 1;
+            }
+            continue;
+        }
+        parsed.push((candidate, media));
+    }
+    if parsed.is_empty() {
+        return Ok(());
+    }
+
+    let client = state.http.clone();
+    let tmdb_key = settings::load(state)
+        .map(|settings| settings.tmdb_api_key)
+        .unwrap_or_default();
+
+    // One show lookup per distinct show, not one per episode.
+    let mut show_requests: Vec<(String, String, Option<i64>)> = Vec::new();
+    let mut seen_shows = HashSet::new();
+    for (_, media) in &parsed {
+        if media.kind != parse::MediaKind::Episode {
+            continue;
+        }
+        let key = parse::normalize_title(&media.title);
+        if seen_shows.insert(key.clone()) {
+            show_requests.push((key, media.title.clone(), media.year));
+        }
+    }
+    let resolved = bounded_map(show_requests, BATCH, {
+        let client = client.clone();
+        let tmdb_key = tmdb_key.clone();
+        move |index, (show_key, title, year)| {
+            let client = client.clone();
+            let tmdb_key = tmdb_key.clone();
+            async move {
+                let metadata = enrich::match_title(&client, &tmdb_key, &title, year, true).await;
+                (index, (show_key, metadata))
+            }
+        }
+    })
+    .await;
+    let shows: HashMap<String, enrich::MediaMetadata> = resolved
+        .into_iter()
+        .filter_map(|(key, metadata)| metadata.map(|metadata| (key, metadata)))
+        .collect();
+
+    // Episode metadata already cached for a known show needs no request.
+    let cached: HashMap<(String, i64, i64), enrich::MediaMetadata> = {
+        let conn = state.db.conn();
+        let mut cached = HashMap::new();
+        for (_, media) in &parsed {
+            if media.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (media.season, media.episode) else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&media.title);
+            let Some(tmdb_id) = shows.get(&show_key).and_then(|show| show.tmdb_id) else {
+                continue;
+            };
+            if let Ok(Some(metadata)) =
+                library::cached_episode_metadata(&conn, tmdb_id, season, episode)
+            {
+                cached.insert((show_key, season, episode), metadata);
+            }
+        }
+        cached
+    };
+
+    let enriched = bounded_map(parsed, BATCH, {
+        let client = client.clone();
+        let tmdb_key = tmdb_key.clone();
+        let shows = shows.clone();
+        let cached = cached.clone();
+        move |index, (candidate, media)| {
+            let client = client.clone();
+            let tmdb_key = tmdb_key.clone();
+            let shows = shows.clone();
+            let cached = cached.clone();
+            async move {
+                match media.kind {
+                    parse::MediaKind::Movie => {
+                        let playable = enrich::match_title(
+                            &client,
+                            &tmdb_key,
+                            &media.title,
+                            media.year,
+                            false,
+                        )
+                        .await
+                        .unwrap_or_default();
+                        (index, (candidate, media, None, playable))
+                    }
+                    parse::MediaKind::Episode => {
+                        let show_key = parse::normalize_title(&media.title);
+                        let show = shows.get(&show_key).cloned();
+                        let season = media.season.unwrap_or(1);
+                        let episode = media.episode.unwrap_or(0);
+                        let playable = match cached.get(&(show_key, season, episode)) {
+                            Some(metadata) => metadata.clone(),
+                            None => match &show {
+                                Some(show) => enrich::episode_metadata(&client, show, season, episode)
+                                    .await
+                                    .unwrap_or_default(),
+                                None => enrich::MediaMetadata::default(),
+                            },
+                        };
+                        (index, (candidate, media, show, playable))
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    // Short DB scopes between network waits; the lock is never held over one.
+    let mut since_event = 0;
+    for (candidate, media, show, playable) in enriched {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        match write_candidate(state, &candidate, &media, show.as_ref(), &playable) {
+            Ok(()) => {
+                report.indexed += 1;
+                let conn = state.db.conn();
+                let _ = library::clear_failure(&conn, &candidate.file.id);
+            }
+            Err(error) => {
+                report.failed += 1;
+                let conn = state.db.conn();
+                let _ = library::record_failure(&conn, &candidate.file.id, &candidate.file.name, &error);
+            }
+        }
+        since_event += 1;
+        if since_event >= 25 {
+            since_event = 0;
+            publish(app, &state.cloud.scan, report, &summary(report));
+        }
+    }
+    Ok(())
+}
+
+fn write_candidate(
+    state: &AppState,
+    candidate: &Candidate,
+    media: &parse::ParsedMedia,
+    show: Option<&enrich::MediaMetadata>,
+    playable: &enrich::MediaMetadata,
+) -> Result<(), String> {
+    let conn = state.db.conn();
+    let file_size = candidate
+        .file
+        .size
+        .map(|size| size.min(i64::MAX as u64) as i64);
+    match media.kind {
+        parse::MediaKind::Movie => {
+            let title = if playable.title.trim().is_empty() {
+                media.title.clone()
+            } else {
+                playable.title.clone()
+            };
+            let row = library::MediaRow {
+                file_path: Some(format!("gdrive:{}", candidate.file.id)),
+                media_type: "movie".into(),
+                title,
+                year: playable.year.or(media.year),
+                overview: playable.overview.clone(),
+                cast_names: playable.cast_names.clone(),
+                director: playable.director.clone(),
+                poster_path: playable.poster.clone(),
+                duration_seconds: playable.runtime_seconds,
+                tmdb_id: playable.tmdb_id,
+                imdb_id: playable.imdb_id.clone(),
+                cloud_file_id: Some(candidate.file.id.clone()),
+                cloud_folder_id: Some(candidate.root.clone()),
+                file_size_bytes: file_size,
+                ..library::MediaRow::default()
+            };
+            library::upsert_media(&conn, &row)?;
+        }
+        parse::MediaKind::Episode => {
+            let show_id = library::find_or_create_show(&conn, Some(&candidate.root), media, show)?;
+            let season = media.season.unwrap_or(1);
+            let episode = media.episode.unwrap_or(0);
+            let row = library::MediaRow {
+                parent_id: Some(show_id),
+                file_path: Some(format!("gdrive:{}", candidate.file.id)),
+                media_type: "tvepisode".into(),
+                title: media.episode_label(),
+                year: show.and_then(|show| show.year).or(media.year),
+                overview: playable.overview.clone(),
+                season_number: Some(season),
+                episode_number: Some(episode),
+                episode_title: playable.episode_title.clone(),
+                still_path: playable.still.clone(),
+                tmdb_id: show.and_then(|show| show.tmdb_id),
+                imdb_id: show.and_then(|show| show.imdb_id.clone()),
+                cloud_file_id: Some(candidate.file.id.clone()),
+                cloud_folder_id: Some(candidate.root.clone()),
+                file_size_bytes: file_size,
+                ..library::MediaRow::default()
+            };
+            library::upsert_media(&conn, &row)?;
+            if let Some(tmdb_id) = show.and_then(|show| show.tmdb_id) {
+                library::save_episode_metadata(&conn, tmdb_id, season, episode, playable)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Change sync
+// ---------------------------------------------------------------------------
+
+async fn under_tracked(
+    state: &AppState,
+    file: &drive::DriveFile,
+    tracked: &HashSet<String>,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Result<Option<String>, String> {
+    let mut queue: Vec<(String, usize)> = file
+        .parents
+        .iter()
+        .cloned()
+        .map(|id| (id, 0))
+        .collect();
+    let mut visited = HashSet::new();
+    while let Some((id, depth)) = queue.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        if tracked.contains(&id) {
+            return Ok(Some(id));
+        }
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if let Some(cached) = cache.get(&id) {
+            if let Some(root) = cached {
+                return Ok(Some(root.clone()));
+            }
+            continue;
+        }
+        match drive::file_meta(state, &id).await {
+            Ok(parent) => {
+                let mut found = None;
+                for next in &parent.parents {
+                    if tracked.contains(next) {
+                        found = Some(next.clone());
+                        break;
+                    }
+                    queue.push((next.clone(), depth + 1));
+                }
+                cache.insert(id, found.clone());
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+            Err(_) => {
+                cache.insert(id, None);
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn sync_changes(
+    app: &AppHandle,
+    state: &AppState,
+    folders: &[library::CloudFolder],
+) -> Result<CloudScanReport, String> {
+    let mut report = CloudScanReport::default();
+    if folders.is_empty() {
+        report.message = "No Drive folders are tracked yet.".into();
+        publish_done(app, &state.cloud.scan, &report);
+        return Ok(report);
+    }
+
+    let token = {
+        let conn = state.db.conn();
+        library::kv_get(&conn, CHANGES_TOKEN_KEY)?
+    };
+    let Some(token) = token else {
+        let token = drive::start_page_token(state).await?;
+        {
+            let conn = state.db.conn();
+            library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
+        }
+        report.message = "Watching Drive changes from now on.".into();
+        publish_done(app, &state.cloud.scan, &report);
+        return Ok(report);
+    };
+
+    let tracked: HashSet<String> = folders
+        .iter()
+        .map(|folder| folder.folder_id.clone())
+        .collect();
+    match drive::changes(state, &token).await {
+        Ok((changes, new_token)) => {
+            let mut cache = HashMap::new();
+            let mut candidates = Vec::new();
+            for change in changes {
+                if state.cloud.scan.cancelled() {
+                    break;
+                }
+                if change.removed || change.file.as_ref().is_some_and(|file| file.trashed) {
+                    let conn = state.db.conn();
+                    let removed = library::delete_by_cloud_file(&conn, &change.file_id)?;
+                    let _ = library::clear_failure(&conn, &change.file_id);
+                    if removed > 0 {
+                        report.skipped += 1;
+                    }
+                    continue;
+                }
+                let Some(file) = change.file else {
+                    continue;
+                };
+                if file.is_folder() {
+                    continue;
+                }
+                let kind = classify(&file);
+                if kind == FileKind::Other {
+                    continue;
+                }
+                let known = {
+                    let conn = state.db.conn();
+                    library::folder_of_cloud_file(&conn, &file.id)?
+                };
+                let root = match known {
+                    Some(root) => Some(root),
+                    None => under_tracked(state, &file, &tracked, &mut cache).await?,
+                };
+                let Some(root) = root else {
+                    continue;
+                };
+                report.scanned += 1;
+                if kind == FileKind::Archive {
+                    let conn = state.db.conn();
+                    library::record_failure(&conn, &file.id, &file.name, ARCHIVE_REASON)?;
+                    report.skipped += 1;
+                    continue;
+                }
+                candidates.push(Candidate {
+                    file,
+                    folders: Vec::new(),
+                    root,
+                });
+            }
+            index_candidates(app, state, candidates, &mut report).await?;
+            if let Some(token) = new_token {
+                let conn = state.db.conn();
+                library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
+            }
+            report.message = summary(&report);
+            publish_done(app, &state.cloud.scan, &report);
+            Ok(report)
+        }
+        Err(error) if error == drive::CHANGES_TOKEN_EXPIRED => {
+            {
+                let conn = state.db.conn();
+                library::kv_delete(&conn, CHANGES_TOKEN_KEY)?;
+            }
+            report.message = "Drive changes expired; rescanning every folder.".into();
+            publish(app, &state.cloud.scan, &report, &report.message);
+            for folder in folders {
+                if state.cloud.scan.cancelled() {
+                    break;
+                }
+                let one = scan_folder(app, state, folder).await?;
+                report.scanned += one.scanned;
+                report.indexed += one.indexed;
+                report.skipped += one.skipped;
+                report.failed += one.failed;
+            }
+            report.message = summary(&report);
+            publish_done(app, &state.cloud.scan, &report);
+            Ok(report)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn cloud_scan_folder(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudScanReport, String> {
+    let reports = run_scan(&app, &state, ScanScope::Folder(id)).await?;
+    reports
+        .into_iter()
+        .next()
+        .ok_or_else(|| "That Cloud folder is not tracked.".to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_scan_all(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudScanReport>, String> {
+    run_scan(&app, &state, ScanScope::All).await
+}
+
+#[tauri::command]
+pub async fn cloud_check_changes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudScanReport, String> {
+    let reports = run_scan(&app, &state, ScanScope::Changes).await?;
+    Ok(reports.into_iter().next().unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn cloud_scan_status(
+    state: State<'_, AppState>,
+) -> Result<CloudScanStatus, String> {
+    Ok(state.cloud.scan.status())
+}
+
+#[tauri::command]
+pub async fn cloud_cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
+    state.cloud.scan.cancel();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, mime: &str) -> drive::DriveFile {
+        drive::DriveFile {
+            id: "f1".into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            ..drive::DriveFile::default()
+        }
+    }
+
+    #[test]
+    fn files_classify_by_extension_and_mime() {
+        assert_eq!(classify(&file("Movie.mkv", "")), FileKind::Video);
+        assert_eq!(classify(&file("Movie.MP4", "")), FileKind::Video);
+        assert_eq!(classify(&file("clip", "video/mp4")), FileKind::Video);
+        assert_eq!(classify(&file("Show.zip", "")), FileKind::Archive);
+        assert_eq!(classify(&file("backup", "application/zip")), FileKind::Archive);
+        assert_eq!(classify(&file("poster.jpg", "image/jpeg")), FileKind::Other);
+        assert_eq!(classify(&file("notes.txt", "text/plain")), FileKind::Other);
+        // A video extension wins over nothing, but an archive extension wins
+        // even when Drive calls it something generic.
+        assert_eq!(classify(&file("archive.7z", "application/octet-stream")), FileKind::Archive);
+    }
+
+    #[test]
+    fn the_scan_lock_is_one_at_a_time() {
+        let scan = ScanState::new();
+        assert_eq!(scan.status().message, "Idle");
+        let first = scan.begin("first").unwrap();
+        assert!(scan.begin("second").is_err());
+        scan.cancel();
+        assert!(scan.cancelled());
+        drop(first);
+        assert!(!scan.cancelled(), "a finished scan clears its cancel flag");
+        assert!(!scan.status().running);
+        let again = scan.begin("again").unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn reports_summarize_their_counters() {
+        let report = CloudScanReport {
+            scanned: 10,
+            indexed: 6,
+            skipped: 3,
+            failed: 1,
+            ..CloudScanReport::default()
+        };
+        assert_eq!(
+            summary(&report),
+            "Scanned 10 files: 6 indexed, 3 skipped, 1 failed."
+        );
+    }
+}

@@ -8,18 +8,29 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api, isTauri } from "../bridge";
 import { errorMessage } from "../format";
 import {
   DEFAULT_CLOUD_SETTINGS,
+  EMPTY_CLOUD_STATS,
+  IDLE_SCAN_STATUS,
   type CloudDriveAccount,
   type CloudDriveStatus,
+  type CloudFolder,
+  type CloudLibraryFilter,
+  type CloudMedia,
+  type CloudScanStatus,
   type CloudSettings,
   type CloudSettingsPatch,
+  type CloudStats,
 } from "./types";
 
 const DESKTOP_ONLY = "Cloud needs the desktop app.";
 const DISCONNECTED: CloudDriveStatus = { connected: false, email: null };
+const ROW_LIMIT = 12;
+const LIBRARY_LIMIT = 500;
+const NO_PENDING: ReadonlySet<number> = new Set();
 
 type Row = Record<string, unknown>;
 
@@ -35,8 +46,46 @@ function readNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
+function readOptionalNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 function readBoolean(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
+}
+
+/** Database ids arrive as numbers; a numeric string is accepted, junk is 0. */
+function readId(value: unknown): number {
+  const parsed =
+    typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+}
+
+/** Epoch seconds, epoch millis or an ISO string, always returned as millis. */
+function readTimestamp(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+/** Only real image links; a bare path would render as a broken image. */
+function readArt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const url = value.trim();
+  return /^(https?:\/\/|data:image\/)/i.test(url) ? url : null;
+}
+
+function readYear(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return String(Math.trunc(value));
+  }
+  const text = readString(value).trim();
+  return text || null;
 }
 
 function normalizeDrive(value: unknown): CloudDriveStatus {
@@ -79,6 +128,100 @@ function normalizeSettings(value: unknown): CloudSettings {
   };
 }
 
+function normalizeFolder(value: unknown): CloudFolder | null {
+  const raw = row(value);
+  const id = readId(raw.id);
+  if (!id) return null;
+  return {
+    id,
+    folderId: readString(raw.folderId).trim(),
+    folderName: readString(raw.folderName).trim() || "Drive folder",
+    autoScan: readBoolean(raw.autoScan, true),
+    lastScanned: readTimestamp(raw.lastScanned),
+  };
+}
+
+function normalizeFolders(value: unknown): CloudFolder[] {
+  if (!Array.isArray(value)) return [];
+  const out: CloudFolder[] = [];
+  for (const entry of value) {
+    const folder = normalizeFolder(entry);
+    if (folder) out.push(folder);
+  }
+  return out;
+}
+
+function normalizeMedia(value: unknown): CloudMedia | null {
+  const raw = row(value);
+  const id = readId(raw.id);
+  if (!id) return null;
+  const kind = readString(raw.mediaType).toLowerCase();
+  const seasonNumber = readOptionalNumber(raw.seasonNumber);
+  const episodeNumber = readOptionalNumber(raw.episodeNumber);
+  const episodeTitle = readString(raw.episodeTitle).trim();
+  const title =
+    readString(raw.title).trim() ||
+    episodeTitle ||
+    (episodeNumber !== null ? `Episode ${episodeNumber}` : "Untitled");
+  return {
+    id,
+    parentId: readId(raw.parentId) || null,
+    mediaType: kind === "tvshow" || kind === "tvepisode" ? kind : "movie",
+    title,
+    year: readYear(raw.year),
+    overview: readString(raw.overview).trim() || null,
+    posterPath: readArt(raw.posterPath),
+    seasonNumber,
+    episodeNumber,
+    episodeTitle: episodeTitle || null,
+    stillPath: readArt(raw.stillPath),
+    durationSeconds: readNumber(raw.durationSeconds, 0),
+    resumePositionSeconds: readNumber(raw.resumePositionSeconds, 0),
+    lastWatched: readTimestamp(raw.lastWatched),
+    tmdbId: readOptionalNumber(raw.tmdbId),
+    imdbId: readString(raw.imdbId).trim() || null,
+    isCloud: readBoolean(raw.isCloud, true),
+    cloudFileId: readString(raw.cloudFileId).trim() || null,
+    fileSizeBytes: readOptionalNumber(raw.fileSizeBytes),
+    indexedAt: readTimestamp(raw.indexedAt),
+  };
+}
+
+function normalizeMediaList(value: unknown): CloudMedia[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<number>();
+  const out: CloudMedia[] = [];
+  for (const entry of value) {
+    const media = normalizeMedia(entry);
+    if (!media || seen.has(media.id)) continue;
+    seen.add(media.id);
+    out.push(media);
+  }
+  return out;
+}
+
+function normalizeStats(value: unknown): CloudStats {
+  const raw = row(value);
+  return {
+    movies: readNumber(raw.movies, 0),
+    shows: readNumber(raw.shows, 0),
+    episodes: readNumber(raw.episodes, 0),
+    bytes: readNumber(raw.bytes, 0),
+  };
+}
+
+function normalizeScanStatus(value: unknown): CloudScanStatus {
+  const raw = row(value);
+  return {
+    running: raw.running === true,
+    message: readString(raw.message).trim(),
+    scanned: readNumber(raw.scanned, 0),
+    indexed: readNumber(raw.indexed, 0),
+    skipped: readNumber(raw.skipped, 0),
+    failed: readNumber(raw.failed, 0),
+  };
+}
+
 export interface CloudStore {
   /** False in the browser preview, where the Cloud commands do not exist. */
   available: boolean;
@@ -100,8 +243,56 @@ export interface CloudStore {
   refreshAccount: () => Promise<CloudDriveAccount | null>;
   /** Merges a patch into the current settings and persists the result. */
   saveSettings: (patch: CloudSettingsPatch) => Promise<CloudSettings | null>;
-  /** Reloads settings, Drive status and (when connected) the account. */
+  /** Reloads settings, Drive status and (when connected) the library. */
   refresh: () => Promise<void>;
+
+  // --- P1 library surface ---
+  folders: CloudFolder[];
+  library: CloudMedia[];
+  stats: CloudStats;
+  scanStatus: CloudScanStatus;
+  /** The backend is scanning, or a scan command is still starting. */
+  scanBusy: boolean;
+  recentlyAdded: CloudMedia[];
+  continueWatching: CloudMedia[];
+  /** Non-null while a search is showing its results. */
+  searchResults: CloudMedia[] | null;
+  searching: boolean;
+  libraryLoading: boolean;
+  /** The open show, and its episodes. `showId` is set before the rows arrive. */
+  showId: number | null;
+  selectedShow: CloudMedia | null;
+  showEpisodes: CloudMedia[];
+  showLoading: boolean;
+  /** The open details panel. `mediaId` is set before the info arrives. */
+  mediaId: number | null;
+  selectedMedia: CloudMedia | null;
+  mediaLoading: boolean;
+  /** Media ids with a progress mutation in flight. */
+  pendingIds: ReadonlySet<number>;
+  isPending: (id: number) => boolean;
+
+  addFolder: (url: string) => Promise<boolean>;
+  removeFolder: (id: number) => Promise<boolean>;
+  scanFolder: (id: number) => Promise<void>;
+  scanAll: () => Promise<void>;
+  checkChanges: () => Promise<void>;
+  cancelScan: () => Promise<void>;
+  /** Reloads the library grid, stats and both home rows. */
+  refreshLibrary: () => Promise<void>;
+  /** Opens a show (and closes any open details panel). */
+  loadShow: (showId: number, seed?: CloudMedia) => Promise<void>;
+  closeShow: () => void;
+  /** Opens a movie or episode's details panel; a show behind it stays open. */
+  loadMedia: (id: number, seed?: CloudMedia) => Promise<void>;
+  closeMedia: () => void;
+  /** Searches the Cloud library; an empty query clears the results. */
+  searchLibrary: (query: string) => Promise<void>;
+  fixMatch: (id: number, tmdbId: number, mediaType: string) => Promise<boolean>;
+  refreshSeries: (showId: number) => Promise<boolean>;
+  updateProgress: (id: number, position: number, duration: number) => Promise<void>;
+  clearProgress: (id: number) => Promise<void>;
+  markComplete: (id: number, watched: boolean) => Promise<void>;
 }
 
 const CloudContext = createContext<CloudStore | null>(null);
@@ -121,6 +312,25 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(available ? null : DESKTOP_ONLY);
 
+  const [folders, setFolders] = useState<CloudFolder[]>([]);
+  const [library, setLibrary] = useState<CloudMedia[]>([]);
+  const [stats, setStats] = useState<CloudStats>(EMPTY_CLOUD_STATS);
+  const [scanStatus, setScanStatus] = useState<CloudScanStatus>(IDLE_SCAN_STATUS);
+  const [scanPending, setScanPending] = useState(false);
+  const [recentlyAdded, setRecentlyAdded] = useState<CloudMedia[]>([]);
+  const [continueWatching, setContinueWatching] = useState<CloudMedia[]>([]);
+  const [searchResults, setSearchResults] = useState<CloudMedia[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [showId, setShowId] = useState<number | null>(null);
+  const [selectedShow, setSelectedShow] = useState<CloudMedia | null>(null);
+  const [showEpisodes, setShowEpisodes] = useState<CloudMedia[]>([]);
+  const [showLoading, setShowLoading] = useState(false);
+  const [mediaId, setMediaId] = useState<number | null>(null);
+  const [selectedMedia, setSelectedMedia] = useState<CloudMedia | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<number>>(NO_PENDING);
+
   const mounted = useRef(true);
   const settingsRef = useRef(settings);
   const driveRef = useRef(drive);
@@ -138,6 +348,20 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   // Bumped by every settings write, so a slow refresh cannot put old values back.
   const saveGen = useRef(0);
 
+  // One generation per read group: only the newest response may land.
+  const folderGen = useRef(0);
+  const libraryGen = useRef(0);
+  const rowsGen = useRef(0);
+  const statsGen = useRef(0);
+  const showGen = useRef(0);
+  const mediaGen = useRef(0);
+  const searchGen = useRef(0);
+  // The scan event and the scan commands share these, so no second scan starts.
+  const scanRunningRef = useRef(false);
+  const scanPendingRef = useRef(false);
+  const pendingRef = useRef<Set<number>>(new Set());
+  const mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
+
   const fail = useCallback((message: string) => {
     if (mounted.current) setError(message);
   }, []);
@@ -150,6 +374,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const applyDrive = useCallback((next: CloudDriveStatus) => {
     driveRef.current = next;
     if (mounted.current) setDrive(next);
+  }, []);
+
+  const applyScanStatus = useCallback((next: CloudScanStatus) => {
+    scanRunningRef.current = next.running;
+    if (mounted.current) setScanStatus(next);
   }, []);
 
   const loadAccount = useCallback(async (): Promise<CloudDriveAccount | null> => {
@@ -180,6 +409,130 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     return next;
   }, [available, fail, loadAccount]);
 
+  // --- P1 loaders ---------------------------------------------------------
+
+  const loadFolders = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    const run = ++folderGen.current;
+    try {
+      const next = normalizeFolders(await api.cloud.folders());
+      if (mounted.current && run === folderGen.current) setFolders(next);
+    } catch (e) {
+      if (mounted.current && run === folderGen.current) {
+        fail(errorMessage(e, "Could not load Drive folders."));
+      }
+    }
+  }, [available, fail]);
+
+  const loadScanStatus = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    try {
+      const next = normalizeScanStatus(await api.cloud.scanStatus());
+      if (mounted.current) applyScanStatus(next);
+    } catch {
+      // Advisory: a failed status read leaves the last known state in place.
+    }
+  }, [available, applyScanStatus]);
+
+  const loadStats = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    const run = ++statsGen.current;
+    try {
+      const next = normalizeStats(await api.cloud.stats());
+      if (mounted.current && run === statsGen.current) setStats(next);
+    } catch (e) {
+      if (mounted.current && run === statsGen.current) {
+        fail(errorMessage(e, "Could not load Cloud stats."));
+      }
+    }
+  }, [available, fail]);
+
+  const loadHomeRows = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    const run = ++rowsGen.current;
+    const [recent, cont] = await Promise.allSettled([
+      api.cloud.recentlyAdded(ROW_LIMIT),
+      api.cloud.continueWatching(ROW_LIMIT),
+    ]);
+    if (!mounted.current || run !== rowsGen.current) return;
+    if (recent.status === "fulfilled") setRecentlyAdded(normalizeMediaList(recent.value));
+    if (cont.status === "fulfilled") setContinueWatching(normalizeMediaList(cont.value));
+    const problem = [recent, cont].find((result) => result.status === "rejected");
+    if (problem && problem.status === "rejected") {
+      fail(errorMessage(problem.reason, "Could not load the Cloud home rows."));
+    }
+  }, [available, fail]);
+
+  const loadLibrary = useCallback(
+    async (filter: CloudLibraryFilter = { limit: LIBRARY_LIMIT }): Promise<void> => {
+      if (!available) return;
+      const run = ++libraryGen.current;
+      if (mounted.current) setLibraryLoading(true);
+      try {
+        const next = normalizeMediaList(await api.cloud.library(filter));
+        if (mounted.current && run === libraryGen.current) setLibrary(next);
+      } catch (e) {
+        if (mounted.current && run === libraryGen.current) {
+          fail(errorMessage(e, "Could not load the Cloud library."));
+        }
+      } finally {
+        if (mounted.current && run === libraryGen.current) setLibraryLoading(false);
+      }
+    },
+    [available, fail],
+  );
+
+  const refreshLibrary = useCallback(async (): Promise<void> => {
+    if (!available) {
+      fail(DESKTOP_ONLY);
+      return;
+    }
+    await Promise.allSettled([
+      loadLibrary({ limit: LIBRARY_LIMIT }),
+      loadStats(),
+      loadHomeRows(),
+    ]);
+  }, [available, fail, loadHomeRows, loadLibrary, loadStats]);
+
+  const loadLibraryData = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    await Promise.allSettled([refreshLibrary(), loadFolders(), loadScanStatus()]);
+  }, [available, loadFolders, loadScanStatus, refreshLibrary]);
+
+  const resetLibraryData = useCallback(() => {
+    folderGen.current += 1;
+    libraryGen.current += 1;
+    rowsGen.current += 1;
+    statsGen.current += 1;
+    showGen.current += 1;
+    mediaGen.current += 1;
+    searchGen.current += 1;
+    scanRunningRef.current = false;
+    scanPendingRef.current = false;
+    pendingRef.current.clear();
+    if (!mounted.current) return;
+    setFolders([]);
+    setLibrary([]);
+    setStats(EMPTY_CLOUD_STATS);
+    setScanStatus(IDLE_SCAN_STATUS);
+    setScanPending(false);
+    setRecentlyAdded([]);
+    setContinueWatching([]);
+    setSearchResults(null);
+    setSearching(false);
+    setLibraryLoading(false);
+    setShowId(null);
+    setSelectedShow(null);
+    setShowEpisodes([]);
+    setShowLoading(false);
+    setMediaId(null);
+    setSelectedMedia(null);
+    setMediaLoading(false);
+    setPendingIds(NO_PENDING);
+  }, []);
+
+  // --- Drive connect (P0) --------------------------------------------------
+
   const beginFinish = useCallback(
     (gen: number): Promise<CloudDriveStatus | null> => {
       const running = finishRef.current;
@@ -198,7 +551,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           if (mounted.current && gen === flowGen.current) {
             applyDrive(status);
             setError(null);
-            if (status.connected) void loadAccount();
+            if (status.connected) {
+              void loadAccount();
+              void loadLibraryData();
+            }
           }
           return status;
         } catch (e) {
@@ -215,7 +571,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       finishRef.current = entry;
       return entry.promise;
     },
-    [applyDrive, fail, loadAccount],
+    [applyDrive, fail, loadAccount, loadLibraryData],
   );
 
   const finishConnect = useCallback(async (): Promise<CloudDriveStatus | null> => {
@@ -292,10 +648,355 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       accountGen.current += 1;
       setAccount(null);
       setError(null);
+      resetLibraryData();
     } catch (e) {
       fail(errorMessage(e));
     }
-  }, [applyDrive, available, cancelConnect, fail]);
+  }, [applyDrive, available, cancelConnect, fail, resetLibraryData]);
+
+  // --- P1 actions ---------------------------------------------------------
+
+  const addFolder = useCallback(
+    async (url: string): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      try {
+        await api.cloud.addFolder(url);
+        await loadFolders();
+        if (mounted.current) setError(null);
+        return true;
+      } catch (e) {
+        fail(errorMessage(e, "Could not add that folder."));
+        return false;
+      }
+    },
+    [available, fail, loadFolders],
+  );
+
+  const removeFolder = useCallback(
+    async (id: number): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      try {
+        await api.cloud.removeFolder(id);
+        await loadFolders();
+        if (mounted.current) setError(null);
+        return true;
+      } catch (e) {
+        fail(errorMessage(e, "Could not remove that folder."));
+        return false;
+      }
+    },
+    [available, fail, loadFolders],
+  );
+
+  const runScan = useCallback(
+    async (task: () => Promise<unknown>, failText: string): Promise<void> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return;
+      }
+      if (scanPendingRef.current || scanRunningRef.current) return;
+      scanPendingRef.current = true;
+      if (mounted.current) setScanPending(true);
+      try {
+        await task();
+        if (mounted.current) setError(null);
+        await loadScanStatus();
+      } catch (e) {
+        fail(errorMessage(e, failText));
+      } finally {
+        scanPendingRef.current = false;
+        if (mounted.current) setScanPending(false);
+        if (driveRef.current.connected) {
+          await Promise.allSettled([loadFolders(), refreshLibrary()]);
+        }
+      }
+    },
+    [available, fail, loadFolders, loadScanStatus, refreshLibrary],
+  );
+
+  const scanFolder = useCallback(
+    (id: number): Promise<void> =>
+      runScan(() => api.cloud.scanFolder(id), "Could not scan that folder."),
+    [runScan],
+  );
+
+  const scanAll = useCallback(
+    (): Promise<void> => runScan(() => api.cloud.scanAll(), "Could not start the scan."),
+    [runScan],
+  );
+
+  const checkChanges = useCallback(
+    (): Promise<void> =>
+      runScan(() => api.cloud.checkChanges(), "Could not check Drive for changes."),
+    [runScan],
+  );
+
+  const cancelScan = useCallback(async (): Promise<void> => {
+    if (!available) {
+      fail(DESKTOP_ONLY);
+      return;
+    }
+    try {
+      await api.cloud.cancelScan();
+    } catch (e) {
+      fail(errorMessage(e, "Could not cancel the scan."));
+    } finally {
+      await loadScanStatus();
+    }
+  }, [available, fail, loadScanStatus]);
+
+  const loadShowEpisodes = useCallback(
+    async (id: number, readHeader: boolean): Promise<void> => {
+      const run = ++showGen.current;
+      if (mounted.current) setShowLoading(true);
+      const [episodesResult, infoResult] = await Promise.allSettled([
+        api.cloud.episodes(id),
+        readHeader ? api.cloud.mediaInfo(id) : Promise.resolve(null),
+      ]);
+      if (!mounted.current || run !== showGen.current) return;
+      if (episodesResult.status === "fulfilled") {
+        setShowEpisodes(normalizeMediaList(episodesResult.value));
+      }
+      if (infoResult.status === "fulfilled") {
+        const info = normalizeMedia(infoResult.value);
+        if (info) setSelectedShow(info);
+      }
+      setShowLoading(false);
+      const problem = [episodesResult, infoResult].find(
+        (result) => result.status === "rejected",
+      );
+      if (problem && problem.status === "rejected") {
+        fail(errorMessage(problem.reason, "Could not load that show."));
+      }
+    },
+    [fail],
+  );
+
+  const loadShow = useCallback(
+    async (id: number, seed?: CloudMedia): Promise<void> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return;
+      }
+      mediaGen.current += 1;
+      if (mounted.current) {
+        setMediaId(null);
+        setSelectedMedia(null);
+        setMediaLoading(false);
+        setShowId(id);
+        setSelectedShow((current) => seed ?? (current?.id === id ? current : null));
+      }
+      await loadShowEpisodes(id, true);
+    },
+    [available, fail, loadShowEpisodes],
+  );
+
+  const closeShow = useCallback(() => {
+    showGen.current += 1;
+    mediaGen.current += 1;
+    if (!mounted.current) return;
+    setShowId(null);
+    setSelectedShow(null);
+    setShowEpisodes([]);
+    setShowLoading(false);
+    setMediaId(null);
+    setSelectedMedia(null);
+    setMediaLoading(false);
+  }, []);
+
+  const loadMedia = useCallback(
+    async (id: number, seed?: CloudMedia): Promise<void> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return;
+      }
+      const run = ++mediaGen.current;
+      if (mounted.current) {
+        setMediaId(id);
+        setSelectedMedia((current) => seed ?? (current?.id === id ? current : null));
+        setMediaLoading(true);
+      }
+      try {
+        const next = normalizeMedia(await api.cloud.mediaInfo(id));
+        if (!mounted.current || run !== mediaGen.current) return;
+        if (next) setSelectedMedia(next);
+      } catch (e) {
+        if (run === mediaGen.current) {
+          fail(errorMessage(e, "Could not load that title."));
+        }
+      } finally {
+        if (mounted.current && run === mediaGen.current) setMediaLoading(false);
+      }
+    },
+    [available, fail],
+  );
+
+  const closeMedia = useCallback(() => {
+    mediaGen.current += 1;
+    if (!mounted.current) return;
+    setMediaId(null);
+    setSelectedMedia(null);
+    setMediaLoading(false);
+  }, []);
+
+  const searchLibrary = useCallback(
+    async (query: string): Promise<void> => {
+      if (!available) return;
+      const text = query.trim();
+      const run = ++searchGen.current;
+      if (!text) {
+        if (mounted.current) {
+          setSearchResults(null);
+          setSearching(false);
+        }
+        return;
+      }
+      if (mounted.current) setSearching(true);
+      try {
+        const next = normalizeMediaList(await api.cloud.search(text));
+        if (mounted.current && run === searchGen.current) setSearchResults(next);
+      } catch (e) {
+        if (run === searchGen.current) fail(errorMessage(e, "Could not search Cloud."));
+      } finally {
+        if (mounted.current && run === searchGen.current) setSearching(false);
+      }
+    },
+    [available, fail],
+  );
+
+  /** Replaces one media row everywhere it is already shown. */
+  const patchMedia = useCallback((next: CloudMedia) => {
+    if (!mounted.current) return;
+    const swap = (rows: CloudMedia[]) =>
+      rows.map((entry) => (entry.id === next.id ? next : entry));
+    setLibrary(swap);
+    setShowEpisodes(swap);
+    setRecentlyAdded(swap);
+    setSelectedMedia((current) => (current?.id === next.id ? next : current));
+  }, []);
+
+  const runMediaAction = useCallback(
+    (id: number, task: () => Promise<unknown>, failText: string): Promise<void> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return Promise.resolve();
+      }
+      // One mutation per title, and all of them in order.
+      if (pendingRef.current.has(id)) return Promise.resolve();
+      pendingRef.current.add(id);
+      if (mounted.current) setPendingIds(new Set(pendingRef.current));
+      const run = mutationQueue.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            await task();
+            try {
+              const fresh = normalizeMedia(await api.cloud.mediaInfo(id));
+              if (fresh) patchMedia(fresh);
+            } catch {
+              // The mutation landed; a failed readback is covered by the next refresh.
+            }
+            if (driveRef.current.connected) await loadHomeRows();
+            if (mounted.current) setError(null);
+          } catch (e) {
+            fail(errorMessage(e, failText));
+          } finally {
+            pendingRef.current.delete(id);
+            if (mounted.current) setPendingIds(new Set(pendingRef.current));
+          }
+        });
+      mutationQueue.current = run;
+      return run;
+    },
+    [available, fail, loadHomeRows, patchMedia],
+  );
+
+  const updateProgress = useCallback(
+    (id: number, position: number, duration: number): Promise<void> =>
+      runMediaAction(
+        id,
+        () => api.cloud.updateProgress(id, position, duration),
+        "Could not save that progress.",
+      ),
+    [runMediaAction],
+  );
+
+  const clearProgress = useCallback(
+    (id: number): Promise<void> =>
+      runMediaAction(id, () => api.cloud.clearProgress(id), "Could not clear that progress."),
+    [runMediaAction],
+  );
+
+  const markComplete = useCallback(
+    (id: number, watched: boolean): Promise<void> =>
+      runMediaAction(
+        id,
+        () => api.cloud.markComplete(id, watched),
+        "Could not update the watched state.",
+      ),
+    [runMediaAction],
+  );
+
+  const fixMatch = useCallback(
+    async (id: number, tmdbId: number, mediaType: string): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      if (!(tmdbId > 0)) return false;
+      try {
+        const fresh = normalizeMedia(await api.cloud.fixMatch(id, tmdbId, mediaType));
+        if (fresh) patchMedia(fresh);
+        if (showId !== null) await loadShowEpisodes(showId, false);
+        // A match on the series also changes the open episode's metadata.
+        if (mediaId !== null && mediaId !== id) {
+          const selected = normalizeMedia(
+            await api.cloud.mediaInfo(mediaId).catch(() => null),
+          );
+          if (selected) patchMedia(selected);
+        }
+        if (mounted.current) setError(null);
+        return true;
+      } catch (e) {
+        fail(errorMessage(e, "Could not apply that match."));
+        return false;
+      }
+    },
+    [available, fail, loadShowEpisodes, mediaId, patchMedia, showId],
+  );
+
+  const refreshSeries = useCallback(
+    async (id: number): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      try {
+        await api.cloud.refreshSeries(id);
+        await loadShowEpisodes(id, true);
+        if (mediaId !== null) {
+          const fresh = normalizeMedia(await api.cloud.mediaInfo(mediaId).catch(() => null));
+          if (fresh) patchMedia(fresh);
+        }
+        if (mounted.current) setError(null);
+        return true;
+      } catch (e) {
+        fail(errorMessage(e, "Could not refresh that series."));
+        return false;
+      }
+    },
+    [available, fail, loadShowEpisodes, mediaId, patchMedia],
+  );
+
+  const isPending = useCallback((id: number) => pendingIds.has(id), [pendingIds]);
+
+  // --- Boot, refresh and settings (P0) ------------------------------------
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!available) {
@@ -305,6 +1006,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       setAccount(null);
       setConnecting(false);
       setLoading(false);
+      resetLibraryData();
       setError(DESKTOP_ONLY);
       return;
     }
@@ -344,14 +1046,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
             problems.push(errorMessage(e, "Could not read the Drive account."));
           }
         }
+        void loadLibraryData();
       } else {
         setAccount(null);
+        resetLibraryData();
       }
       if (problems.length && run === loadingGen.current) setError(problems[0]);
     } finally {
       if (mounted.current && run === loadingGen.current) setLoading(false);
     }
-  }, [applyDrive, applySettings, available]);
+  }, [applyDrive, applySettings, available, loadLibraryData, resetLibraryData]);
 
   const saveSettings = useCallback(
     (patch: CloudSettingsPatch): Promise<CloudSettings | null> => {
@@ -389,9 +1093,44 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       loadingGen.current += 1;
       accountGen.current += 1;
       flowGen.current += 1;
+      folderGen.current += 1;
+      libraryGen.current += 1;
+      rowsGen.current += 1;
+      statsGen.current += 1;
+      showGen.current += 1;
+      mediaGen.current += 1;
+      searchGen.current += 1;
       connectingRef.current = false;
     };
   }, [refresh]);
+
+  // Live scan progress. The event bridge only exists in the desktop app, and
+  // the listener is disposed on unmount or a re-subscribe.
+  useEffect(() => {
+    if (!available) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<unknown>("cloud:scan", (event) => {
+      const next = normalizeScanStatus(event.payload);
+      const wasRunning = scanRunningRef.current;
+      applyScanStatus(next);
+      if (wasRunning && !next.running && driveRef.current.connected) {
+        // A finished scan changed rows and the folders' last-scanned stamps.
+        void Promise.allSettled([refreshLibrary(), loadFolders()]);
+      }
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // No event bridge: the status command still reports the scan.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyScanStatus, available, loadFolders, refreshLibrary]);
 
   const value = useMemo<CloudStore>(
     () => ({
@@ -409,6 +1148,42 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       refreshAccount,
       saveSettings,
       refresh,
+      folders,
+      library,
+      stats,
+      scanStatus,
+      scanBusy: scanStatus.running || scanPending,
+      recentlyAdded,
+      continueWatching,
+      searchResults,
+      searching,
+      libraryLoading,
+      showId,
+      selectedShow,
+      showEpisodes,
+      showLoading,
+      mediaId,
+      selectedMedia,
+      mediaLoading,
+      pendingIds,
+      isPending,
+      addFolder,
+      removeFolder,
+      scanFolder,
+      scanAll,
+      checkChanges,
+      cancelScan,
+      refreshLibrary,
+      loadShow,
+      closeShow,
+      loadMedia,
+      closeMedia,
+      searchLibrary,
+      fixMatch,
+      refreshSeries,
+      updateProgress,
+      clearProgress,
+      markComplete,
     }),
     [
       available,
@@ -425,6 +1200,42 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       refreshAccount,
       saveSettings,
       refresh,
+      folders,
+      library,
+      stats,
+      scanStatus,
+      scanPending,
+      recentlyAdded,
+      continueWatching,
+      searchResults,
+      searching,
+      libraryLoading,
+      showId,
+      selectedShow,
+      showEpisodes,
+      showLoading,
+      mediaId,
+      selectedMedia,
+      mediaLoading,
+      pendingIds,
+      isPending,
+      addFolder,
+      removeFolder,
+      scanFolder,
+      scanAll,
+      checkChanges,
+      cancelScan,
+      refreshLibrary,
+      loadShow,
+      closeShow,
+      loadMedia,
+      closeMedia,
+      searchLibrary,
+      fixMatch,
+      refreshSeries,
+      updateProgress,
+      clearProgress,
+      markComplete,
     ],
   );
 

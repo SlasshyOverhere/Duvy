@@ -18,8 +18,9 @@ const REFRESH_WAIT: Duration = Duration::from_millis(100);
 /// 100 ticks is ten seconds of waiting on the one in-flight refresh.
 const REFRESH_WAIT_TICKS: u32 = 100;
 
-const NOT_CONNECTED: &str = "Connect Google Drive first.";
-const RECONNECT: &str = "Google Drive access expired. Reconnect Drive in Cloud settings.";
+pub(crate) const NOT_CONNECTED: &str = "Connect Google Drive first.";
+pub(crate) const RECONNECT: &str =
+    "Google Drive access expired. Reconnect Drive in Cloud settings.";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DriveToken {
@@ -232,6 +233,18 @@ async fn refresh(state: &AppState) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 async fn get_json(http: &reqwest::Client, url: &str, token: &str) -> Result<Value, String> {
+    get_json_status(http, url, token)
+        .await
+        .map_err(|(_, message)| message)
+}
+
+/// The status is kept for callers that must tell an expired change token from
+/// an ordinary outage.
+async fn get_json_status(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<Value, (u16, String)> {
     crate::note_request(url);
     let response = http
         .get(url)
@@ -239,17 +252,20 @@ async fn get_json(http: &reqwest::Client, url: &str, token: &str) -> Result<Valu
         .header("accept", "application/json")
         .send()
         .await
-        .map_err(|error| format!("Google Drive request failed: {error}"))?;
+        .map_err(|error| (0, format!("Google Drive request failed: {error}")))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        return Err(format!(
-            "Google Drive answered {status}: {}",
-            oauth::google_detail(&body)
+        return Err((
+            status,
+            format!(
+                "Google Drive answered {status}: {}",
+                oauth::google_detail(&body)
+            ),
         ));
     }
     serde_json::from_str(&body)
-        .map_err(|_| "Google Drive returned an unreadable response.".to_string())
+        .map_err(|_| (status, "Google Drive returned an unreadable response.".to_string()))
 }
 
 pub(crate) fn email_from_userinfo(value: &Value) -> Option<String> {
@@ -302,6 +318,375 @@ async fn fetch_account(http: &reqwest::Client, token: &str) -> Result<CloudDrive
         account.email = fetch_email(http, token).await.unwrap_or_default();
     }
     Ok(account)
+}
+
+// ---------------------------------------------------------------------------
+// Drive files, listings and the change feed
+// ---------------------------------------------------------------------------
+
+pub(crate) const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// The file fields every listing asks for: nothing else is ever needed.
+const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,trashed";
+const MAX_PAGES: usize = 200;
+const MAX_CHANGE_PAGES: usize = 50;
+/// The change token is opaque; only its length can be checked.
+const MAX_TOKEN_LEN: usize = 4096;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFile {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size: Option<u64>,
+    pub md5: Option<String>,
+    pub modified_time: Option<String>,
+    pub parents: Vec<String>,
+    pub trashed: bool,
+}
+
+impl DriveFile {
+    /// Drive sends numbers as strings and omits empty fields, so this reads the
+    /// JSON by hand instead of deriving Deserialize.
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        Some(Self {
+            id,
+            name: value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled")
+                .to_string(),
+            mime_type: value
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            size: drive_size(value.get("size")),
+            md5: value
+                .get("md5Checksum")
+                .and_then(Value::as_str)
+                .filter(|md5| !md5.is_empty())
+                .map(str::to_string),
+            modified_time: value
+                .get("modifiedTime")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            parents: value
+                .get("parents")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trashed: value
+                .get("trashed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub(crate) fn is_folder(&self) -> bool {
+        self.mime_type == FOLDER_MIME
+    }
+}
+
+fn drive_size(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+}
+
+/// One `files.list` page: the files and the token for the next one.
+pub(crate) fn files_from_json(value: &Value) -> (Vec<DriveFile>, Option<String>) {
+    let files = value
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(DriveFile::from_json).collect())
+        .unwrap_or_default();
+    let next = value
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    (files, next)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveChange {
+    pub file_id: String,
+    pub removed: bool,
+    pub file: Option<DriveFile>,
+}
+
+/// One `changes.list` page: changes, the next page token and the token to keep
+/// once the last page has been read.
+pub(crate) fn changes_from_json(
+    value: &Value,
+) -> (Vec<DriveChange>, Option<String>, Option<String>) {
+    let changes = value
+        .get("changes")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|change| {
+                    let removed = change
+                        .get("removed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let file = change.get("file").and_then(DriveFile::from_json);
+                    let file_id = change
+                        .get("fileId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| file.as_ref().map(|file| file.id.clone()))?;
+                    Some(DriveChange {
+                        file_id,
+                        removed,
+                        file,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let next = value
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    let new_start = value
+        .get("newStartPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    (changes, next, new_start)
+}
+
+/// Drive ids are short URL-safe tokens; checking them keeps every id out of a
+/// request path where `..` or `?` could move the request somewhere else.
+pub(crate) fn valid_drive_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn drive_url(path: &str) -> Result<url::Url, String> {
+    url::Url::parse(&format!("{DRIVE_API}{path}"))
+        .map_err(|error| format!("the Drive URL could not be built: {error}"))
+}
+
+/// Accepts a Drive folder URL (`.../folders/<id>`, `...?id=<id>`) or a bare id.
+pub(crate) fn folder_id_from_input(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Paste a Google Drive folder link or id.".into());
+    }
+    if !input.contains("://") {
+        return if valid_drive_id(input) {
+            Ok(input.to_string())
+        } else {
+            Err("That is not a Google Drive folder id.".into())
+        };
+    }
+    let url = url::Url::parse(input)
+        .map_err(|_| "That is not a Google Drive folder link.".to_string())?;
+    if url.host_str() != Some("drive.google.com") {
+        return Err("That link is not a Google Drive folder link.".into());
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default();
+    if let Some(index) = segments.iter().position(|part| *part == "folders")
+        && let Some(id) = segments.get(index + 1)
+        && valid_drive_id(id)
+    {
+        return Ok((*id).to_string());
+    }
+    for (key, value) in url.query_pairs() {
+        if key == "id" && valid_drive_id(&value) {
+            return Ok(value.into_owned());
+        }
+    }
+    Err("That link does not point at a Drive folder.".into())
+}
+
+/// Every file and folder under one Drive folder, one page at a time.
+pub(crate) async fn list_folder(
+    state: &AppState,
+    folder_id: &str,
+) -> Result<Vec<DriveFile>, String> {
+    if !valid_drive_id(folder_id) {
+        return Err("That is not a Google Drive folder id.".into());
+    }
+    let token = ensure_access_token(state).await?;
+    let mut files = Vec::new();
+    let mut page: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut url = drive_url("/files")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", &format!("'{folder_id}' in parents and trashed = false"));
+            pairs.append_pair("fields", &format!("nextPageToken,files({FILE_FIELDS})"));
+            pairs.append_pair("pageSize", "1000");
+            pairs.append_pair("supportsAllDrives", "true");
+            pairs.append_pair("includeItemsFromAllDrives", "true");
+            if let Some(page) = &page {
+                pairs.append_pair("pageToken", page);
+            }
+        }
+        let value = get_json(&state.http, url.as_str(), &token).await?;
+        let (mut page_files, next) = files_from_json(&value);
+        files.append(&mut page_files);
+        match next {
+            Some(next) => page = Some(next),
+            None => return Ok(files),
+        }
+    }
+    Err("Google Drive returned too many pages for one folder.".into())
+}
+
+pub(crate) async fn file_meta(state: &AppState, file_id: &str) -> Result<DriveFile, String> {
+    if !valid_drive_id(file_id) {
+        return Err("That is not a Google Drive file id.".into());
+    }
+    let token = ensure_access_token(state).await?;
+    let mut url = drive_url(&format!("/files/{file_id}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("fields", FILE_FIELDS);
+        pairs.append_pair("supportsAllDrives", "true");
+    }
+    let value = get_json(&state.http, url.as_str(), &token).await?;
+    DriveFile::from_json(&value)
+        .ok_or_else(|| "Google Drive returned an unreadable file.".to_string())
+}
+
+/// A ranged read of a Drive file. P2's archive reader is the first caller; the
+/// Drive host is fixed, so no redirect can leave it for a private address.
+#[allow(dead_code)]
+pub(crate) async fn get_range_response(
+    state: &AppState,
+    file_id: &str,
+    start: u64,
+    end: u64,
+) -> Result<reqwest::Response, String> {
+    if !valid_drive_id(file_id) {
+        return Err("That is not a Google Drive file id.".into());
+    }
+    if end < start {
+        return Err("The byte range ends before it starts.".into());
+    }
+    let token = ensure_access_token(state).await?;
+    let mut url = drive_url(&format!("/files/{file_id}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("alt", "media");
+        pairs.append_pair("supportsAllDrives", "true");
+    }
+    crate::note_request(url.as_str());
+    let response = state
+        .http
+        .get(url.as_str())
+        .header("authorization", format!("Bearer {token}"))
+        .header("range", format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Google Drive request failed: {}",
+                crate::redact::text(&error.without_url().to_string())
+            )
+        })?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Google Drive answered {status} for that byte range."
+        ));
+    }
+    Ok(response)
+}
+
+pub(crate) async fn start_page_token(state: &AppState) -> Result<String, String> {
+    let token = ensure_access_token(state).await?;
+    let mut url = drive_url("/changes/startPageToken")?;
+    url.query_pairs_mut().append_pair("supportsAllDrives", "true");
+    let value = get_json(&state.http, url.as_str(), &token).await?;
+    value
+        .get("startPageToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "Google Drive did not return a change token.".to_string())
+}
+
+/// The sentinel `changes` returns when Drive no longer knows the page token.
+pub(crate) const CHANGES_TOKEN_EXPIRED: &str = "The Drive change token has expired.";
+
+/// Applies nothing: the caller decides what each change means. Returns the
+/// token to persist, which is the new start token once the feed is caught up.
+pub(crate) async fn changes(
+    state: &AppState,
+    page_token: &str,
+) -> Result<(Vec<DriveChange>, Option<String>), String> {
+    if page_token.is_empty() || page_token.len() > MAX_TOKEN_LEN {
+        return Err("That Drive change token is not valid.".into());
+    }
+    let token = ensure_access_token(state).await?;
+    let mut all = Vec::new();
+    let mut page = page_token.to_string();
+    for _ in 0..MAX_CHANGE_PAGES {
+        let mut url = drive_url("/changes")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("pageToken", &page);
+            pairs.append_pair("pageSize", "1000");
+            pairs.append_pair("includeRemoved", "true");
+            pairs.append_pair("spaces", "drive");
+            pairs.append_pair("supportsAllDrives", "true");
+            pairs.append_pair("includeItemsFromAllDrives", "true");
+            pairs.append_pair(
+                "fields",
+                &format!("nextPageToken,newStartPageToken,changes(fileId,removed,file({FILE_FIELDS}))"),
+            );
+        }
+        let value = match get_json_status(&state.http, url.as_str(), &token).await {
+            Ok(value) => value,
+            Err((status, message)) => {
+                let expired = status == 410
+                    || (status == 400 && message.to_ascii_lowercase().contains("page token"));
+                return if expired {
+                    Err(CHANGES_TOKEN_EXPIRED.to_string())
+                } else {
+                    Err(message)
+                };
+            }
+        };
+        let (mut changes, next, new_start) = changes_from_json(&value);
+        all.append(&mut changes);
+        if let Some(new_start) = new_start {
+            return Ok((all, Some(new_start)));
+        }
+        match next {
+            Some(next) => page = next,
+            // No more pages and no start token: the last page token is the
+            // resume point.
+            None => return Ok((all, Some(page))),
+        }
+    }
+    Ok((all, Some(page)))
 }
 
 // ---------------------------------------------------------------------------
@@ -458,5 +843,99 @@ mod tests {
             None
         );
         assert_eq!(email_from_userinfo(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_files_page_reads_string_sizes_and_the_next_token() {
+        let page = serde_json::json!({
+            "nextPageToken": "next-1",
+            "files": [
+                {
+                    "id": "file-1",
+                    "name": "Movie.2020.mkv",
+                    "mimeType": "video/x-matroska",
+                    "size": "1234",
+                    "md5Checksum": "abc",
+                    "modifiedTime": "2026-01-02T03:04:05Z",
+                    "parents": ["folder-1"],
+                    "trashed": false
+                },
+                { "id": "folder-2", "name": "Season 1", "mimeType": FOLDER_MIME },
+                { "name": "no id" }
+            ]
+        });
+        let (files, next) = files_from_json(&page);
+        assert_eq!(next.as_deref(), Some("next-1"));
+        assert_eq!(files.len(), 2, "an entry without an id is dropped");
+        assert_eq!(files[0].size, Some(1234));
+        assert_eq!(files[0].md5.as_deref(), Some("abc"));
+        assert_eq!(files[0].parents, vec!["folder-1".to_string()]);
+        assert!(files[0].modified_time.is_some());
+        assert!(!files[0].trashed);
+        assert!(files[1].is_folder());
+        assert_eq!(files[1].size, None);
+
+        let (files, next) = files_from_json(&serde_json::json!({ "files": [] }));
+        assert!(files.is_empty());
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn a_changes_page_reads_removals_and_tokens() {
+        let page = serde_json::json!({
+            "newStartPageToken": "start-2",
+            "changes": [
+                {
+                    "fileId": "c1",
+                    "removed": false,
+                    "file": { "id": "c1", "name": "Ep.mkv", "mimeType": "video/mp4", "parents": ["p"] }
+                },
+                { "fileId": "c2", "removed": true },
+                {
+                    "file": { "id": "c3", "name": "Trashed.mkv", "trashed": true }
+                }
+            ]
+        });
+        let (changes, next, new_start) = changes_from_json(&page);
+        assert_eq!(next, None);
+        assert_eq!(new_start.as_deref(), Some("start-2"));
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].file_id, "c1");
+        assert!(!changes[0].removed);
+        assert_eq!(changes[0].file.as_ref().unwrap().name, "Ep.mkv");
+        assert_eq!(changes[1].file_id, "c2");
+        assert!(changes[1].removed);
+        assert!(changes[1].file.is_none());
+        // fileId falls back to the embedded file id.
+        assert_eq!(changes[2].file_id, "c3");
+        assert!(changes[2].file.as_ref().unwrap().trashed);
+    }
+
+    #[test]
+    fn folder_links_and_bare_ids_parse() {
+        assert_eq!(folder_id_from_input("1AbCdEfGhIjK").unwrap(), "1AbCdEfGhIjK");
+        for link in [
+            "https://drive.google.com/drive/folders/1AbCdEfGhIjK?usp=sharing",
+            "https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjK",
+            "https://drive.google.com/open?id=1AbCdEfGhIjK",
+        ] {
+            assert_eq!(folder_id_from_input(link).unwrap(), "1AbCdEfGhIjK", "{link}");
+        }
+        for refused in [
+            "",
+            "https://example.com/drive/folders/1AbCd",
+            "https://drive.google.com/drive/folders/../config",
+            "not an id!",
+        ] {
+            assert!(folder_id_from_input(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn drive_ids_reject_path_characters() {
+        assert!(valid_drive_id("1Ab-c_9"));
+        for refused in ["", "../config", "a/b", "a?b", "a b", &"x".repeat(257)] {
+            assert!(!valid_drive_id(refused), "{refused}");
+        }
     }
 }

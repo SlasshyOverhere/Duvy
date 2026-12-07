@@ -5,7 +5,13 @@ import { sentry } from "./sentry";
 import type {
   CloudDriveAccount,
   CloudDriveStatus,
+  CloudFolder,
+  CloudLibraryFilter,
+  CloudMedia,
+  CloudResume,
+  CloudScanStatus,
   CloudSettings,
+  CloudStats,
 } from "./cloud/types";
 import type {
   AddonInfo,
@@ -585,5 +591,42 @@ export const api = {
     settingsGet: () => call<CloudSettings>("cloud_settings_get"),
     settingsSet: (settings: CloudSettings) =>
       call<CloudSettings>("cloud_settings_set", { settings }),
+
+    // --- Folders and scanning (P1) ---
+    folders: () => call<CloudFolder[]>("cloud_folders"),
+    /** `input` is a Drive folder URL or a bare folder id. */
+    addFolder: (input: string) => call<CloudFolder>("cloud_add_folder", { input }),
+    removeFolder: (id: number) => call<CloudFolder[]>("cloud_remove_folder", { id }),
+    scanFolder: (id: number) => call<unknown>("cloud_scan_folder", { id }),
+    scanAll: () => call<unknown>("cloud_scan_all"),
+    checkChanges: () => call<unknown>("cloud_check_changes"),
+    scanStatus: () => call<CloudScanStatus>("cloud_scan_status"),
+    cancelScan: () => call<null>("cloud_cancel_scan"),
+
+    // --- Library (P1) ---
+    library: (filter: CloudLibraryFilter = {}) =>
+      call<CloudMedia[]>("cloud_library", { filter }),
+    episodes: (showId: number) => call<CloudMedia[]>("cloud_episodes", { showId }),
+    mediaInfo: (id: number) => call<CloudMedia>("cloud_media_info", { id }),
+    recentlyAdded: (limit: number) =>
+      call<CloudMedia[]>("cloud_recently_added", { limit }),
+    continueWatching: (limit: number) =>
+      call<CloudMedia[]>("cloud_continue_watching", { limit }),
+    stats: () => call<CloudStats>("cloud_stats"),
+    search: (query: string) => call<CloudMedia[]>("cloud_search", { query }),
+
+    // --- Progress and metadata (P1) ---
+    resumeInfo: (id: number) => call<CloudResume>("cloud_resume_info", { id }),
+    updateProgress: (id: number, position: number, duration: number) =>
+      call<null>("cloud_update_progress", { id, position, duration }),
+    clearProgress: (id: number) => call<null>("cloud_clear_progress", { id }),
+    markComplete: (id: number, watched: boolean) =>
+      call<null>("cloud_mark_complete", { id, watched }),
+    fixMatch: (id: number, tmdbId: number, mediaType: string) =>
+      call<CloudMedia>("cloud_fix_match", { id, tmdbId, mediaType }),
+    /** Re-enriches every episode of a show; the result is best read back. */
+    refreshSeries: async (showId: number) => {
+      await call<unknown>("cloud_refresh_series", { showId });
+    },
   },
 };

@@ -5,7 +5,11 @@
 //! so Duvy's library, settings and secrets are untouched.
 
 pub mod drive;
+pub mod enrich;
+pub mod library;
 pub mod oauth;
+pub mod parse;
+pub mod scan;
 pub mod settings;
 
 use serde::{Deserialize, Serialize};
@@ -61,13 +65,15 @@ pub(crate) struct ConnectSlot {
     pub(crate) cancel: Option<CancelSlot>,
 }
 
-/// Cloud runtime state: one pending sign-in and one token refresh at a time.
+/// Cloud runtime state: one pending sign-in, one token refresh, one scan.
 pub struct CloudState {
     pub(crate) connect: Mutex<ConnectSlot>,
     /// Bumped per sign-in so a late finisher never clears a newer flow.
     pub(crate) generation: std::sync::atomic::AtomicU64,
     /// Single-flight guard for the Drive token refresh.
     pub(crate) refreshing: AtomicBool,
+    /// Scan lock, cancellation flag and the status the UI polls.
+    pub scan: scan::ScanState,
 }
 
 impl CloudState {
@@ -76,6 +82,7 @@ impl CloudState {
             connect: Mutex::new(ConnectSlot::default()),
             generation: std::sync::atomic::AtomicU64::new(0),
             refreshing: AtomicBool::new(false),
+            scan: scan::ScanState::new(),
         }
     }
 }

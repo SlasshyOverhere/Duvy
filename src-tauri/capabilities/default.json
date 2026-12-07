@@ -94,6 +94,27 @@
     "allow-cloud-drive-connect-finish",
     "allow-cloud-drive-cancel",
     "allow-cloud-settings-get",
-    "allow-cloud-settings-set"
+    "allow-cloud-settings-set",
+    "allow-cloud-folders",
+    "allow-cloud-add-folder",
+    "allow-cloud-remove-folder",
+    "allow-cloud-library",
+    "allow-cloud-episodes",
+    "allow-cloud-media-info",
+    "allow-cloud-recently-added",
+    "allow-cloud-continue-watching",
+    "allow-cloud-stats",
+    "allow-cloud-search",
+    "allow-cloud-resume-info",
+    "allow-cloud-update-progress",
+    "allow-cloud-clear-progress",
+    "allow-cloud-mark-complete",
+    "allow-cloud-fix-match",
+    "allow-cloud-refresh-series",
+    "allow-cloud-scan-folder",
+    "allow-cloud-scan-all",
+    "allow-cloud-check-changes",
+    "allow-cloud-scan-status",
+    "allow-cloud-cancel-scan"
   ]
 }
