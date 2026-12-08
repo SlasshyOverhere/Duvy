@@ -126,6 +126,11 @@ export interface CloudMedia {
   indexedAt?: number | null;
 }
 
+/** Stable pin key for one title: `<mediaType>:<id>`. */
+export function cloudMediaKey(media: Pick<CloudMedia, "mediaType" | "id">): string {
+  return `${media.mediaType}:${media.id}`;
+}
+
 /** Library totals across Drive. `bytes` is the indexed media size. */
 export interface CloudStats {
   movies: number;

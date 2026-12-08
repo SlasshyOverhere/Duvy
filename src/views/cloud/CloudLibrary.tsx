@@ -1,19 +1,34 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
+import {
+  MAX_COLLECTIONS,
+  MAX_PINS,
+  matchCollectionRules,
+  readCollections,
+  readPins,
+  sortPinnedFirst,
+  togglePin,
+  writeCollections,
+  writePins,
+  type CloudCollection,
+} from "../../lib/cloud/collections";
 import { useCloud } from "../../lib/cloud/store";
 import {
+  cloudMediaKey,
   cloudMediaProgress,
   cloudMediaSubtitle,
   isCloudMediaWatched,
   type CloudMedia,
 } from "../../lib/cloud/types";
+import { CloudCollections } from "./CloudCollections";
 
-type Kind = "all" | "movie" | "tvshow";
+type Kind = "all" | "movie" | "tvshow" | "collections";
 
 const KINDS: ReadonlyArray<[Kind, string]> = [
   ["all", "All"],
   ["movie", "Movies"],
   ["tvshow", "TV"],
+  ["collections", "Collections"],
 ];
 
 function initials(name: string): string {
@@ -28,9 +43,13 @@ function initials(name: string): string {
 function LibraryCard({
   media,
   onOpen,
+  pinned,
+  onTogglePin,
 }: {
   media: CloudMedia;
   onOpen: (media: CloudMedia) => void;
+  pinned: boolean;
+  onTogglePin: (media: CloudMedia) => void;
 }) {
   const [failed, setFailed] = useState(false);
   const percent = cloudMediaProgress(media);
@@ -38,36 +57,49 @@ function LibraryCard({
   const showArt = Boolean(media.posterPath) && !failed;
 
   return (
-    <button
-      type="button"
-      className="cloud-poster"
-      aria-label={`Open ${media.title}`}
-      onClick={() => onOpen(media)}
-    >
-      <span className="cloud-poster-art">
-        {showArt ? (
-          <img
-            src={media.posterPath as string}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            onError={() => setFailed(true)}
-          />
-        ) : (
-          <span className="cloud-art-fallback" aria-hidden="true">
-            {initials(media.title)}
-          </span>
-        )}
-        {percent > 0 && !watched ? (
-          <span className="cloud-poster-bar" aria-hidden="true">
-            <span style={{ width: `${percent}%` }} />
-          </span>
-        ) : null}
-        {watched ? <span className="cloud-poster-done" aria-hidden="true" /> : null}
-      </span>
-      <span className="cloud-poster-name">{media.title}</span>
-      <span className="cloud-poster-meta">{cloudMediaSubtitle(media)}</span>
-    </button>
+    <div className="cloud-poster-wrap">
+      <button
+        type="button"
+        className="cloud-poster"
+        aria-label={`Open ${media.title}`}
+        onClick={() => onOpen(media)}
+      >
+        <span className="cloud-poster-art">
+          {showArt ? (
+            <img
+              src={media.posterPath as string}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailed(true)}
+            />
+          ) : (
+            <span className="cloud-art-fallback" aria-hidden="true">
+              {initials(media.title)}
+            </span>
+          )}
+          {percent > 0 && !watched ? (
+            <span className="cloud-poster-bar" aria-hidden="true">
+              <span style={{ width: `${percent}%` }} />
+            </span>
+          ) : null}
+          {watched ? <span className="cloud-poster-done" aria-hidden="true" /> : null}
+        </span>
+        <span className="cloud-poster-name">{media.title}</span>
+        <span className="cloud-poster-meta">{cloudMediaSubtitle(media)}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`cloud-pin${pinned ? " is-pinned" : ""}`}
+        aria-pressed={pinned}
+        aria-label={pinned ? `Unpin ${media.title}` : `Pin ${media.title}`}
+        title={pinned ? "Unpin" : "Pin to the top"}
+        onClick={() => onTogglePin(media)}
+      >
+        <Icon name="star" size={14} />
+      </button>
+    </div>
   );
 }
 
@@ -90,6 +122,10 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
   const [kind, setKind] = useState<Kind>("all");
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
+  const [collections, setCollections] = useState<CloudCollection[]>(() => readCollections());
+  const [pins, setPins] = useState<string[]>(() => readPins());
+  const [activeCollection, setActiveCollection] = useState<string | null>(null);
+  const [pinnedOnly, setPinnedOnly] = useState(false);
 
   // One debounce for both the command and the empty-state copy.
   useEffect(() => {
@@ -103,16 +139,38 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
   }, [debounced, drive.connected, searchLibrary]);
 
   const source = searchResults ?? library;
-
-  const items = useMemo(
-    () =>
-      source.filter((media) => {
-        if (kind === "movie") return media.mediaType === "movie";
-        if (kind === "tvshow") return media.mediaType !== "movie";
-        return true;
-      }),
-    [source, kind],
+  const pinSet = useMemo(() => new Set(pins), [pins]);
+  const active = useMemo(
+    () => collections.find((collection) => collection.id === activeCollection) ?? null,
+    [collections, activeCollection],
   );
+
+  const items = useMemo(() => {
+    let list = source;
+    if (kind === "movie") list = list.filter((media) => media.mediaType === "movie");
+    else if (kind === "tvshow") list = list.filter((media) => media.mediaType !== "movie");
+    else if (kind === "collections" && active) {
+      list = list.filter((media) => matchCollectionRules(media, active.rules));
+    }
+    if (pinnedOnly) list = list.filter((media) => pinSet.has(cloudMediaKey(media)));
+    return sortPinnedFirst(list, pinSet);
+  }, [source, kind, active, pinnedOnly, pinSet]);
+
+  const saveCollections = (next: CloudCollection[]) => {
+    const capped = next.slice(0, MAX_COLLECTIONS);
+    writeCollections(capped);
+    setCollections(capped);
+  };
+
+  const savePins = (next: string[]) => {
+    const capped = next.slice(0, MAX_PINS);
+    writePins(capped);
+    setPins(capped);
+  };
+
+  const togglePinFor = (media: CloudMedia) => {
+    savePins(togglePin(pins, cloudMediaKey(media)));
+  };
 
   const open = (media: CloudMedia) => {
     if (media.mediaType === "tvshow") void loadShow(media.id, media);
@@ -149,15 +207,52 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
 
   const isSearching = searching && Boolean(debounced);
   const loading = libraryLoading && source.length === 0;
-  const emptyCopy = debounced
-    ? {
+  const managingCollections = kind === "collections" && !active;
+
+  const emptyCopy = (() => {
+    if (kind === "collections" && active) {
+      return {
+        title: `Nothing matches “${active.name}”`,
+        body: "No indexed title fits every rule in this collection right now. Edit its rules or clear the search to widen it.",
+        action: (
+          <Button variant="primary" icon="back" onClick={() => setActiveCollection(null)}>
+            Back to collections
+          </Button>
+        ),
+      };
+    }
+    if (pinnedOnly) {
+      return {
+        title: "No pinned titles here",
+        body: "Pin a title with the star on its poster to keep it at the top of the library.",
+        action: (
+          <Button variant="primary" icon="star" onClick={() => setPinnedOnly(false)}>
+            Show all titles
+          </Button>
+        ),
+      };
+    }
+    if (debounced) {
+      return {
         title: `No matches for “${debounced}”`,
         body: "Search looks at indexed titles only. Try a shorter name, or clear the search to browse everything.",
-      }
-    : {
-        title: "Your Cloud library is empty",
-        body: "Track a Drive folder and scan it, and its movies and shows are indexed here with art and metadata.",
+        action: (
+          <Button variant="primary" icon="x" onClick={() => setQuery("")}>
+            Clear search
+          </Button>
+        ),
       };
+    }
+    return {
+      title: "Your Cloud library is empty",
+      body: "Track a Drive folder and scan it, and its movies and shows are indexed here with art and metadata.",
+      action: (
+        <Button variant="primary" icon="settings" onClick={onOpenSettings}>
+          Add a Drive folder
+        </Button>
+      ),
+    };
+  })();
 
   return (
     <div className="cloud-library">
@@ -198,6 +293,17 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
           ) : null}
         </div>
 
+        <button
+          type="button"
+          className={`cloud-pin-filter${pinnedOnly ? " is-active" : ""}`}
+          aria-pressed={pinnedOnly}
+          onClick={() => setPinnedOnly((value) => !value)}
+        >
+          <Icon name="star" size={14} />
+          <span>Pinned</span>
+          {pins.length > 0 ? <span className="cloud-pin-filter-count">{pins.length}</span> : null}
+        </button>
+
         <p className="cloud-toolbar-status" role="status" aria-live="polite">
           {isSearching ? "Searching…" : ""}
         </p>
@@ -212,7 +318,31 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
         />
       </div>
 
-      {loading ? (
+      {kind === "collections" && active ? (
+        <div className="cloud-collection-filter">
+          <Button variant="text" icon="back" onClick={() => setActiveCollection(null)}>
+            All collections
+          </Button>
+          <span className="cloud-collection-filter-name">{active.name}</span>
+          <span className="cloud-collection-filter-count">
+            {items.length.toLocaleString()} matched
+          </span>
+        </div>
+      ) : null}
+
+      {managingCollections ? (
+        <CloudCollections
+          library={source}
+          collections={collections}
+          activeId={activeCollection}
+          onChange={saveCollections}
+          onActivate={(id) => {
+            setActiveCollection(id);
+            if (id) setKind("collections");
+          }}
+          onOpenMedia={open}
+        />
+      ) : loading ? (
         <div className="cloud-skel-grid" aria-hidden="true">
           {Array.from({ length: 10 }, (_, index) => (
             <div className="cloud-skel-card" key={index}>
@@ -227,32 +357,29 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
           icon="library"
           title={emptyCopy.title}
           body={emptyCopy.body}
-          action={
-            debounced ? (
-              <Button variant="primary" icon="x" onClick={() => setQuery("")}>
-                Clear search
-              </Button>
-            ) : (
-              <Button variant="primary" icon="settings" onClick={onOpenSettings}>
-                Add a Drive folder
-              </Button>
-            )
-          }
+          action={emptyCopy.action}
         />
       ) : (
         <div className="cloud-poster-grid" role="list" aria-label="Cloud library">
           {items.map((media) => (
             <div className="cloud-poster-cell" role="listitem" key={media.id}>
-              <LibraryCard media={media} onOpen={open} />
+              <LibraryCard
+                media={media}
+                onOpen={open}
+                pinned={pinSet.has(cloudMediaKey(media))}
+                onTogglePin={togglePinFor}
+              />
             </div>
           ))}
         </div>
       )}
 
-      {items.length > 0 ? (
+      {items.length > 0 && !managingCollections ? (
         <p className="cloud-library-foot">
           {items.length.toLocaleString()} title{items.length === 1 ? "" : "s"}
           {searchResults ? " matching your search" : ""}
+          {active ? ` in ${active.name}` : ""}
+          {pinnedOnly ? " pinned" : ""}
         </p>
       ) : null}
     </div>

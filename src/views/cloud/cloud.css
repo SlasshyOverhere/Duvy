@@ -2286,3 +2286,380 @@
   }
 }
 
+
+/* --- Smart collections and pins ------------------------------------------ */
+
+.cloud-poster-wrap {
+  position: relative;
+}
+
+.cloud-pin {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--bg) 45%, transparent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  color: var(--text);
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease),
+    border-color 0.14s var(--ease);
+}
+
+.cloud-pin:hover {
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  color: var(--text);
+}
+
+.cloud-pin.is-pinned {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+
+.cloud-pin:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.cloud-pin-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--pill);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition:
+    color 0.14s var(--ease),
+    background-color 0.14s var(--ease),
+    border-color 0.14s var(--ease);
+}
+
+.cloud-pin-filter:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.cloud-pin-filter.is-active {
+  border-color: var(--line-strong);
+  background: var(--glass-fill-hover);
+  color: var(--text);
+}
+
+.cloud-pin-filter:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.cloud-pin-filter-count {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-pin-filter.is-active .cloud-pin-filter-count {
+  color: var(--muted);
+}
+
+.cloud-collection-filter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: -4px 0 20px;
+}
+
+.cloud-collection-filter-name {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.cloud-collection-filter-count {
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Collections manager -------------------------------------------------- */
+
+.cloud-collections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cloud-collections-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.cloud-collections-copy h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-collections-copy p {
+  margin: 4px 0 0;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cloud-collection-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 var(--glass-edge-soft);
+}
+
+.cloud-collection-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cloud-collection-editor-head h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.cloud-collection-name {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cloud-collection-name > span,
+.cloud-rule-legend {
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.cloud-collection-name input,
+.cloud-rule-select,
+.cloud-rule-value {
+  height: 34px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.14s var(--ease);
+}
+
+.cloud-collection-name input:focus-visible,
+.cloud-rule-select:focus-visible,
+.cloud-rule-value:focus-visible {
+  border-color: var(--line-strong);
+}
+
+.cloud-collection-name input::placeholder,
+.cloud-rule-value::placeholder {
+  color: var(--faint);
+}
+
+.cloud-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-rule {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-rule-select {
+  flex: 0 1 auto;
+}
+
+.cloud-rule-value {
+  flex: 1 1 150px;
+}
+
+.cloud-rule-empty {
+  margin: 0;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.cloud-collection-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cloud-collection-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cloud-collection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  transition:
+    border-color 0.14s var(--ease),
+    background-color 0.14s var(--ease);
+}
+
+.cloud-collection.is-active {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.cloud-collection-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.cloud-collection-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-collection-title svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--faint);
+}
+
+.cloud-collection-title h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cloud-collection-title p {
+  margin: 3px 0 0;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-collection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cloud-collection-rules {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cloud-collection-preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cloud-collection-preview-item {
+  max-width: 220px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--pill);
+  background: var(--glass-fill-soft);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    color 0.14s var(--ease),
+    background-color 0.14s var(--ease),
+    border-color 0.14s var(--ease);
+}
+
+.cloud-collection-preview-item:hover {
+  border-color: var(--line-strong);
+  background: var(--glass-fill-hover);
+  color: var(--text);
+}
+
+.cloud-collection-preview-item:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.cloud-collection-preview-empty,
+.cloud-collection-preview-more {
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+@media (max-width: 720px) {
+  .cloud-collection-actions {
+    width: 100%;
+  }
+
+  .cloud-rule-select,
+  .cloud-rule-value {
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud-pin,
+  .cloud-pin-filter,
+  .cloud-collection,
+  .cloud-collection-preview-item {
+    transition: none;
+  }
+}

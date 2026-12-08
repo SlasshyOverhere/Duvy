@@ -1788,6 +1788,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     [runDownload],
   );
 
+  // --- P5: SlasshyVault import --------------------------------------------
+
   // --- Boot, refresh and settings (P0) ------------------------------------
 
   const refresh = useCallback(async (): Promise<void> => {
