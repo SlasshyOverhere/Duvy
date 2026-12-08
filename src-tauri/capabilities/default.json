@@ -121,6 +121,19 @@
     "allow-cloud-stop-stream",
     "allow-cloud-cache-info",
     "allow-cloud-cache-clear",
-    "allow-cloud-cache-cleanup"
+    "allow-cloud-cache-cleanup",
+    "allow-cloud-ddl-validate",
+    "allow-cloud-ddl-index",
+    "allow-cloud-ddl-sources",
+    "allow-cloud-ddl-media",
+    "allow-cloud-ddl-check",
+    "allow-cloud-ddl-refresh",
+    "allow-cloud-ddl-delete",
+    "allow-cloud-downloads-list",
+    "allow-cloud-download-start",
+    "allow-cloud-download-cancel",
+    "allow-cloud-download-delete",
+    "allow-cloud-download-clear",
+    "allow-cloud-download-open"
   ]
 }

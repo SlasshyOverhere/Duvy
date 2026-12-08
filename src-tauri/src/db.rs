@@ -201,7 +201,41 @@ CREATE TABLE IF NOT EXISTS cloud_zip_archives (
 );
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+// P4: direct-link sources and the download queue.
+const V5: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_ddl_sources (
+  id TEXT PRIMARY KEY,
+  url TEXT NOT NULL,
+  filename TEXT,
+  file_size INTEGER,
+  archive_format TEXT,
+  entry_count INTEGER NOT NULL DEFAULT 0,
+  video_count INTEGER NOT NULL DEFAULT 0,
+  cd_offset INTEGER,
+  cd_size INTEGER,
+  addon_origin TEXT,
+  created_at INTEGER NOT NULL,
+  last_verified_at INTEGER,
+  is_expired INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cloud_download_jobs (
+  id TEXT PRIMARY KEY,
+  media_id INTEGER,
+  title TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  status TEXT NOT NULL,
+  received_bytes INTEGER NOT NULL DEFAULT 0,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  speed_bytes INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  source_kind TEXT NOT NULL DEFAULT 'drive',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);

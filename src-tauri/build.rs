@@ -107,6 +107,19 @@ const COMMANDS: &[&str] = &[
     "cloud_cache_info",
     "cloud_cache_clear",
     "cloud_cache_cleanup",
+    "cloud_ddl_validate",
+    "cloud_ddl_index",
+    "cloud_ddl_sources",
+    "cloud_ddl_media",
+    "cloud_ddl_check",
+    "cloud_ddl_refresh",
+    "cloud_ddl_delete",
+    "cloud_downloads_list",
+    "cloud_download_start",
+    "cloud_download_cancel",
+    "cloud_download_delete",
+    "cloud_download_clear",
+    "cloud_download_open",
 ];
 
 fn main() {

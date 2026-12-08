@@ -1,10 +1,13 @@
 //! Cloud store tests: schema, upserts, the failure log, progress and the
 //! library queries, against a real temp database like `db_tests`.
 
-use crate::cloud::{archive, enrich, library, parse};
+use crate::cloud::{archive, ddl, downloads, enrich, library, parse};
 use crate::db;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 struct TempDb {
     path: PathBuf,
@@ -62,7 +65,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         for table in [
             "cloud_folders",
             "cloud_kv",
@@ -70,6 +73,8 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
             "cloud_media",
             "cloud_episode_metadata",
             "cloud_zip_archives",
+            "cloud_ddl_sources",
+            "cloud_download_jobs",
         ] {
             let found: i64 = conn
                 .query_row(
@@ -87,7 +92,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -558,4 +563,285 @@ fn a_show_row_survives_archive_reindexing_and_archive_deletion_cleans_up() {
     library::delete_by_cloud_file(&conn, "archive-1").unwrap();
     assert_eq!(count(&conn, "cloud_media"), 1, "the show row stays");
     assert_eq!(count(&conn, "cloud_zip_archives"), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Direct links
+// ---------------------------------------------------------------------------
+
+#[test]
+fn direct_link_urls_must_be_https_and_public() {
+    assert!(ddl::parse_https_url("https://example.com/a.zip").is_ok());
+    assert!(ddl::parse_https_url("http://example.com/a.zip").is_err());
+    for host in [
+        "https://localhost/a.zip",
+        "https://127.0.0.1/a.zip",
+        "https://192.168.1.5/a.zip",
+        "https://169.254.169.254/a.zip",
+        "https://metadata.google.internal/a.zip",
+        "https://[::1]/a.zip",
+    ] {
+        assert!(
+            ddl::parse_https_url(host).is_err(),
+            "{host} must be refused"
+        );
+    }
+}
+
+#[test]
+fn a_link_without_range_support_is_refused() {
+    assert!(ddl::require_range_support(true).is_ok());
+    assert!(ddl::require_range_support(false).is_err());
+}
+
+#[test]
+fn ddl_sources_persist_with_their_entries_and_delete_cascades() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    conn.execute(
+        "INSERT INTO cloud_ddl_sources (
+           id, url, filename, file_size, archive_format, entry_count, video_count,
+           cd_offset, cd_size, created_at, last_verified_at, is_expired)
+         VALUES ('src-1', 'https://example.com/Show.zip', 'Show.zip', 1000, 'zip', 3, 2,
+                 900, 100, 1, 2, 0)",
+        [],
+    )
+    .unwrap();
+    let episode = library::upsert_media(
+        &conn,
+        &library::MediaRow {
+            media_type: "tvepisode".into(),
+            title: "S01E01".into(),
+            cloud_file_id: Some("src-1".into()),
+            parent_zip_id: Some("src-1".into()),
+            zip_entry_path: Some("Show/S01E01.mkv".into()),
+            ..library::MediaRow::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE cloud_media SET ddl_source_id = 'src-1' WHERE id = ?1",
+        [episode],
+    )
+    .unwrap();
+
+    let sources = ddl::list_sources(&conn).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].url, "https://example.com/Show.zip");
+    assert_eq!(sources[0].entry_count, 3);
+    assert_eq!(sources[0].file_size, Some(1000));
+    assert!(!sources[0].is_expired);
+    assert_eq!(
+        ddl::source_url(&conn, "src-1").unwrap().as_deref(),
+        Some("https://example.com/Show.zip")
+    );
+    assert_eq!(library::media_for_ddl_source(&conn, "src-1").unwrap().len(), 1);
+
+    ddl::delete_source(&conn, "src-1").unwrap();
+    assert!(ddl::list_sources(&conn).unwrap().is_empty());
+    assert!(library::media_for_ddl_source(&conn, "src-1").unwrap().is_empty());
+    assert!(ddl::source_url(&conn, "src-1").unwrap().is_none());
+}
+
+#[test]
+fn refresh_accepts_only_the_same_archive() {
+    let record = archive::ZipArchiveRecord {
+        file_size_bytes: Some(1000),
+        central_dir_offset: Some(900),
+        central_dir_size: Some(100),
+        ..archive::ZipArchiveRecord::default()
+    };
+    assert!(ddl::same_archive(Some(1000), Some(900), Some(100), &record));
+    assert!(!ddl::same_archive(Some(1001), Some(900), Some(100), &record));
+    assert!(!ddl::same_archive(Some(1000), Some(899), Some(100), &record));
+    assert!(!ddl::same_archive(Some(1000), Some(900), Some(99), &record));
+}
+
+// ---------------------------------------------------------------------------
+// Downloads
+// ---------------------------------------------------------------------------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "duvy-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Serves bytes from memory; its first answer is one byte short so a retry is
+/// observable.
+#[derive(Clone)]
+struct FakeSource {
+    data: Vec<u8>,
+    calls: Arc<AtomicU64>,
+    short_once: bool,
+}
+
+impl downloads::ChunkSource for FakeSource {
+    fn fetch(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>> {
+        let data = self.data.clone();
+        let calls = Arc::clone(&self.calls);
+        let short_once = self.short_once;
+        Box::pin(async move {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            let slice = &data[start as usize..=end as usize];
+            if short_once && attempt == 0 {
+                return Ok(slice[..slice.len().saturating_sub(1)].to_vec());
+            }
+            Ok(slice.to_vec())
+        })
+    }
+}
+
+fn fake(data: &[u8], short_once: bool) -> FakeSource {
+    FakeSource {
+        data: data.to_vec(),
+        calls: Arc::new(AtomicU64::new(0)),
+        short_once,
+    }
+}
+
+#[test]
+fn chunk_math_covers_every_byte() {
+    assert!(downloads::chunk_ranges(0, 8).is_empty());
+    assert!(downloads::chunk_ranges(10, 0).is_empty());
+    assert_eq!(
+        downloads::chunk_ranges(10, 4),
+        vec![(0, 3), (4, 7), (8, 9)]
+    );
+    let ranges = downloads::chunk_ranges(8 * 3 + 1, 8);
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(ranges.last(), Some(&(24, 24)));
+}
+
+#[tokio::test]
+async fn a_short_chunk_is_retried() {
+    let source = fake(b"0123456789", true);
+    let bytes = downloads::fetch_chunk(&source, 0, 5, downloads::RETRIES)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"012345");
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+    let source = fake(b"0123456789", true);
+    assert!(downloads::fetch_chunk(&source, 0, 5, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn chunks_land_at_their_offsets_then_rename() {
+    let dir = TempDir::new("download");
+    let target = dir.path().join("movie.mkv");
+    let part = downloads::part_path(&target);
+    let data: Vec<u8> = (0..40).collect();
+    let source = fake(&data, false);
+    let mut seen = Vec::new();
+    downloads::download_chunks_sized(
+        source,
+        40,
+        8,
+        &part,
+        Arc::new(AtomicBool::new(false)),
+        |received, _total| {
+            seen.push(received);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), data);
+    assert_eq!(seen.last().copied(), Some(40));
+
+    downloads::finalize_part(&part, &target).unwrap();
+    assert!(!part.exists());
+    assert_eq!(std::fs::read(&target).unwrap(), data);
+}
+
+#[tokio::test]
+async fn cancelling_stops_the_copy() {
+    let dir = TempDir::new("cancel");
+    let part = dir.path().join("movie.part");
+    let source = fake(b"abcdef", false);
+    let result = downloads::download_chunks_sized(
+        source,
+        6,
+        2,
+        &part,
+        Arc::new(AtomicBool::new(true)),
+        |_, _| Ok(()),
+    )
+    .await;
+    assert!(result.is_err());
+}
+
+#[test]
+fn jobs_survive_a_reopen_and_history_is_pruned() {
+    let temp = TempDb::new();
+    let now = 1_700_000_000_000i64;
+    let job = |id: &str, status: &str, updated: i64| downloads::DownloadJob {
+        id: id.into(),
+        media_id: None,
+        title: "A Film".into(),
+        file_name: "A Film.mkv".into(),
+        target_path: format!("C:/downloads/{id}.mkv"),
+        status: status.into(),
+        received_bytes: 0,
+        total_bytes: 10,
+        speed_bytes: 0,
+        error: None,
+        created_at: updated,
+        updated_at: updated,
+    };
+
+    {
+        let conn = temp.open();
+        downloads::insert_job(&conn, &job("kept", "completed", now)).unwrap();
+        downloads::insert_job(&conn, &job("old", "completed", now - 8 * 24 * 3600 * 1000))
+            .unwrap();
+        downloads::insert_job(&conn, &job("running", "downloading", now - 8 * 24 * 3600 * 1000))
+            .unwrap();
+    }
+
+    let conn = temp.open();
+    assert_eq!(downloads::list_jobs(&conn).unwrap().len(), 3);
+    assert_eq!(downloads::prune_history(&conn, now).unwrap(), 1);
+    let left: Vec<String> = downloads::list_jobs(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|job| job.id)
+        .collect();
+    assert_eq!(left, vec!["kept".to_string(), "running".to_string()]);
+}
+
+#[test]
+fn orphan_parts_are_cleaned_at_startup() {
+    let dir = TempDir::new("orphans");
+    std::fs::write(dir.path().join("a.part"), b"x").unwrap();
+    std::fs::write(dir.path().join("b.download"), b"x").unwrap();
+    std::fs::write(dir.path().join("c.mkv"), b"x").unwrap();
+    assert_eq!(downloads::cleanup_orphans(dir.path()).unwrap(), 2);
+    assert!(dir.path().join("c.mkv").exists());
 }

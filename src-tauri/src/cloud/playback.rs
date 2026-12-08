@@ -4,7 +4,7 @@
 //! Cloud sessions write only `cloud_media`'s resume/watch fields. Duvy's
 //! `progress` and `watched` tables are never touched from here.
 
-use super::{archive, cache, drive, library, parse, proxy, settings};
+use super::{archive, cache, ddl, drive, library, parse, proxy, settings};
 use crate::{player, AppState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -91,8 +91,11 @@ fn local_file_path(conn: &Connection, id: i64) -> Result<Option<String>, String>
         .flatten();
     Ok(path.filter(|path| {
         let path = path.trim();
-        // Archive entries are `zip://...`: remote, not an imported file.
-        !path.is_empty() && !path.starts_with("gdrive:") && !path.starts_with("zip://")
+        // Archive entries are `zip://` or `ddl://`: remote, not an imported file.
+        !path.is_empty()
+            && !path.starts_with("gdrive:")
+            && !path.starts_with("zip://")
+            && !path.starts_with("ddl://")
     }))
 }
 
@@ -174,19 +177,24 @@ pub(crate) async fn stream(
     state: &AppState,
     id: i64,
 ) -> Result<CloudStream, String> {
-    let (media, local, entry) = {
+    let (media, local, entry, ddl_url) = {
         let conn = state.db.conn();
         let media = library::media_info(&conn, id)?;
         let local = local_file_path(&conn, id)?;
         let entry = archive_entry(&conn, id)?;
-        (media, local, entry)
+        // A direct-link entry needs no Drive account: its upstream is the URL.
+        let ddl_url = match &entry {
+            Some(entry) => ddl::source_url(&conn, &entry.archive_id)?,
+            None => None,
+        };
+        (media, local, entry, ddl_url)
     };
     let url = if let Some(entry) = entry {
-        // A ZIP entry lives in a Drive archive, so it needs the same account.
-        if drive::load_token(state)?.is_none() {
+        // A Drive archive entry needs the same account as its archive.
+        if ddl_url.is_none() && drive::load_token(state)?.is_none() {
             return Err(drive::NOT_CONNECTED.into());
         }
-        resolve_archive(app, state, id, &entry).await?
+        resolve_archive(app, state, id, &entry, ddl_url.as_deref()).await?
     } else if let Some(path) = local {
         path
     } else {
@@ -218,27 +226,40 @@ async fn resolve_archive(
     state: &AppState,
     id: i64,
     entry: &ArchiveEntryRow,
+    ddl_url: Option<&str>,
 ) -> Result<String, String> {
     match entry.method {
         archive::entry::METHOD_STORE => {
             let (start, end) = archive::entry_range(entry.data_start, entry.compressed_size)
                 .ok_or("That archive entry is empty.")?;
-            let spec = proxy::UpstreamSpec {
-                source: entry.archive_id.clone(),
-                start,
-                len: Some(end - start + 1),
-                content_type: archive::content_type_for(&entry.entry_path).to_string(),
+            let content_type = archive::content_type_for(&entry.entry_path).to_string();
+            let spec = match ddl_url {
+                Some(url) => {
+                    proxy::UpstreamSpec::direct(url, start, Some(end - start + 1), content_type)
+                }
+                None => proxy::UpstreamSpec {
+                    source: entry.archive_id.clone(),
+                    url: None,
+                    start,
+                    len: Some(end - start + 1),
+                    content_type,
+                },
             };
             proxy::start(app, state, spec).await
         }
         archive::entry::METHOD_DEFLATE => {
-            let path = prepare_deflate(app, state, id, entry).await?;
+            let path = prepare_deflate(app, state, id, entry, ddl_url).await?;
             let path = path.to_string_lossy().to_string();
             // The extension comes from the entry name, so mpv accepts it.
             player::validate_media_url(&path)?;
             Ok(path)
         }
         archive::METHOD_EXTRACT_ONLY => {
+            if ddl_url.is_some() {
+                return Err(
+                    "Extracting this entry from a direct link is not supported yet.".into(),
+                );
+            }
             let path = prepare_extract_only(app, state, id, entry).await?;
             let path = path.to_string_lossy().to_string();
             player::validate_media_url(&path)?;
@@ -256,6 +277,7 @@ async fn prepare_deflate(
     state: &AppState,
     id: i64,
     entry: &ArchiveEntryRow,
+    ddl_url: Option<&str>,
 ) -> Result<PathBuf, String> {
     let config = cache::CacheConfig::from_settings(&settings::load(state)?);
     let key = cache::CacheKey::new(
@@ -270,7 +292,7 @@ async fn prepare_deflate(
         return Ok(path);
     }
     let prepare = state.cloud.cache.begin(&config, &key)?;
-    let path = download_and_extract(app, state, id, entry, prepare).await?;
+    let path = download_and_extract(app, state, id, entry, ddl_url, prepare).await?;
     // Bound the cache after the new entry is in place.
     if let Err(error) = state.cloud.cache.enforce(&config) {
         eprintln!("[cloud cache] could not enforce the cache policy: {error}");
@@ -283,13 +305,17 @@ async fn download_and_extract(
     state: &AppState,
     id: i64,
     entry: &ArchiveEntryRow,
+    ddl_url: Option<&str>,
     prepare: cache::Prepare,
 ) -> Result<PathBuf, String> {
     let total = entry.uncompressed_size;
     let (start, end) = archive::entry_range(entry.data_start, entry.compressed_size)
         .ok_or("That archive entry is empty.")?;
     emit_prepare(app, id, "downloading", 0, total);
-    let response = drive::get_range_response(state, &entry.archive_id, start, end).await?;
+    let response = match ddl_url {
+        Some(url) => ddl::url_range_response(state, url, start, end).await?,
+        None => drive::get_range_response(state, &entry.archive_id, start, end).await?,
+    };
 
     let download = prepare.download_path().to_path_buf();
     {

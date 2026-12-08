@@ -32,8 +32,10 @@ const OPEN_END: u64 = u64::MAX;
 /// Drive. `len` is `None` when the Drive size is unknown (plain streaming).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpstreamSpec {
-    /// The Drive file id.
+    /// The Drive file id, or the URL when `url` is set.
     pub(crate) source: String,
+    /// A direct-link upstream: ranges are fetched from this URL instead of Drive.
+    pub(crate) url: Option<String>,
     /// Absolute first byte of the entry inside that file.
     pub(crate) start: u64,
     /// Entry length; `None` when the Drive size is unknown.
@@ -48,9 +50,27 @@ impl UpstreamSpec {
     pub(crate) fn whole(source: &str, size: Option<u64>) -> Self {
         Self {
             source: source.to_string(),
+            url: None,
             start: 0,
             len: size,
             content_type: String::new(),
+        }
+    }
+
+    /// A byte range of a direct link. The Drive path is untouched: only the
+    /// upstream fetcher reads `url`.
+    pub(crate) fn direct(
+        url: &str,
+        start: u64,
+        len: Option<u64>,
+        content_type: String,
+    ) -> Self {
+        Self {
+            source: url.to_string(),
+            url: Some(url.to_string()),
+            start,
+            len,
+            content_type,
         }
     }
 
@@ -144,7 +164,9 @@ pub(crate) async fn start(
     state: &AppState,
     upstream: UpstreamSpec,
 ) -> Result<String, String> {
-    if !drive::valid_drive_id(&upstream.source) {
+    if let Some(url) = &upstream.url {
+        super::ddl::parse_https_url(url)?;
+    } else if !drive::valid_drive_id(&upstream.source) {
         return Err("That Cloud item has no usable Drive file id.".into());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -474,7 +496,7 @@ async fn serve(
     } else {
         (upstream_span.start, upstream_span.end)
     };
-    let response = match fetch_range(state, &upstream.source, fetch_start, fetch_end).await {
+    let response = match fetch_range(state, upstream, fetch_start, fetch_end).await {
         Ok(response) => response,
         Err(error) => {
             let (status, reason) = if error.contains(" 416 ") {
@@ -618,13 +640,18 @@ fn content_type(upstream: &UpstreamSpec, fallback: Option<String>) -> String {
     }
 }
 
-/// One ranged Drive read, retried once when the access token expired mid-stream.
+/// One ranged read, retried once when a Drive access token expired mid-stream.
+/// A direct link has no token; it goes straight to its URL.
 async fn fetch_range(
     state: &AppState,
-    file_id: &str,
+    upstream: &UpstreamSpec,
     start: u64,
     end: u64,
 ) -> Result<reqwest::Response, String> {
+    if let Some(url) = &upstream.url {
+        return super::ddl::url_range_response(state, url, start, end).await;
+    }
+    let file_id = &upstream.source;
     match drive::get_range_response(state, file_id, start, end).await {
         Ok(response) => Ok(response),
         Err(error) if error.contains(" 401 ") => {
@@ -885,6 +912,7 @@ mod tests {
     fn entry(start: u64, len: u64) -> UpstreamSpec {
         UpstreamSpec {
             source: "file-1".into(),
+            url: None,
             start,
             len: Some(len),
             content_type: "video/x-matroska".into(),

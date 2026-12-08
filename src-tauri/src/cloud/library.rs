@@ -783,6 +783,26 @@ pub(crate) fn episodes(conn: &Connection, show_id: i64) -> Result<Vec<CloudMedia
     Ok(rows)
 }
 
+/// The entries indexed from one direct-link source.
+pub(crate) fn media_for_ddl_source(
+    conn: &Connection,
+    source_id: &str,
+) -> Result<Vec<CloudMedia>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MEDIA_COLUMNS} FROM cloud_media m
+             WHERE m.ddl_source_id = ?1
+             ORDER BY m.season_number, m.episode_number, m.title, m.id"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![source_id], media_from_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
 fn escape_like(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {

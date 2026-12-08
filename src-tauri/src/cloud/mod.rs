@@ -6,6 +6,8 @@
 
 pub mod archive;
 pub mod cache;
+pub mod ddl;
+pub mod downloads;
 pub mod drive;
 pub mod enrich;
 pub mod library;
@@ -82,6 +84,8 @@ pub struct CloudState {
     pub(crate) stream: proxy::StreamRegistry,
     /// Extracted archive entries and their cache policy.
     pub(crate) cache: cache::ArchiveCache,
+    /// Running download jobs and their cancellation tokens.
+    pub(crate) downloads: downloads::DownloadManager,
 }
 
 impl CloudState {
@@ -93,6 +97,7 @@ impl CloudState {
             scan: scan::ScanState::new(),
             stream: proxy::StreamRegistry::default(),
             cache: cache::ArchiveCache::default(),
+            downloads: downloads::DownloadManager::default(),
         }
     }
 }

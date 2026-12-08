@@ -771,6 +771,8 @@ pub fn run() {
             });
 
             updates::watch(app.handle().clone());
+            // Orphan `.part` files and week-old finished download jobs.
+            cloud::downloads::startup_cleanup(app.handle(), &data_dir);
             // Cinemeta ships by default, the way Stremio and Nuvio do it.
             tauri::async_runtime::spawn(commands::seed_default_addons(app.handle().clone()));
 
@@ -889,6 +891,19 @@ pub fn run() {
             cloud::library::cloud_cache_info,
             cloud::library::cloud_cache_clear,
             cloud::library::cloud_cache_cleanup,
+            cloud::ddl::cloud_ddl_validate,
+            cloud::ddl::cloud_ddl_index,
+            cloud::ddl::cloud_ddl_sources,
+            cloud::ddl::cloud_ddl_media,
+            cloud::ddl::cloud_ddl_check,
+            cloud::ddl::cloud_ddl_refresh,
+            cloud::ddl::cloud_ddl_delete,
+            cloud::downloads::cloud_downloads_list,
+            cloud::downloads::cloud_download_start,
+            cloud::downloads::cloud_download_cancel,
+            cloud::downloads::cloud_download_delete,
+            cloud::downloads::cloud_download_clear,
+            cloud::downloads::cloud_download_open,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");
