@@ -296,7 +296,6 @@ A Cloud-owned settings surface, separate from Duvy Settings:
 - Metadata (TMDB key, fallback sources, Fix Match).
 - Downloads (directory, history retention).
 - Download history retention.
-- Import from SlasshyVault.
 - About/version/credits.
 
 Duvy's global Settings gain nothing except the Cloud dock entry itself.
@@ -345,7 +344,6 @@ cloud/
   ddl.rs          direct-link validation, indexing, health, refresh
   downloads.rs    download queue and jobs
   library.rs      Cloud library queries, episodes, stats, deletes
-  import.rs       SlasshyVault data import (P5)
 ```
 
 `AppState` gains one `cloud: CloudState` field holding the Drive client, scan state, proxy
@@ -366,7 +364,6 @@ Every command is prefixed `cloud_` and registered in `lib.rs`, `build.rs` (`COMM
 | Archive | `cloud_archive_assess`, `cloud_archive_index`, `cloud_archive_cache_info`, `cloud_archive_cache_clear`, `cloud_archive_cache_cleanup` | 5 |
 | Downloads | `cloud_downloads_list`, `cloud_download_start`, `cloud_download_cancel`, `cloud_download_delete`, `cloud_download_clear`, `cloud_download_open` | 6 |
 | Direct links | `cloud_ddl_validate`, `cloud_ddl_index`, `cloud_ddl_sources`, `cloud_ddl_media`, `cloud_ddl_check`, `cloud_ddl_refresh`, `cloud_ddl_delete` | 7 |
-| Import (P5) | `cloud_import_detect`, `cloud_import_preview`, `cloud_import_apply` | 3 |
 
 About 60 commands when complete. They are added per phase, never all at once.
 
@@ -396,7 +393,6 @@ cloud_episode_metadata(id PK, series_tmdb_id, season_number, episode_number,
 cloud_ddl_sources(...)
 cloud_download_jobs(...)
 cloud_settings(key PK, value, updated_at)
-cloud_import_runs(id PK, source_path, fingerprint, started_at, finished_at, status, report)
 ```
 
 `cloud_media` mirrors SlasshyVault's `media` tree deliberately: the section is a replica, and the
@@ -413,7 +409,7 @@ New files under `src/views/cloud/` and `src/lib/cloud/`:
 - `views/cloud/CloudShell.tsx` + `cloud.css`: the Cloud frame with its own sidebar (Home,
   Library, Direct Links, Downloads, Settings).
 - `CloudHome.tsx`, `CloudLibrary.tsx`, `CloudShow.tsx`, `CloudDetails.tsx` (panel),
-  `CloudDirectLinks.tsx`, `CloudDownloads.tsx`, `CloudSettings.tsx`, `CloudImport.tsx`.
+  `CloudDirectLinks.tsx`, `CloudDownloads.tsx`, `CloudSettings.tsx`.
 - `lib/cloud/store.tsx`: a `CloudProvider` with its own state, boot load and refresh actions,
   mounted only on Cloud routes. It does not touch `useApp()` state.
 - `lib/cloud/bridge.ts`: typed `invoke` wrappers and payload readers for `cloud_*` commands.
@@ -460,53 +456,11 @@ Everything else (HUD, subtitles, tracks, speed, volume, fullscreen, skip) is the
 - Tokens and full stream URLs never logged; reuse `redact.rs`.
 - No credentials in the webview: the frontend only ever sees `duvy-cloud://` handles.
 
-## 7. Data migration from SlasshyVault
+## 7. No data migration
 
-Because Cloud mirrors SlasshyVault's model, the migration is a faithful table copy into the
-`cloud_*` tables. It is **not** the meta-id merge into Duvy's `library`/`progress`/`watched`
-tables that a generic importer would need: that would change how Duvy works, which is explicitly
-out of scope.
-
-### 7.1 Source data
-
-`%APPDATA%\SlasshyVault\` (dev: `SlasshyVault-Dev`, legacy: `StreamVault`):
-
-| Data | File |
-| --- | --- |
-| Library, archives, DDL sources | `media_library.db` (+ `-wal`, `-shm`) |
-| Config (cache sizes, scan interval, keys) | `media_config.json` |
-| Drive tokens | `gdrive_tokens.json` (machine-bound AES-GCM) |
-| Stremio addons / debrid keys | `stremio_addons.json`, `debrid_services.json` |
-| Download jobs | `download_jobs.json` |
-| Frontend preferences | WebView2 localStorage (smart collections, pins, player prefs) |
-
-### 7.2 Mapping
-
-| SlasshyVault | Cloud target | Handling |
-| --- | --- | --- |
-| `media` | `cloud_media` | Copy rows, remap `parent_id` through an old-to-new id map, keep all zip/DDL/cloud columns |
-| `zip_archives` | `cloud_zip_archives` | Direct copy |
-| `ddl_sources` | `cloud_ddl_sources` | Direct copy |
-| `cloud_folders` | `cloud_folders` | Direct copy |
-| `cloud_index_failures` | `cloud_index_failures` | Direct copy |
-| `app_settings` (selected keys) | `cloud_settings` | Copy nickname, scan/cache settings; skip Drive change token (re-sync) |
-| `media_config.json` (selected) | `cloud_settings` | Cache sizes, scan interval, zip settings, TMDB key (to keyring) |
-| `download_jobs.json` | `cloud_download_jobs` | Parse and copy; mark jobs interrupted |
-| `gdrive_tokens.json` | `cloud.drive` keyring | **Re-authenticate**, do not migrate |
-| Debrid keys / OMDb / Cloudflare token | - | Not Cloud data; re-enter in the relevant Duvy or Cloud setting |
-| localStorage (collections, pins) | - | Not readable reliably; offer manual JSON paste later |
-
-### 7.3 Importer design
-
-- Detect candidate source directories and let the user pick a `media_library.db`.
-- Copy the DB plus `-wal`/`-shm` to a temp snapshot; open read-only; never write the source.
-- Probe tables and columns (SlasshyVault has no schema version), tolerate missing optional tables.
-- Preview counts: movies, shows, episodes, archive entries, downloads, unresolved local files.
-- Apply inside one transaction, then a report. Idempotent: `cloud_import_runs` stores the source fingerprint and a re-run with no changes is a no-op unless forced.
-- Re-authenticate Drive afterwards and run a change sync; Drive ids in the imported rows become valid again.
-- Local file paths that no longer exist are kept but flagged missing; nothing is deleted.
-- The imported data uses SlasshyVault's 93% semantics, which Cloud preserves.
-- Secrets are written to the keyring only after the DB transaction commits; a keyring failure makes the run `partial`, never writes plaintext.
+The maintainer decided Cloud replicates SlasshyVault's capabilities, not its data: nothing is
+imported from an existing SlasshyVault install. There is no importer, no import tables and no
+import UI. An existing library is rebuilt by connecting Drive and scanning it again in Cloud.
 
 ## 8. Phased plan
 
@@ -519,11 +473,11 @@ Effort labels follow Duvy's roadmap: S under a day, M 1-3 days, L 1-2 weeks, XL 
 | **P2 ZIP archives** | ZIP parser, remote analysis, entry indexing, per-episode enrich; range proxy with token refresh; store-mode streaming; deflate extraction; cache manager; loading overlay; guide; cache settings | XL | A ZIP of episodes indexes per episode, streams, seeks and resumes; a deflated entry prepares and plays |
 | **P3 Maximum archive support** | Format dispatcher; RAR (rar-stream/unrar, multi-volume, password); TAR/TGZ; 7z (password, solid); extraction progress/cancel; security caps | L | The support matrix is covered by tests; solid archives prepare with progress; unsupported cases explain themselves |
 | **P4 Downloads + direct links** | Download queue/jobs/view; DDL validate/index/health/refresh/delete; DDL view and playback | L | Download an episode offline and play it; index a direct ZIP URL and stream it |
-| **P5 Import + parity audit** | SlasshyVault importer, preview/apply/report; walk the parity checklist; fix gaps; docs | M | An imported SlasshyVault library appears in Cloud intact; parity table signed off |
-| **P6 Optional system parity** | Tray continue-watching, autostart, command palette, duplicate/sync tools, image cache | M-L | Only if wanted after P5 |
+| **P5 Remaining SV surface** | Smart collections, pins, command palette, tray continue-watching, autostart, duplicate/sync tools | M-L | The parity checklist is fully walked and signed off |
+| **P6 Optional polish** | Image cache, beta/nightly surfaces, developer console | M-L | Only if wanted |
 
 Total: multi-month, single developer. P0-P2 deliver the core "watch my Drive" experience; P3-P4
-complete the requested SlasshyVault feature set, and P5 brings the existing library across.
+complete the requested SlasshyVault feature set; P5 closes the remaining in-scope surface.
 
 ## 9. Risks
 
@@ -537,7 +491,6 @@ complete the requested SlasshyVault feature set, and P5 brings the existing libr
 | Cache growth | Disk fills | Max GB, expiry, LRU, orphan cleanup, disk-full errors surfaced |
 | Player progress sink fork | Risk of touching existing playback | One optional session field and one branch in `persist`; existing path unchanged; regression checks cover it |
 | Tauri 2 permissions | Commands fail at runtime if unregistered | Duvy's three-place registration (handler, `build.rs`, capabilities) for every command; a test enumerates them |
-| Data import drift | Lost rows or duplicates | Read-only snapshot, fingerprint, idempotent transaction, report; preserve SV ids in a map |
 | Licensing | - | SlasshyVault and Duvy are MIT, same author: keep the copyright notice and add attribution comments in ported files |
 | Divergence from Duvy's design | Cloud becomes a second app inside the app | Cloud uses Duvy tokens/components and one CSS file; UI review per phase |
 
@@ -548,7 +501,6 @@ complete the requested SlasshyVault feature set, and P5 brings the existing libr
 3. **Cloud feature scope**: confirm that the Stremio addon / debrid "External" tab is not duplicated inside Cloud (it already exists globally in Duvy). Watchlist, reminders, calendar, history analytics and Watch Together are already confirmed out of scope.
 4. **UI fidelity**: behavior parity with Duvy-native styling (recommended) or a pixel-faithful SlasshyVault skin.
 5. **Archive priority**: ZIP first (recommended) or ZIP + RAR together.
-6. **Import timing**: offer the SlasshyVault import in P1 or only in P5.
 7. **Multiple Drive accounts**: one account for parity (recommended) or several.
 8. **Image cache**: keep remote artwork URLs (recommended) or replicate SlasshyVault's local cache.
 
@@ -599,5 +551,4 @@ Walk this before declaring Cloud complete:
 - [ ] Downloads: start, progress, cancel, delete, open folder, resume after restart.
 - [ ] Direct links: validate, index, play, expire, refresh, delete.
 - [ ] Smart collections and pins.
-- [ ] Import from SlasshyVault: preview, apply, report, re-run no-op.
 - [ ] Duvy regression: every existing Duvy check passes and no existing screen changed.
