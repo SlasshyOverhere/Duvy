@@ -117,6 +117,10 @@ Cloud:
   Connect card in its own settings and an empty state elsewhere.
 - OAuth is an installed-app flow: authorization-code + PKCE, loopback redirect on an ephemeral
   port (`127.0.0.1:0`), `state` validation, opened through `tauri-plugin-opener`.
+- OAuth client decision: a Google **Desktop app** client. Only its client id is used, and it is
+  public, so it is embedded as the default and can be overridden in Cloud settings. No client
+  secret ships and no auth broker server is deployed; a "Web application" client with a hosted
+  broker was considered and dropped.
 - Scopes: `https://www.googleapis.com/auth/drive` plus `userinfo.email` for parity with
   SlasshyVault's sharing and deletion features. A read-only variant (`drive.readonly`) is a
   settings option if the user only wants to watch. Both are Google restricted scopes: personal
@@ -496,13 +500,15 @@ complete the requested SlasshyVault feature set; P5 closes the remaining in-scop
 
 ## 10. Open decisions
 
-1. **OAuth client strategy**: user-supplied Google "Desktop app" client id in Cloud settings (recommended to start), a hosted broker like SlasshyVault's, or a bundled id. Affects onboarding more than code.
-2. **Drive scopes**: full `drive` (parity: sharing and deleting) or read-only. Recommend full with a read-only option.
-3. **Cloud feature scope**: confirm that the Stremio addon / debrid "External" tab is not duplicated inside Cloud (it already exists globally in Duvy). Watchlist, reminders, calendar, history analytics and Watch Together are already confirmed out of scope.
-4. **UI fidelity**: behavior parity with Duvy-native styling (recommended) or a pixel-faithful SlasshyVault skin.
-5. **Archive priority**: ZIP first (recommended) or ZIP + RAR together.
-7. **Multiple Drive accounts**: one account for parity (recommended) or several.
-8. **Image cache**: keep remote artwork URLs (recommended) or replicate SlasshyVault's local cache.
+Settled: OAuth client (public Desktop app id, embedded, no broker server), Cloud scope (no
+watchlist, reminders, calendar, history analytics, Watch Together, data import, command palette,
+tray or autostart), UI fidelity (Duvy-native styling), archives (ZIP first, then RAR/TAR/TGZ/7z).
+
+Still open:
+
+1. **Drive scopes**: full `drive` (parity: sharing and deleting) or read-only. Recommend full with a read-only option.
+2. **Multiple Drive accounts**: one account for parity (recommended) or several.
+3. **Image cache**: keep remote artwork URLs (recommended) or replicate SlasshyVault's local cache.
 
 ## Appendix A: SlasshyVault module portability
 
