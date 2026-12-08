@@ -1,11 +1,13 @@
 //! Loopback HTTP proxy for Cloud playback.
 //!
-//! One session serves one Drive file: a listener on `127.0.0.1:0`, an
-//! unguessable path token, and a fresh Drive token per upstream request (the
-//! player only ever sees the loopback URL). Ranged reads go through
+//! One session serves one byte range of one Drive file: a listener on
+//! `127.0.0.1:0`, an unguessable path token, and a fresh Drive token per
+//! upstream request (the player only ever sees the loopback URL). A plain
+//! Drive stream is the whole file; a stored ZIP entry is just its byte range,
+//! so both share this one server. Ranged reads go through
 //! [`super::drive::get_range_response`]; the body is piped with
 //! [`reqwest::Response::chunk`] because Duvy's reqwest has no stream feature.
-//! Nothing is cached on disk.
+//! Nothing is cached on disk here.
 
 use super::drive;
 use crate::AppState;
@@ -24,6 +26,51 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Range end for an open-ended request when the file size is unknown.
 const OPEN_END: u64 = u64::MAX;
+
+/// What the proxy reads from: a byte range of one Drive file. The player's
+/// ranges are relative to this entry, and only this range ever leaves for
+/// Drive. `len` is `None` when the Drive size is unknown (plain streaming).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpstreamSpec {
+    /// The Drive file id.
+    pub(crate) source: String,
+    /// Absolute first byte of the entry inside that file.
+    pub(crate) start: u64,
+    /// Entry length; `None` when the Drive size is unknown.
+    pub(crate) len: Option<u64>,
+    /// The MIME type the player should see ("application/octet-stream" when
+    /// the Drive response's own type is right).
+    pub(crate) content_type: String,
+}
+
+impl UpstreamSpec {
+    /// A plain Drive stream: the whole file, with its own content type.
+    pub(crate) fn whole(source: &str, size: Option<u64>) -> Self {
+        Self {
+            source: source.to_string(),
+            start: 0,
+            len: size,
+            content_type: String::new(),
+        }
+    }
+
+    fn end(&self) -> Option<u64> {
+        self.len
+            .map(|len| self.start.saturating_add(len.saturating_sub(1)))
+    }
+
+    /// Maps an entry-relative span onto absolute bytes of the Drive file.
+    /// `None` when the span starts past the entry.
+    fn map_span(&self, span: ByteRange) -> Option<ByteRange> {
+        let limit = self.end().unwrap_or(u64::MAX);
+        let start = self.start.checked_add(span.start)?;
+        if start > limit && self.len != Some(0) {
+            return None;
+        }
+        let end = self.start.saturating_add(span.end).min(limit);
+        Some(ByteRange { start, end })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Registry: at most one Cloud stream at a time
@@ -95,10 +142,9 @@ impl StreamRegistry {
 pub(crate) async fn start(
     app: &AppHandle,
     state: &AppState,
-    file_id: &str,
-    size: Option<u64>,
+    upstream: UpstreamSpec,
 ) -> Result<String, String> {
-    if !drive::valid_drive_id(file_id) {
+    if !drive::valid_drive_id(&upstream.source) {
         return Err("That Cloud item has no usable Drive file id.".into());
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -117,8 +163,7 @@ pub(crate) async fn start(
         cancelled,
         Arc::clone(&stopped),
         token,
-        file_id.to_string(),
-        size,
+        upstream,
         app.clone(),
     ));
     state.cloud.stream.replace(url.clone(), cancel);
@@ -145,8 +190,7 @@ async fn server_loop(
     mut cancelled: oneshot::Receiver<()>,
     stopped: Arc<AtomicBool>,
     token: String,
-    file_id: String,
-    size: Option<u64>,
+    upstream: UpstreamSpec,
     app: AppHandle,
 ) {
     loop {
@@ -157,8 +201,7 @@ async fn server_loop(
                     tokio::spawn(handle_connection(
                         stream,
                         token.clone(),
-                        file_id.clone(),
-                        size,
+                        upstream.clone(),
                         Arc::clone(&stopped),
                         app.clone(),
                     ));
@@ -174,8 +217,7 @@ async fn server_loop(
 async fn handle_connection(
     mut stream: TcpStream,
     token: String,
-    file_id: String,
-    size: Option<u64>,
+    upstream: UpstreamSpec,
     stopped: Arc<AtomicBool>,
     app: AppHandle,
 ) {
@@ -202,8 +244,7 @@ async fn handle_connection(
     serve(
         &mut stream,
         &state,
-        &file_id,
-        size,
+        &upstream,
         request.range.as_deref(),
         request.method == "HEAD",
         &stopped,
@@ -293,7 +334,8 @@ struct ByteRange {
 
 impl ByteRange {
     fn len(self) -> u64 {
-        self.end - self.start + 1
+        // Saturating: an open-ended span (end = u64::MAX) is unknown-length.
+        self.end.saturating_sub(self.start).saturating_add(1)
     }
 }
 
@@ -382,27 +424,17 @@ fn resolve_range(header: Option<&str>, size: Option<u64>) -> Resolved {
 async fn serve(
     stream: &mut TcpStream,
     state: &AppState,
-    file_id: &str,
-    size: Option<u64>,
+    upstream: &UpstreamSpec,
     range: Option<&str>,
     head: bool,
     stopped: &AtomicBool,
 ) {
+    let size = upstream.len;
     let resolved = resolve_range(range, size);
     let requested = matches!(resolved, Resolved::Span(_));
     let span = match resolved {
         Resolved::Invalid => {
-            let total = size
-                .map(|size| size.to_string())
-                .unwrap_or_else(|| "*".into());
-            let _ = write_response(
-                stream,
-                416,
-                "Range Not Satisfiable",
-                &[("Content-Range".into(), format!("bytes */{total}"))],
-                b"",
-            )
-            .await;
+            let _ = write_unsatisfiable(stream, size).await;
             return;
         }
         Resolved::Full => {
@@ -414,6 +446,7 @@ async fn serve(
                     &[
                         ("Accept-Ranges".into(), "bytes".into()),
                         ("Content-Length".into(), "0".into()),
+                        ("Content-Type".into(), content_type(upstream, None)),
                     ],
                     b"",
                 )
@@ -428,13 +461,20 @@ async fn serve(
         Resolved::Span(span) => span,
     };
 
+    // The player's span is entry-relative; Drive only ever sees the absolute
+    // bytes of the upstream range.
+    let Some(upstream_span) = upstream.map_span(span) else {
+        let _ = write_unsatisfiable(stream, size).await;
+        return;
+    };
+
     // HEAD only needs headers, so it probes a single byte at the start.
     let (fetch_start, fetch_end) = if head {
-        (span.start, span.start)
+        (upstream_span.start, upstream_span.start)
     } else {
-        (span.start, span.end)
+        (upstream_span.start, upstream_span.end)
     };
-    let response = match fetch_range(state, file_id, fetch_start, fetch_end).await {
+    let response = match fetch_range(state, &upstream.source, fetch_start, fetch_end).await {
         Ok(response) => response,
         Err(error) => {
             let (status, reason) = if error.contains(" 416 ") {
@@ -454,20 +494,23 @@ async fn serve(
         }
     };
 
-    if head {
-        let total = upstream_header(&response, "content-range")
+    // Prefer the entry's known size: an upstream Content-Range describes the
+    // whole Drive file, not the entry inside it.
+    let total = size.or_else(|| {
+        upstream_header(&response, "content-range")
             .as_deref()
             .and_then(total_from_content_range)
-            .or(size);
-        let content_type = upstream_header(&response, "content-type")
-            .unwrap_or_else(|| "application/octet-stream".into());
+    });
+    let mime = content_type(upstream, upstream_header(&response, "content-type"));
+
+    if head {
         let length = if requested {
             span.len()
         } else {
             total.unwrap_or_else(|| span.len())
         };
         let mut headers = vec![
-            ("Content-Type".into(), content_type),
+            ("Content-Type".into(), mime),
             ("Accept-Ranges".into(), "bytes".into()),
             ("Content-Length".into(), length.to_string()),
         ];
@@ -495,35 +538,51 @@ async fn serve(
         .canonical_reason()
         .unwrap_or("OK")
         .to_string();
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for name in [
-        "content-range",
-        "content-length",
-        "accept-ranges",
-        "content-type",
-    ] {
-        if let Some(value) = upstream_header(&response, name) {
-            headers.push((canonical_header(name), value));
-        }
-    }
-    if !headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-    {
+    let mut headers = vec![
+        ("Content-Type".into(), mime),
+        ("Accept-Ranges".into(), "bytes".into()),
+    ];
+    if size.is_some() {
         headers.push(("Content-Length".into(), span.len().to_string()));
+        if let Some(total) = total {
+            headers.push((
+                "Content-Range".into(),
+                format!("bytes {}-{}/{total}", span.start, span.end),
+            ));
+        }
+    } else {
+        // Unknown entry size: fall back to what Drive reported.
+        for name in ["content-length", "content-range"] {
+            if let Some(value) = upstream_header(&response, name) {
+                headers.push((canonical_header(name), value));
+            }
+        }
     }
     if write_head(stream, status, &reason, &headers).await.is_err() {
         return;
     }
 
     let mut response = response;
+    // A misbehaving upstream must not stream past the entry.
+    let mut remaining = size.map(|_| span.len());
     loop {
         if stopped.load(Ordering::Relaxed) {
             break;
         }
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                let written = tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(&chunk)).await;
+                let bytes: &[u8] = match remaining.as_mut() {
+                    Some(left) => {
+                        if *left == 0 {
+                            break;
+                        }
+                        let take = (*left).min(chunk.len() as u64) as usize;
+                        *left -= take as u64;
+                        &chunk[..take]
+                    }
+                    None => &chunk,
+                };
+                let written = tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(bytes)).await;
                 if !matches!(written, Ok(Ok(()))) {
                     break;
                 }
@@ -534,6 +593,29 @@ async fn serve(
     }
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
+}
+
+async fn write_unsatisfiable(stream: &mut TcpStream, size: Option<u64>) {
+    let total = size
+        .map(|size| size.to_string())
+        .unwrap_or_else(|| "*".into());
+    let _ = write_response(
+        stream,
+        416,
+        "Range Not Satisfiable",
+        &[("Content-Range".into(), format!("bytes */{total}"))],
+        b"",
+    )
+    .await;
+}
+
+/// The entry's own type when set, else Drive's, else a generic binary.
+fn content_type(upstream: &UpstreamSpec, fallback: Option<String>) -> String {
+    if !upstream.content_type.is_empty() {
+        upstream.content_type.clone()
+    } else {
+        fallback.unwrap_or_else(|| "application/octet-stream".into())
+    }
 }
 
 /// One ranged Drive read, retried once when the access token expired mid-stream.
@@ -796,5 +878,81 @@ mod tests {
         assert_eq!(total_from_content_range("bytes 10-19/*"), None);
         assert_eq!(total_from_content_range("garbage"), None);
         assert_eq!(canonical_header("content-range"), "Content-Range");
+    }
+
+    // -- Entry-relative to upstream-absolute mapping -------------------------
+
+    fn entry(start: u64, len: u64) -> UpstreamSpec {
+        UpstreamSpec {
+            source: "file-1".into(),
+            start,
+            len: Some(len),
+            content_type: "video/x-matroska".into(),
+        }
+    }
+
+    #[test]
+    fn a_whole_file_stream_maps_identically() {
+        let upstream = UpstreamSpec::whole("file-1", Some(1000));
+        let span = |start, end| ByteRange { start, end };
+        // Every entry-relative span is already absolute.
+        assert_eq!(upstream.map_span(span(0, 999)), Some(span(0, 999)));
+        assert_eq!(upstream.map_span(span(100, 200)), Some(span(100, 200)));
+        // An unknown size keeps the open end open.
+        let unknown = UpstreamSpec::whole("file-1", None);
+        assert_eq!(unknown.map_span(span(50, OPEN_END)), Some(span(50, OPEN_END)));
+    }
+
+    #[test]
+    fn an_entry_span_is_offset_and_clamped_to_the_entry() {
+        // The entry is 500 bytes starting at 1000 in the archive.
+        let upstream = entry(1000, 500);
+        let span = |start, end| ByteRange { start, end };
+        assert_eq!(upstream.map_span(span(0, 499)), Some(span(1000, 1499)));
+        assert_eq!(upstream.map_span(span(0, 0)), Some(span(1000, 1000)));
+        assert_eq!(upstream.map_span(span(10, 19)), Some(span(1010, 1019)));
+        // An open end is clamped to the last byte of the entry.
+        assert_eq!(upstream.map_span(span(100, OPEN_END)), Some(span(1100, 1499)));
+        // Even a span that runs past the entry is clamped, never past it.
+        assert_eq!(upstream.map_span(span(400, 9999)), Some(span(1400, 1499)));
+    }
+
+    #[test]
+    fn a_span_past_the_entry_is_refused() {
+        let upstream = entry(1000, 500);
+        let span = |start, end| ByteRange { start, end };
+        assert_eq!(upstream.map_span(span(500, 600)), None);
+        assert_eq!(upstream.map_span(span(9999, 9999)), None);
+    }
+
+    #[test]
+    fn suffix_ranges_resolve_against_the_entry_not_the_archive() {
+        // mpv asks for the last 100 bytes of a 500-byte entry.
+        let resolved = resolve_range(Some("bytes=-100"), Some(500));
+        assert_eq!(resolved, Resolved::Span(ByteRange { start: 400, end: 499 }));
+        let upstream = entry(1000, 500);
+        assert_eq!(
+            upstream.map_span(ByteRange { start: 400, end: 499 }),
+            Some(ByteRange { start: 1400, end: 1499 })
+        );
+        // A suffix longer than the entry is the whole entry.
+        assert_eq!(
+            resolve_range(Some("bytes=-9999"), Some(500)),
+            Resolved::Span(ByteRange { start: 0, end: 499 })
+        );
+        // Past the entry's end is unsatisfiable.
+        assert_eq!(
+            resolve_range(Some("bytes=500-"), Some(500)),
+            Resolved::Invalid
+        );
+    }
+
+    #[test]
+    fn the_content_type_prefers_the_entry_override() {
+        let upstream = entry(0, 10);
+        assert_eq!(content_type(&upstream, Some("application/zip".into())), "video/x-matroska");
+        let plain = UpstreamSpec::whole("file-1", Some(10));
+        assert_eq!(content_type(&plain, Some("video/mp4".into())), "video/mp4");
+        assert_eq!(content_type(&plain, None), "application/octet-stream");
     }
 }

@@ -1,7 +1,7 @@
 //! Cloud library: the `cloud_*` tables' shared queries and the library
 //! commands. The scan pipeline in `scan.rs` writes through these helpers.
 
-use super::{archive, drive, enrich, parse, settings};
+use super::{archive, cache, drive, enrich, parse, settings};
 use crate::AppState;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1389,6 +1389,38 @@ pub(crate) async fn require_drive(state: &AppState) -> Result<(), String> {
         Some(_) => Ok(()),
         None => Err(drive::NOT_CONNECTED.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Archive cache commands
+// ---------------------------------------------------------------------------
+
+fn cache_config(state: &AppState) -> Result<cache::CacheConfig, String> {
+    Ok(cache::CacheConfig::from_settings(&settings::load(state)?))
+}
+
+#[tauri::command]
+pub async fn cloud_cache_info(
+    state: State<'_, AppState>,
+) -> Result<cache::CloudCacheInfo, String> {
+    let config = cache_config(&state)?;
+    state.cloud.cache.info(&config)
+}
+
+#[tauri::command]
+pub async fn cloud_cache_clear(
+    state: State<'_, AppState>,
+) -> Result<cache::CloudCacheInfo, String> {
+    let config = cache_config(&state)?;
+    state.cloud.cache.clear(&config)
+}
+
+#[tauri::command]
+pub async fn cloud_cache_cleanup(
+    state: State<'_, AppState>,
+) -> Result<cache::CloudCacheInfo, String> {
+    let config = cache_config(&state)?;
+    state.cloud.cache.cleanup(&config)
 }
 
 #[cfg(test)]

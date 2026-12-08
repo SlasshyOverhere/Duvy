@@ -118,6 +118,9 @@
     "allow-cloud-cancel-scan",
     "allow-cloud-archive-index",
     "allow-cloud-stream-url",
-    "allow-cloud-stop-stream"
+    "allow-cloud-stop-stream",
+    "allow-cloud-cache-info",
+    "allow-cloud-cache-clear",
+    "allow-cloud-cache-cleanup"
   ]
 }

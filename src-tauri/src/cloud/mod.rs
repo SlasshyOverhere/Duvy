@@ -5,6 +5,7 @@
 //! so Duvy's library, settings and secrets are untouched.
 
 pub mod archive;
+pub mod cache;
 pub mod drive;
 pub mod enrich;
 pub mod library;
@@ -79,6 +80,8 @@ pub struct CloudState {
     pub scan: scan::ScanState,
     /// The one loopback stream serving Cloud playback, if any.
     pub(crate) stream: proxy::StreamRegistry,
+    /// Extracted archive entries and their cache policy.
+    pub(crate) cache: cache::ArchiveCache,
 }
 
 impl CloudState {
@@ -89,6 +92,7 @@ impl CloudState {
             refreshing: AtomicBool::new(false),
             scan: scan::ScanState::new(),
             stream: proxy::StreamRegistry::default(),
+            cache: cache::ArchiveCache::default(),
         }
     }
 }

@@ -104,6 +104,9 @@ const COMMANDS: &[&str] = &[
     "cloud_archive_index",
     "cloud_stream_url",
     "cloud_stop_stream",
+    "cloud_cache_info",
+    "cloud_cache_clear",
+    "cloud_cache_cleanup",
 ];
 
 fn main() {
