@@ -7,6 +7,8 @@ import {
   cloudMediaKind,
   cloudMediaProgress,
   isCloudMediaWatched,
+  preparePercent,
+  type CloudPrepareState,
 } from "../../lib/cloud/types";
 import { useApp } from "../../lib/store";
 import { formatTime } from "../../lib/format";
@@ -43,6 +45,15 @@ function day(ms: number | null | undefined): string {
   });
 }
 
+/** The line above a preparation meter. */
+function prepareLabel(state: CloudPrepareState): string {
+  if (state.phase === "ready") return "Starting…";
+  if (state.phase === "cancelled") return "Cancelled";
+  if (state.phase === "extracting") return "Extracting…";
+  const percent = preparePercent(state);
+  return percent !== null ? `Preparing ${percent}%` : "Preparing…";
+}
+
 /** The last number in a pasted TMDB id or URL; 0 when there is none. */
 function parseTmdbId(value: string): number {
   const groups = value.match(/\d+/g);
@@ -68,6 +79,8 @@ export function CloudDetails() {
     isPending,
     playMedia,
     playingId,
+    prepare,
+    cancelPrepare,
   } = cloud;
 
   const [tmdb, setTmdb] = useState("");
@@ -114,6 +127,8 @@ export function CloudDetails() {
   const percent = cloudMediaProgress(media);
   const watched = isCloudMediaWatched(media);
   const pending = isPending(media.id);
+  const prep = prepare.get(media.id) ?? null;
+  const prepPercent = prep ? preparePercent(prep) : null;
   const code = cloudEpisodeCode(media);
   const duration = media.durationSeconds ?? 0;
   const tmdbId = parseTmdbId(tmdb);
@@ -250,6 +265,38 @@ export function CloudDetails() {
               >
                 Browse episodes
               </Button>
+            ) : prep ? (
+              <div
+                className="cloud-prepare"
+                role="group"
+                aria-label={`Preparing ${title}`}
+              >
+                <span className="cloud-prepare-copy">
+                  <span className="cloud-prepare-label">{prepareLabel(prep)}</span>
+                  {prepPercent !== null ? (
+                    <span
+                      className="cloud-meter"
+                      role="progressbar"
+                      aria-label={`${title} preparation`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={prepPercent}
+                    >
+                      <span style={{ width: `${prepPercent}%` }} />
+                    </span>
+                  ) : null}
+                </span>
+                {prep.phase === "downloading" || prep.phase === "extracting" ? (
+                  <button
+                    type="button"
+                    className="cloud-prepare-cancel"
+                    onClick={() => void cancelPrepare(media.id)}
+                    aria-label={`Cancel preparing ${title}`}
+                  >
+                    Cancel
+                  </button>
+                ) : null}
+              </div>
             ) : (
               <Button
                 variant="primary"
@@ -270,7 +317,7 @@ export function CloudDetails() {
               <Button
                 variant="text"
                 icon="refresh"
-                disabled={playingId !== null}
+                disabled={playingId !== null || prep !== null}
                 onClick={() => void playMedia(media, true)}
               >
                 Start over

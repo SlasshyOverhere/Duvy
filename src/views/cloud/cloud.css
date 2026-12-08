@@ -418,6 +418,55 @@
   margin-top: 14px;
 }
 
+.cloud-cache-status {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.cloud-cache-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+}
+
+.cloud-cache-stats > div {
+  min-width: 0;
+}
+
+.cloud-cache-stats > div.is-wide {
+  grid-column: 1 / -1;
+}
+
+.cloud-cache-stats dt {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.cloud-cache-stats dd {
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-cache-stats > div.is-wide dd {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.cloud-cache-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .cloud-drive {
   display: flex;
   flex-direction: column;
@@ -1503,6 +1552,60 @@
   border-width: 2px;
 }
 
+/* Inline preparation meter, sitting where the Play button was. */
+.cloud-prepare {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 300px;
+  padding: 5px 5px 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--pill);
+  background: var(--surface);
+}
+
+.cloud-prepare-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-prepare-label {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-prepare .cloud-meter {
+  height: 4px;
+}
+
+.cloud-prepare-cancel {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--pill);
+  background: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
+}
+
+.cloud-prepare-cancel:hover {
+  color: var(--text);
+  background: var(--glass-fill-soft);
+}
+
 /* A bare play glyph over the art, kept legible by its own tight shadow. */
 .cloud-continue-play {
   position: absolute;
@@ -1727,6 +1830,16 @@
 
   .cloud-ep-play span:not(.spinner) {
     display: none;
+  }
+
+  .cloud-prepare {
+    flex-basis: 150px;
+    max-width: 180px;
+    padding-left: 8px;
+  }
+
+  .cloud-prepare-cancel {
+    padding: 0 7px;
   }
 }
 

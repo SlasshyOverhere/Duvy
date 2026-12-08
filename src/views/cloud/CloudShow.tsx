@@ -14,7 +14,9 @@ import {
   cloudEpisodeCode,
   cloudMediaProgress,
   isCloudMediaWatched,
+  preparePercent,
   type CloudMedia,
+  type CloudPrepareState,
 } from "../../lib/cloud/types";
 import { formatTime } from "../../lib/format";
 import { useApp } from "../../lib/store";
@@ -32,9 +34,26 @@ function formatBytes(bytes: number): string {
   return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
+/** The line above a preparation meter. */
+function prepareLabel(state: CloudPrepareState): string {
+  if (state.phase === "ready") return "Starting…";
+  if (state.phase === "cancelled") return "Cancelled";
+  if (state.phase === "extracting") return "Extracting…";
+  const percent = preparePercent(state);
+  return percent !== null ? `Preparing ${percent}%` : "Preparing…";
+}
+
 function EpisodeRow({ episode }: { episode: CloudMedia }) {
-  const { loadMedia, markComplete, clearProgress, isPending, playMedia, playingId } =
-    useCloud();
+  const {
+    loadMedia,
+    markComplete,
+    clearProgress,
+    isPending,
+    playMedia,
+    playingId,
+    prepare,
+    cancelPrepare,
+  } = useCloud();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -45,8 +64,10 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
   const pending = isPending(episode.id);
   const still = episode.stillPath;
   const duration = episode.durationSeconds ?? 0;
-  const starting = playingId !== null;
-  const preparing = playingId === episode.id;
+  const prep = prepare.get(episode.id) ?? null;
+  const prepPercent = prep ? preparePercent(prep) : null;
+  const preparing = prep !== null || playingId === episode.id;
+  const starting = playingId !== null || prep !== null;
   const playLabel = watched ? "Play again" : percent > 0 ? "Resume" : "Play";
 
   const actions: ContextAction[] = [
@@ -150,20 +171,50 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
         </span>
       </button>
 
-      <button
-        type="button"
-        className="cloud-ep-play"
-        disabled={starting}
-        onClick={() => void playMedia(episode)}
-        aria-label={`${playLabel} ${code} ${title}`}
-      >
-        {preparing ? (
-          <span className="spinner" aria-hidden="true" />
-        ) : (
-          <Icon name="play" size={14} />
-        )}
-        <span>{preparing ? "Preparing…" : playLabel}</span>
-      </button>
+      {prep ? (
+        <div className="cloud-prepare" role="group" aria-label={`Preparing ${code} ${title}`}>
+          <span className="cloud-prepare-copy">
+            <span className="cloud-prepare-label">{prepareLabel(prep)}</span>
+            {prepPercent !== null ? (
+              <span
+                className="cloud-meter"
+                role="progressbar"
+                aria-label={`${title} preparation`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={prepPercent}
+              >
+                <span style={{ width: `${prepPercent}%` }} />
+              </span>
+            ) : null}
+          </span>
+          {prep.phase === "downloading" || prep.phase === "extracting" ? (
+            <button
+              type="button"
+              className="cloud-prepare-cancel"
+              onClick={() => void cancelPrepare(episode.id)}
+              aria-label={`Cancel preparing ${code} ${title}`}
+            >
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="cloud-ep-play"
+          disabled={starting}
+          onClick={() => void playMedia(episode)}
+          aria-label={`${playLabel} ${code} ${title}`}
+        >
+          {preparing ? (
+            <span className="spinner" aria-hidden="true" />
+          ) : (
+            <Icon name="play" size={14} />
+          )}
+          <span>{preparing ? "Preparing…" : playLabel}</span>
+        </button>
+      )}
 
       <IconButton
         className="cloud-ep-more"

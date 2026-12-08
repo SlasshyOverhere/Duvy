@@ -158,6 +158,38 @@ export interface CloudStream {
   title: string;
 }
 
+/** The stages a deflated archive entry goes through before playback. */
+export type CloudPreparePhase = "downloading" | "extracting" | "ready" | "cancelled";
+
+/** Live preparation of one archive entry, mirrored from the `cloud:prepare` event. */
+export interface CloudPrepareState {
+  /** The cloud_media id being prepared. */
+  id: number;
+  phase: CloudPreparePhase;
+  received: number;
+  total: number;
+}
+
+/**
+ * 0-100 for the preparation meter, or null when the total is unknown.
+ * `received` may exceed the total while extracting, so it is clamped.
+ */
+export function preparePercent(
+  state: Pick<CloudPrepareState, "received" | "total">,
+): number | null {
+  if (!(state.total > 0)) return null;
+  const received = Math.max(0, Math.min(state.received, state.total));
+  return Math.min(100, Math.round((received / state.total) * 100));
+}
+
+/** The extracted-entry cache's size and limits, from `cloud_cache_info`. */
+export interface CloudCacheInfo {
+  directory: string;
+  bytes: number;
+  entries: number;
+  maxBytes: number;
+}
+
 /** SlasshyVault's completion rule, kept for parity: 93% counts as watched. */
 export const CLOUD_COMPLETE_PERCENT = 93;
 

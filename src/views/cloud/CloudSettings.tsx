@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Badge, Button, Icon, Toggle } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
@@ -123,6 +123,13 @@ export function CloudSettings() {
   const [folderUrl, setFolderUrl] = useState("");
   const [addingFolder, setAddingFolder] = useState(false);
   const [removingFolder, setRemovingFolder] = useState<number | null>(null);
+  const [cacheBusy, setCacheBusy] = useState(false);
+
+  const loadCacheInfo = cloud.loadCacheInfo;
+
+  useEffect(() => {
+    void loadCacheInfo();
+  }, [loadCacheInfo]);
 
   const patch = useMemo(() => toPatch(saved, draft), [saved, draft]);
   const dirty = Object.keys(patch).length > 0;
@@ -229,6 +236,40 @@ export function CloudSettings() {
     );
   };
 
+  const refreshCache = async () => {
+    if (cacheBusy) return;
+    setCacheBusy(true);
+    await cloud.loadCacheInfo();
+    setCacheBusy(false);
+  };
+
+  const cleanupCache = async () => {
+    if (cacheBusy) return;
+    setCacheBusy(true);
+    const next = await cloud.cleanupCache();
+    setCacheBusy(false);
+    notify(
+      next ? "Expired cache entries removed" : "Could not clean up the cache",
+      next ? "success" : "error",
+    );
+  };
+
+  const clearCache = async () => {
+    if (cacheBusy) return;
+    const ok = await confirm({
+      title: "Clear the archive cache?",
+      body: "Every extracted archive entry is deleted. Titles that need one are prepared again on their next play; nothing in your library is removed.",
+      confirmLabel: "Clear cache",
+      danger: true,
+    });
+    if (!ok) return;
+    setCacheBusy(true);
+    const next = await cloud.clearCache();
+    setCacheBusy(false);
+    notify(next ? "Archive cache cleared" : "Could not clear the cache", next ? "success" : "error");
+  };
+
+  const cache = cloud.cacheInfo;
   const used = cloud.account?.storageUsed ?? 0;
   const total = cloud.account?.storageTotal ?? 0;
   const percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : null;
@@ -486,7 +527,7 @@ export function CloudSettings() {
 
       <Group
         title="Archive cache"
-        hint="Compressed archive entries are prepared here before playback. Stored entries stream without touching the cache. These apply when archive support arrives in P2."
+        hint="Compressed archive entries are prepared here before playback. Stored entries stream without touching the cache."
       >
         <div className="field-row cloud-path">
           <label className="field">
@@ -521,6 +562,47 @@ export function CloudSettings() {
               onChange={(event) => setField("archiveCacheExpiryDays", event.target.value)}
             />
           </label>
+        </div>
+
+        <div className="cloud-cache-status">
+          <dl className="cloud-cache-stats">
+            <div>
+              <dt>Current size</dt>
+              <dd>{cache ? formatBytes(cache.bytes) : "Unknown"}</dd>
+            </div>
+            <div>
+              <dt>Entries</dt>
+              <dd>{cache ? cache.entries : "Unknown"}</dd>
+            </div>
+            <div>
+              <dt>Maximum size</dt>
+              <dd>{cache ? formatBytes(cache.maxBytes) : "Unknown"}</dd>
+            </div>
+            <div className="is-wide">
+              <dt>Directory</dt>
+              <dd title={cache?.directory}>{cache?.directory || "Unknown"}</dd>
+            </div>
+          </dl>
+          <div className="cloud-cache-actions">
+            <Button icon="refresh" onClick={() => void refreshCache()} disabled={cacheBusy}>
+              {cacheBusy ? "Working…" : "Refresh"}
+            </Button>
+            <Button
+              icon="trash"
+              onClick={() => void cleanupCache()}
+              disabled={cacheBusy || !cache}
+            >
+              Clean up expired
+            </Button>
+            <Button
+              variant="danger"
+              icon="trash"
+              onClick={() => void clearCache()}
+              disabled={cacheBusy || !cache || cache.entries === 0}
+            >
+              Clear cache
+            </Button>
+          </div>
         </div>
       </Group>
 

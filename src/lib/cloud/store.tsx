@@ -17,11 +17,13 @@ import {
   DEFAULT_CLOUD_SETTINGS,
   EMPTY_CLOUD_STATS,
   IDLE_SCAN_STATUS,
+  type CloudCacheInfo,
   type CloudDriveAccount,
   type CloudDriveStatus,
   type CloudFolder,
   type CloudLibraryFilter,
   type CloudMedia,
+  type CloudPrepareState,
   type CloudScanStatus,
   type CloudSettings,
   type CloudSettingsPatch,
@@ -34,6 +36,9 @@ const DISCONNECTED: CloudDriveStatus = { connected: false, email: null };
 const ROW_LIMIT = 12;
 const LIBRARY_LIMIT = 500;
 const NO_PENDING: ReadonlySet<number> = new Set();
+const NO_PREPARE: ReadonlyMap<number, CloudPrepareState> = new Map();
+// A finished preparation lingers this long so its meter does not flash away.
+const PREPARE_LINGER_MS = 900;
 
 type Row = Record<string, unknown>;
 
@@ -234,6 +239,32 @@ function normalizeStream(value: unknown): CloudStream {
   };
 }
 
+function normalizePrepare(value: unknown): CloudPrepareState | null {
+  const raw = row(value);
+  const id = readId(raw.id);
+  if (!id) return null;
+  const phase = readString(raw.phase).toLowerCase();
+  return {
+    id,
+    phase:
+      phase === "extracting" || phase === "ready" || phase === "cancelled"
+        ? phase
+        : "downloading",
+    received: readNumber(raw.received, 0),
+    total: readNumber(raw.total, 0),
+  };
+}
+
+function normalizeCacheInfo(value: unknown): CloudCacheInfo {
+  const raw = row(value);
+  return {
+    directory: readString(raw.directory),
+    bytes: readNumber(raw.bytes, 0),
+    entries: readNumber(raw.entries, 0),
+    maxBytes: readNumber(raw.maxBytes, 0),
+  };
+}
+
 /** A resume decision waiting on the dialog. */
 export interface CloudPlayChoice {
   media: CloudMedia;
@@ -316,6 +347,8 @@ export interface CloudStore {
   // --- Playback (P1) ---
   /** The media id whose stream is being prepared, or null. */
   playingId: number | null;
+  /** Live preparation of archive entries, keyed by media id. */
+  prepare: ReadonlyMap<number, CloudPrepareState>;
   /** Non-null while the resume dialog waits for an answer. */
   resumeChoice: CloudPlayChoice | null;
   /**
@@ -327,6 +360,14 @@ export interface CloudStore {
   resumePlay: (fromStart: boolean) => Promise<void>;
   /** Dismiss the pending resume choice without starting anything. */
   cancelResume: () => void;
+  /** Stops the stream proxy, which also cancels an in-flight preparation. */
+  cancelPrepare: (id?: number) => Promise<void>;
+
+  // --- Archive cache (P2) ---
+  cacheInfo: CloudCacheInfo | null;
+  loadCacheInfo: () => Promise<CloudCacheInfo | null>;
+  clearCache: () => Promise<CloudCacheInfo | null>;
+  cleanupCache: () => Promise<CloudCacheInfo | null>;
 }
 
 const CloudContext = createContext<CloudStore | null>(null);
@@ -366,6 +407,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [mediaLoading, setMediaLoading] = useState(false);
   const [pendingIds, setPendingIds] = useState<ReadonlySet<number>>(NO_PENDING);
   const [playingId, setPlayingId] = useState<number | null>(null);
+  const [prepare, setPrepare] = useState<ReadonlyMap<number, CloudPrepareState>>(NO_PREPARE);
+  const [cacheInfo, setCacheInfo] = useState<CloudCacheInfo | null>(null);
   const [resumeChoice, setResumeChoice] = useState<CloudPlayChoice | null>(null);
 
   const mounted = useRef(true);
@@ -403,6 +446,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const playGen = useRef(0);
   // The proxy this screen started, until the player has taken it over.
   const streamHandle = useRef<{ gen: number; handedOff: boolean } | null>(null);
+  // Prepare meters that finished, waiting out their linger before removal.
+  const prepareTimers = useRef<Map<number, number>>(new Map());
+  // Set by cancelPrepare so the cancelled start does not report an error.
+  const prepareCancelled = useRef(false);
 
   const fail = useCallback((message: string) => {
     if (mounted.current) setError(message);
@@ -422,6 +469,54 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     scanRunningRef.current = next.running;
     if (mounted.current) setScanStatus(next);
   }, []);
+
+  /** Marks one prepare entry finished; it is removed after the linger. */
+  const settlePrepare = useCallback((id: number) => {
+    if (mounted.current) {
+      setPrepare((current) => {
+        const entry = current.get(id);
+        if (!entry || entry.phase === "ready" || entry.phase === "cancelled") {
+          return current;
+        }
+        const copy = new Map(current);
+        copy.set(id, { ...entry, phase: "cancelled" });
+        return copy;
+      });
+    }
+    const timer = prepareTimers.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    const late = window.setTimeout(() => {
+      prepareTimers.current.delete(id);
+      if (!mounted.current) return;
+      setPrepare((current) => {
+        if (!current.has(id)) return current;
+        const copy = new Map(current);
+        copy.delete(id);
+        return copy;
+      });
+    }, PREPARE_LINGER_MS);
+    prepareTimers.current.set(id, late);
+  }, []);
+
+  /** Merges one prepare update; a finished entry is dropped after a short linger. */
+  const applyPrepare = useCallback(
+    (next: CloudPrepareState) => {
+      if (!mounted.current) return;
+      // A new update supersedes any pending removal of the previous one.
+      const timer = prepareTimers.current.get(next.id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        prepareTimers.current.delete(next.id);
+      }
+      setPrepare((current) => {
+        const copy = new Map(current);
+        copy.set(next.id, next);
+        return copy;
+      });
+      if (next.phase === "ready" || next.phase === "cancelled") settlePrepare(next.id);
+    },
+    [settlePrepare],
+  );
 
   const loadAccount = useCallback(async (): Promise<CloudDriveAccount | null> => {
     if (!available) return null;
@@ -488,6 +583,45 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [available, fail]);
+
+  const runCacheAction = useCallback(
+    async (
+      action: () => Promise<unknown>,
+      failure: string,
+    ): Promise<CloudCacheInfo | null> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return null;
+      }
+      try {
+        const next = normalizeCacheInfo(await action());
+        if (mounted.current) setCacheInfo(next);
+        return next;
+      } catch (e) {
+        fail(errorMessage(e, failure));
+        return null;
+      }
+    },
+    [available, fail],
+  );
+
+  const loadCacheInfo = useCallback(
+    (): Promise<CloudCacheInfo | null> =>
+      runCacheAction(() => api.cloud.cacheInfo(), "Could not read the archive cache."),
+    [runCacheAction],
+  );
+
+  const clearCache = useCallback(
+    (): Promise<CloudCacheInfo | null> =>
+      runCacheAction(() => api.cloud.cacheClear(), "Could not clear the archive cache."),
+    [runCacheAction],
+  );
+
+  const cleanupCache = useCallback(
+    (): Promise<CloudCacheInfo | null> =>
+      runCacheAction(() => api.cloud.cacheCleanup(), "Could not clean up the archive cache."),
+    [runCacheAction],
+  );
 
   const loadHomeRows = useCallback(async (): Promise<void> => {
     if (!available) return;
@@ -574,6 +708,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     if (!playBusy.current) {
       setPlayingId(null);
       setResumeChoice(null);
+      for (const timer of prepareTimers.current.values()) window.clearTimeout(timer);
+      prepareTimers.current.clear();
+      setPrepare(NO_PREPARE);
     }
   }, []);
 
@@ -1000,6 +1137,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       }
       if (playBusy.current) return;
       playBusy.current = true;
+      prepareCancelled.current = false;
       const gen = ++playGen.current;
       if (mounted.current) {
         setPlayingId(media.id);
@@ -1009,8 +1147,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       let proxy: { gen: number; handedOff: boolean } | null = null;
       try {
         const stream = normalizeStream(await api.cloud.streamUrl(media.id));
-        if (gen !== playGen.current || !mounted.current) {
+        // A cancel that lands just after the stream resolved must not open
+        // the player on a proxy that was already stopped.
+        if (gen !== playGen.current || !mounted.current || prepareCancelled.current) {
           await api.cloud.stopStream().catch(() => undefined);
+          if (mounted.current) settlePrepare(media.id);
           return;
         }
         if (!stream.url) throw new Error("Cloud did not return a playable stream.");
@@ -1054,7 +1195,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           await api.cloud.stopStream().catch(() => undefined);
           if (streamHandle.current === proxy) streamHandle.current = null;
         }
-        if (mounted.current && gen === playGen.current) {
+        if (mounted.current && gen === playGen.current && !prepareCancelled.current) {
+          settlePrepare(media.id);
           fail(errorMessage(e, "Could not start Cloud playback."));
         }
       } finally {
@@ -1062,7 +1204,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         if (mounted.current && gen === playGen.current) setPlayingId(null);
       }
     },
-    [available, fail, navigate, playRequest],
+    [available, fail, navigate, playRequest, settlePrepare],
   );
 
   const playMedia = useCallback(
@@ -1097,6 +1239,22 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     streamHandle.current = null;
     void api.cloud.stopStream().catch(() => undefined);
   }, []);
+
+  const cancelPrepare = useCallback(
+    async (id?: number): Promise<void> => {
+      if (!available) return;
+      prepareCancelled.current = true;
+      // The stop command also cancels an extraction in flight; the backend
+      // then emits its "cancelled" prepare event.
+      try {
+        await api.cloud.stopStream();
+      } catch {
+        // Nothing was running: the cancel is already satisfied.
+      }
+      if (id !== undefined) settlePrepare(id);
+    },
+    [available, settlePrepare],
+  );
 
   const fixMatch = useCallback(
     async (id: number, tmdbId: number, mediaType: string): Promise<boolean> => {
@@ -1256,6 +1414,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       mediaGen.current += 1;
       searchGen.current += 1;
       connectingRef.current = false;
+      for (const timer of prepareTimers.current.values()) window.clearTimeout(timer);
+      prepareTimers.current.clear();
     };
   }, [refresh]);
 
@@ -1298,6 +1458,28 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       unlisten?.();
     };
   }, [applyScanStatus, available, loadFolders, refreshLibrary]);
+
+  // Live archive preparation. Same guard and dispose pattern as the scan feed.
+  useEffect(() => {
+    if (!available) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<unknown>("cloud:prepare", (event) => {
+      const next = normalizePrepare(event.payload);
+      if (next) applyPrepare(next);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // No event bridge: playback still works, just without the meter.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyPrepare, available]);
 
   const value = useMemo<CloudStore>(
     () => ({
@@ -1352,10 +1534,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       clearProgress,
       markComplete,
       playingId,
+      prepare,
       resumeChoice,
       playMedia,
       resumePlay,
       cancelResume,
+      cancelPrepare,
+      cacheInfo,
+      loadCacheInfo,
+      clearCache,
+      cleanupCache,
     }),
     [
       available,
@@ -1409,10 +1597,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       clearProgress,
       markComplete,
       playingId,
+      prepare,
       resumeChoice,
       playMedia,
       resumePlay,
       cancelResume,
+      cancelPrepare,
+      cacheInfo,
+      loadCacheInfo,
+      clearCache,
+      cleanupCache,
     ],
   );
 

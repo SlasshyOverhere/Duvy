@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { rememberLogos } from "./art";
 import { sentry } from "./sentry";
 import type {
+  CloudCacheInfo,
   CloudDriveAccount,
   CloudDriveStatus,
   CloudFolder,
@@ -624,6 +625,11 @@ export const api = {
     streamUrl: (id: number) => call<CloudStream>("cloud_stream_url", { id }),
     /** Stops any Cloud stream proxy. Safe when nothing is running. */
     stopStream: () => call<null>("cloud_stop_stream"),
+
+    // --- Archive cache (P2) ---
+    cacheInfo: () => call<CloudCacheInfo>("cloud_cache_info"),
+    cacheClear: () => call<CloudCacheInfo>("cloud_cache_clear"),
+    cacheCleanup: () => call<CloudCacheInfo>("cloud_cache_cleanup"),
 
     // --- Progress and metadata (P1) ---
     resumeInfo: (id: number) => call<CloudResume>("cloud_resume_info", { id }),
