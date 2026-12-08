@@ -120,6 +120,12 @@ const COMMANDS: &[&str] = &[
     "cloud_download_delete",
     "cloud_download_clear",
     "cloud_download_open",
+    "cloud_duplicates",
+    "cloud_merge_duplicates",
+    "cloud_sync_validate",
+    "cloud_sync_fix",
+    "cloud_cleanup_missing_metadata",
+    "cloud_repair_paths",
 ];
 
 fn main() {

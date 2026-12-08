@@ -134,6 +134,12 @@
     "allow-cloud-download-cancel",
     "allow-cloud-download-delete",
     "allow-cloud-download-clear",
-    "allow-cloud-download-open"
+    "allow-cloud-download-open",
+    "allow-cloud-duplicates",
+    "allow-cloud-merge-duplicates",
+    "allow-cloud-sync-validate",
+    "allow-cloud-sync-fix",
+    "allow-cloud-cleanup-missing-metadata",
+    "allow-cloud-repair-paths"
   ]
 }

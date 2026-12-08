@@ -904,6 +904,12 @@ pub fn run() {
             cloud::downloads::cloud_download_delete,
             cloud::downloads::cloud_download_clear,
             cloud::downloads::cloud_download_open,
+            cloud::tools::cloud_duplicates,
+            cloud::tools::cloud_merge_duplicates,
+            cloud::tools::cloud_sync_validate,
+            cloud::tools::cloud_sync_fix,
+            cloud::tools::cloud_cleanup_missing_metadata,
+            cloud::tools::cloud_repair_paths,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");

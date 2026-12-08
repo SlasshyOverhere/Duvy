@@ -1,7 +1,7 @@
 //! Cloud store tests: schema, upserts, the failure log, progress and the
 //! library queries, against a real temp database like `db_tests`.
 
-use crate::cloud::{archive, ddl, downloads, enrich, library, parse};
+use crate::cloud::{archive, ddl, downloads, enrich, library, parse, tools};
 use crate::db;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -844,4 +844,280 @@ fn orphan_parts_are_cleaned_at_startup() {
     std::fs::write(dir.path().join("c.mkv"), b"x").unwrap();
     assert_eq!(downloads::cleanup_orphans(dir.path()).unwrap(), 2);
     assert!(dir.path().join("c.mkv").exists());
+}
+
+
+// ---------------------------------------------------------------------------
+// Library maintenance (tools)
+// ---------------------------------------------------------------------------
+
+fn insert_show(
+    conn: &rusqlite::Connection,
+    title: &str,
+    year: Option<i64>,
+    tmdb: Option<i64>,
+) -> i64 {
+    conn.query_row(
+        "INSERT INTO cloud_media (media_type, title, year, tmdb_id, is_cloud, indexed_at)
+         VALUES ('tvshow', ?1, ?2, ?3, 1, 1) RETURNING id",
+        rusqlite::params![title, year, tmdb],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn insert_episode(
+    conn: &rusqlite::Connection,
+    parent: Option<i64>,
+    season: i64,
+    episode: i64,
+    indexed_at: i64,
+    file_id: &str,
+    tmdb: Option<i64>,
+) -> i64 {
+    conn.query_row(
+        "INSERT INTO cloud_media (
+           parent_id, media_type, title, season_number, episode_number,
+           cloud_file_id, file_path, tmdb_id, is_cloud, indexed_at)
+         VALUES (?1, 'tvepisode', ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8) RETURNING id",
+        rusqlite::params![
+            parent,
+            format!("S{season:02}E{episode:02}"),
+            season,
+            episode,
+            file_id,
+            format!("gdrive:{file_id}"),
+            tmdb,
+            indexed_at
+        ],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn insert_movie(
+    conn: &rusqlite::Connection,
+    title: &str,
+    year: Option<i64>,
+    poster: Option<&str>,
+    tmdb: Option<i64>,
+) -> i64 {
+    conn.query_row(
+        "INSERT INTO cloud_media (media_type, title, year, poster_path, tmdb_id, is_cloud, indexed_at)
+         VALUES ('movie', ?1, ?2, ?3, ?4, 1, 1) RETURNING id",
+        rusqlite::params![title, year, poster, tmdb],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn exists(conn: &rusqlite::Connection, id: i64) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM cloud_media WHERE id = ?1",
+        [id],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+fn parent_of(conn: &rusqlite::Connection, id: i64) -> Option<i64> {
+    conn.query_row("SELECT parent_id FROM cloud_media WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn duplicates_group_shows_by_title_and_movies_by_title_and_year() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let show_a = insert_show(&conn, "The Office", Some(2005), Some(1));
+    let show_b = insert_show(&conn, "The.Office", Some(2005), None);
+    insert_episode(&conn, Some(show_a), 1, 1, 10, "ep-a", None);
+    insert_episode(&conn, Some(show_b), 1, 1, 20, "ep-b", None);
+
+    let movie_a = insert_movie(&conn, "Inception", Some(2010), None, None);
+    let movie_b = insert_movie(&conn, "inception", Some(2010), None, None);
+    // Same name, different year: not a duplicate.
+    insert_movie(&conn, "Inception", Some(2011), None, None);
+
+    let groups = tools::duplicates_in(&conn).unwrap();
+    assert_eq!(groups.len(), 2, "one show group and one movie group");
+
+    let show_group = groups.iter().find(|group| group.media_type == "tvshow").unwrap();
+    assert_eq!(show_group.items.len(), 2);
+    assert_eq!(
+        show_group.items.iter().find(|item| item.id == show_a).unwrap().child_count,
+        1
+    );
+
+    let movie_group = groups.iter().find(|group| group.media_type == "movie").unwrap();
+    assert_eq!(movie_group.year, Some(2010));
+    let ids: Vec<i64> = movie_group.items.iter().map(|item| item.id).collect();
+    assert!(ids.contains(&movie_a) && ids.contains(&movie_b));
+}
+
+#[test]
+fn merging_shows_moves_children_dedupes_by_episode_and_drops_the_empty_show() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let keep = insert_show(&conn, "Breaking Bad", Some(2008), Some(1396));
+    let remove = insert_show(&conn, "Breaking.Bad", Some(2008), Some(1396));
+    let kept_old = insert_episode(&conn, Some(keep), 1, 1, 100, "keep-e1", None);
+    let removed_new = insert_episode(&conn, Some(remove), 1, 1, 200, "remove-e1", None);
+    let removed_extra = insert_episode(&conn, Some(remove), 1, 2, 200, "remove-e2", None);
+
+    let report = tools::merge_duplicates_in(&conn, keep, &[remove]).unwrap();
+    assert_eq!(report.merged_shows, 1);
+    assert_eq!(report.moved_episodes, 2);
+    assert_eq!(report.removed_rows, 2, "the older duplicate child and the show");
+
+    assert!(!exists(&conn, kept_old), "the older indexed child is deleted");
+    assert!(exists(&conn, removed_new), "the newest child survives");
+    assert!(exists(&conn, removed_extra));
+    assert!(!exists(&conn, remove), "the now-empty show is gone");
+    assert_eq!(parent_of(&conn, removed_new), Some(keep));
+    assert_eq!(parent_of(&conn, removed_extra), Some(keep));
+    let children: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cloud_media WHERE parent_id = ?1",
+            [keep],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(children, 2);
+
+    // A second run finds nothing to merge and changes nothing.
+    let again = tools::merge_duplicates_in(&conn, keep, &[remove]).unwrap();
+    assert_eq!(again, tools::CloudMergeReport::default());
+    assert_eq!(count(&conn, "cloud_media"), 3);
+}
+
+#[test]
+fn sync_validation_counts_every_broken_shape() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    // Craft the dangling parent a real database would never accept.
+    conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+    let good_show = insert_show(&conn, "Good Show", Some(2001), Some(10));
+    insert_episode(&conn, Some(good_show), 1, 1, 10, "good-ep", Some(10));
+    insert_episode(&conn, Some(9999), 1, 1, 10, "orphan", None);
+    insert_episode(&conn, None, 1, 1, 10, "lonely", None);
+    insert_show(&conn, "Empty Show", None, None);
+    conn.execute(
+        "INSERT INTO cloud_media (media_type, title, is_cloud, indexed_at)
+         VALUES ('movie', '', 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    let report = tools::validate_in(&conn).unwrap();
+    assert_eq!(report.total_rows, 6);
+    assert_eq!(report.orphaned_children, 1);
+    assert_eq!(report.missing_parents, 1);
+    assert_eq!(report.empty_shows, 1);
+    assert!(report.missing_metadata >= 1);
+    assert_eq!(report.missing_drive_files, -1, "unchecked without Drive");
+}
+
+#[test]
+fn sync_fix_repairs_the_tree_and_never_deletes_file_backed_rows() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    // Craft the dangling parent a real database would never accept.
+    conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+    let show = insert_show(&conn, "Matched Show", Some(2020), Some(77));
+    // An orphan whose TMDB id points at the show: reparented, not deleted.
+    let orphan = insert_episode(&conn, Some(9999), 2, 1, 10, "orphan-file", Some(77));
+    // A parentless episode that also matches: reparented.
+    let lonely = insert_episode(&conn, None, 3, 1, 10, "lonely-file", Some(77));
+    // A ghost child with no file reference at all: deleted.
+    conn.execute(
+        "INSERT INTO cloud_media (parent_id, media_type, title, is_cloud, indexed_at)
+         VALUES (9999, 'tvepisode', 'ghost', 1, 1)",
+        [],
+    )
+    .unwrap();
+    // An empty show shell: deleted.
+    let empty = insert_show(&conn, "Empty", None, None);
+
+    let report = tools::fix_in(&conn).unwrap();
+    assert_eq!(report.orphaned_children, 0);
+    assert_eq!(report.missing_parents, 0);
+    assert_eq!(report.empty_shows, 0);
+    assert_eq!(report.missing_metadata, 0);
+
+    assert!(exists(&conn, orphan) && exists(&conn, lonely));
+    assert_eq!(parent_of(&conn, orphan), Some(show));
+    assert_eq!(parent_of(&conn, lonely), Some(show));
+    assert!(!exists(&conn, empty));
+    assert_eq!(count(&conn, "cloud_media"), 3, "show plus two episodes");
+}
+
+#[test]
+fn metadata_enrichment_is_bounded_and_never_deletes() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    for index in 0..5 {
+        insert_movie(&conn, &format!("Film {index}"), None, None, None);
+    }
+    let before = count(&conn, "cloud_media");
+
+    let rows = tools::missing_metadata_rows(&conn, 2).unwrap();
+    assert_eq!(rows.len(), 2, "bounded by the limit");
+
+    // A miss writes nothing and deletes nothing.
+    let miss = enrich::MediaMetadata::default();
+    assert!(!tools::apply_enrichment(&conn, rows[0].id, &miss).unwrap());
+    assert_eq!(count(&conn, "cloud_media"), before);
+
+    // A hit fills fields in place.
+    let hit = enrich::MediaMetadata {
+        title: "Film 0".into(),
+        tmdb_id: Some(42),
+        poster: Some("https://img/p.jpg".into()),
+        ..enrich::MediaMetadata::default()
+    };
+    assert!(tools::apply_enrichment(&conn, rows[0].id, &hit).unwrap());
+    assert_eq!(count(&conn, "cloud_media"), before, "enrichment never deletes");
+    let info = library::media_info(&conn, rows[0].id).unwrap();
+    assert_eq!(info.tmdb_id, Some(42));
+    assert_eq!(info.poster_path.as_deref(), Some("https://img/p.jpg"));
+}
+
+#[test]
+fn path_repair_fixes_only_mismatched_direct_drive_rows() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    conn.execute(
+        "INSERT INTO cloud_media (media_type, title, file_path, cloud_file_id, is_cloud, indexed_at)
+         VALUES ('movie', 'Direct', 'gdrive:wrong', 'right', 1, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cloud_media (media_type, title, file_path, cloud_file_id, zip_entry_path, is_cloud, indexed_at)
+         VALUES ('tvepisode', 'Archive', 'zip://archive/entry', 'archive', 'entry', 1, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cloud_media (media_type, title, file_path, cloud_file_id, is_cloud, indexed_at)
+         VALUES ('movie', 'Ddl', 'ddl://src/x', 'src', 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    assert_eq!(tools::repair_paths_in(&conn).unwrap(), 1);
+    let direct: String = conn
+        .query_row("SELECT file_path FROM cloud_media WHERE title = 'Direct'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(direct, "gdrive:right");
+    let archive: String = conn
+        .query_row("SELECT file_path FROM cloud_media WHERE title = 'Archive'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(archive, "zip://archive/entry");
+    // Idempotent: nothing left to repair.
+    assert_eq!(tools::repair_paths_in(&conn).unwrap(), 0);
 }

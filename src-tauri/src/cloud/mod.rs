@@ -17,6 +17,7 @@ pub mod playback;
 pub mod proxy;
 pub mod scan;
 pub mod settings;
+pub mod tools;
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
