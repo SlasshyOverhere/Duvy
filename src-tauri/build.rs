@@ -101,6 +101,7 @@ const COMMANDS: &[&str] = &[
     "cloud_check_changes",
     "cloud_scan_status",
     "cloud_cancel_scan",
+    "cloud_archive_index",
     "cloud_stream_url",
     "cloud_stop_stream",
 ];

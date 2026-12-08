@@ -1,10 +1,11 @@
 //! Cloud library: the `cloud_*` tables' shared queries and the library
 //! commands. The scan pipeline in `scan.rs` writes through these helpers.
 
-use super::{drive, enrich, parse, settings};
+use super::{archive, drive, enrich, parse, settings};
 use crate::AppState;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use tauri::State;
 
 /// SlasshyVault parity: playback past this share of the duration is finished.
@@ -326,6 +327,15 @@ pub(crate) struct MediaRow {
     pub cloud_file_id: Option<String>,
     pub cloud_folder_id: Option<String>,
     pub file_size_bytes: Option<i64>,
+    pub archive_format: Option<String>,
+    pub parent_zip_id: Option<String>,
+    pub zip_entry_path: Option<String>,
+    pub zip_local_header_offset: Option<i64>,
+    pub zip_data_start_offset: Option<i64>,
+    pub zip_compressed_size: Option<i64>,
+    pub zip_uncompressed_size: Option<i64>,
+    pub zip_crc32: Option<i64>,
+    pub zip_compression_method: Option<i64>,
 }
 
 /// Inserts or updates one Drive-backed row. Identity is the Drive file id, so a
@@ -340,9 +350,11 @@ pub(crate) fn upsert_media(conn: &Connection, row: &MediaRow) -> Result<i64, Str
            parent_id, file_path, media_type, title, year, overview, cast_names, director,
            poster_path, season_number, episode_number, episode_title, still_path,
            duration_seconds, tmdb_id, imdb_id, is_cloud, cloud_file_id, cloud_folder_id,
-           file_size_bytes, indexed_at)
+           file_size_bytes, archive_format, parent_zip_id, zip_entry_path,
+           zip_local_header_offset, zip_data_start_offset, zip_compressed_size,
+           zip_uncompressed_size, zip_crc32, zip_compression_method, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 1, ?17, ?18, ?19, ?20)
+                  1, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
          ON CONFLICT(cloud_file_id, COALESCE(zip_entry_path, '')) DO UPDATE SET
            parent_id = excluded.parent_id,
            file_path = excluded.file_path,
@@ -362,6 +374,15 @@ pub(crate) fn upsert_media(conn: &Connection, row: &MediaRow) -> Result<i64, Str
            imdb_id = COALESCE(excluded.imdb_id, cloud_media.imdb_id),
            cloud_folder_id = COALESCE(excluded.cloud_folder_id, cloud_media.cloud_folder_id),
            file_size_bytes = COALESCE(excluded.file_size_bytes, cloud_media.file_size_bytes),
+           archive_format = COALESCE(excluded.archive_format, cloud_media.archive_format),
+           parent_zip_id = COALESCE(excluded.parent_zip_id, cloud_media.parent_zip_id),
+           zip_entry_path = COALESCE(excluded.zip_entry_path, cloud_media.zip_entry_path),
+           zip_local_header_offset = COALESCE(excluded.zip_local_header_offset, cloud_media.zip_local_header_offset),
+           zip_data_start_offset = COALESCE(excluded.zip_data_start_offset, cloud_media.zip_data_start_offset),
+           zip_compressed_size = COALESCE(excluded.zip_compressed_size, cloud_media.zip_compressed_size),
+           zip_uncompressed_size = COALESCE(excluded.zip_uncompressed_size, cloud_media.zip_uncompressed_size),
+           zip_crc32 = COALESCE(excluded.zip_crc32, cloud_media.zip_crc32),
+           zip_compression_method = COALESCE(excluded.zip_compression_method, cloud_media.zip_compression_method),
            indexed_at = excluded.indexed_at
          RETURNING id",
         params![
@@ -384,6 +405,15 @@ pub(crate) fn upsert_media(conn: &Connection, row: &MediaRow) -> Result<i64, Str
             file_id,
             row.cloud_folder_id,
             row.file_size_bytes,
+            row.archive_format,
+            row.parent_zip_id,
+            row.zip_entry_path,
+            row.zip_local_header_offset,
+            row.zip_data_start_offset,
+            row.zip_compressed_size,
+            row.zip_uncompressed_size,
+            row.zip_crc32,
+            row.zip_compression_method,
             crate::db::now(),
         ],
         |row| row.get(0),
@@ -502,13 +532,161 @@ pub(crate) fn folder_of_cloud_file(
 }
 
 /// Removes every row a Drive file owns, archive children included (they share
-/// the archive's Drive id). Show rows cascade through `parent_id`.
+/// the archive's Drive id). Show rows cascade through `parent_id`, and the
+/// archive's analysis row goes too.
 pub(crate) fn delete_by_cloud_file(conn: &Connection, file_id: &str) -> Result<usize, String> {
+    let removed = conn
+        .execute(
+            "DELETE FROM cloud_media WHERE cloud_file_id = ?1",
+            params![file_id],
+        )
+        .map_err(|error| error.to_string())?;
     conn.execute(
-        "DELETE FROM cloud_media WHERE cloud_file_id = ?1",
+        "DELETE FROM cloud_zip_archives WHERE zip_file_id = ?1",
         params![file_id],
     )
+    .map_err(|error| error.to_string())?;
+    Ok(removed)
+}
+
+// ---------------------------------------------------------------------------
+// ZIP archives
+// ---------------------------------------------------------------------------
+
+/// Inserts or refreshes one archive's analysis facts.
+pub(crate) fn upsert_zip_archive(
+    conn: &Connection,
+    record: &archive::ZipArchiveRecord,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO cloud_zip_archives (
+           zip_file_id, filename, archive_format, file_size_bytes, compression_type,
+           central_dir_offset, central_dir_size, total_entries, video_entries,
+           skipped_entries, last_error, last_analyzed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(zip_file_id) DO UPDATE SET
+           filename = excluded.filename,
+           archive_format = excluded.archive_format,
+           file_size_bytes = excluded.file_size_bytes,
+           compression_type = excluded.compression_type,
+           central_dir_offset = excluded.central_dir_offset,
+           central_dir_size = excluded.central_dir_size,
+           total_entries = excluded.total_entries,
+           video_entries = excluded.video_entries,
+           skipped_entries = excluded.skipped_entries,
+           last_error = excluded.last_error,
+           last_analyzed = excluded.last_analyzed",
+        params![
+            record.zip_file_id,
+            record.filename,
+            record.archive_format,
+            record.file_size_bytes,
+            record.compression_type,
+            record.central_dir_offset,
+            record.central_dir_size,
+            record.total_entries,
+            record.video_entries,
+            record.skipped_entries,
+            record.last_error,
+            record.last_analyzed,
+        ],
+    )
+    .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+#[allow(dead_code)]
+pub(crate) fn zip_archive(
+    conn: &Connection,
+    zip_file_id: &str,
+) -> Result<Option<archive::ZipArchiveRecord>, String> {
+    conn.query_row(
+        "SELECT zip_file_id, filename, archive_format, file_size_bytes, compression_type,
+                central_dir_offset, central_dir_size, total_entries, video_entries,
+                skipped_entries, last_error, last_analyzed
+         FROM cloud_zip_archives WHERE zip_file_id = ?1",
+        params![zip_file_id],
+        |row| {
+            Ok(archive::ZipArchiveRecord {
+                zip_file_id: row.get(0)?,
+                filename: row.get(1)?,
+                archive_format: row.get(2)?,
+                file_size_bytes: row.get(3)?,
+                compression_type: row.get(4)?,
+                central_dir_offset: row.get(5)?,
+                central_dir_size: row.get(6)?,
+                total_entries: row.get(7)?,
+                video_entries: row.get(8)?,
+                skipped_entries: row.get(9)?,
+                last_error: row.get(10)?,
+                last_analyzed: row.get(11)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
+/// Resolves the archive behind one indexed entry row. `media_id` is a
+/// `cloud_media.id`: any movie or episode that belongs to the archive.
+pub(crate) fn archive_id_for_media(
+    conn: &Connection,
+    media_id: i64,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT COALESCE(parent_zip_id, cloud_file_id) FROM cloud_media WHERE id = ?1",
+        params![media_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(|value| value.flatten())
+    .map_err(|error| error.to_string())
+}
+
+/// Writes every entry row for one archive and removes the rows whose entry is
+/// no longer in the archive. The unique identity index makes a re-index land on
+/// the same rows, so progress is kept.
+pub(crate) fn index_archive_entries(
+    conn: &Connection,
+    archive_id: &str,
+    rows: &[MediaRow],
+) -> Result<usize, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let mut keep = HashSet::new();
+    for row in rows {
+        if let Some(path) = &row.zip_entry_path
+            && !keep.insert(path.clone())
+        {
+            // A malformed archive can repeat a path; the first entry wins.
+            continue;
+        }
+        upsert_media(&tx, row)?;
+    }
+
+    let existing: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, zip_entry_path FROM cloud_media
+                 WHERE cloud_file_id = ?1 AND zip_entry_path IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(params![archive_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        rows
+    };
+    for (id, path) in existing {
+        if !keep.contains(&path) {
+            tx.execute("DELETE FROM cloud_media WHERE id = ?1", params![id])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(keep.len())
 }
 
 // ---------------------------------------------------------------------------

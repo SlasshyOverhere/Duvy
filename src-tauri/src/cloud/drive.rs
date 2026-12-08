@@ -619,6 +619,27 @@ pub(crate) async fn get_range_response(
     Ok(response)
 }
 
+/// Reads one byte range into memory. The archive analyzer is the first caller;
+/// ranges are always small (tail, central directory, local header).
+pub(crate) async fn range_bytes(
+    state: &AppState,
+    file_id: &str,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, String> {
+    let response = get_range_response(state, file_id, start, end).await?;
+    response
+        .bytes()
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(|error| {
+            format!(
+                "Google Drive sent an unreadable byte range: {}",
+                crate::redact::text(&error.without_url().to_string())
+            )
+        })
+}
+
 pub(crate) async fn start_page_token(state: &AppState) -> Result<String, String> {
     let token = ensure_access_token(state).await?;
     let mut url = drive_url("/changes/startPageToken")?;

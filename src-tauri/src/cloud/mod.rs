@@ -4,6 +4,7 @@
 //! its own keyring entries (`cloud.drive`, `cloud.app`) and its own module tree,
 //! so Duvy's library, settings and secrets are untouched.
 
+pub mod archive;
 pub mod drive;
 pub mod enrich;
 pub mod library;

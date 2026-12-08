@@ -4,7 +4,7 @@
 //! Everything that talks to the network yields; SQLite work happens in short
 //! synchronous scopes between those awaits, never inside one.
 
-use super::{drive, enrich, library, parse, settings};
+use super::{archive, drive, enrich, library, parse, settings};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -361,9 +361,30 @@ async fn scan_folder(
         match classify(&entry.file) {
             FileKind::Archive => {
                 archive_ids.insert(entry.file.id.clone());
-                let conn = state.db.conn();
-                library::record_failure(&conn, &entry.file.id, &entry.file.name, ARCHIVE_REASON)?;
-                report.skipped += 1;
+                if archive::is_zip_file(&entry.file) {
+                    if let Err(error) =
+                        index_archive(app, state, &entry.file, Some(folder.folder_id.clone()), &mut report)
+                            .await
+                    {
+                        report.failed += 1;
+                        let conn = state.db.conn();
+                        let _ = library::record_failure(
+                            &conn,
+                            &entry.file.id,
+                            &entry.file.name,
+                            &error,
+                        );
+                    }
+                } else {
+                    let conn = state.db.conn();
+                    library::record_failure(
+                        &conn,
+                        &entry.file.id,
+                        &entry.file.name,
+                        ARCHIVE_REASON,
+                    )?;
+                    report.skipped += 1;
+                }
             }
             FileKind::Video => {
                 let existing = {
@@ -730,6 +751,247 @@ fn write_candidate(
 }
 
 // ---------------------------------------------------------------------------
+// Archive indexing
+// ---------------------------------------------------------------------------
+
+/// Indexes one ZIP archive without downloading it: analyze by ranges, parse
+/// the entries, enrich each show once, then upsert the child rows.
+async fn index_archive(
+    app: &AppHandle,
+    state: &AppState,
+    file: &drive::DriveFile,
+    root: Option<String>,
+    report: &mut CloudScanReport,
+) -> Result<archive::CloudArchiveReport, String> {
+    publish(
+        app,
+        &state.cloud.scan,
+        report,
+        &format!("Indexing {}", file.name),
+    );
+    let file = if file.size.is_none() {
+        drive::file_meta(state, &file.id).await?
+    } else {
+        file.clone()
+    };
+    let analysis = archive::analyze_zip(state, &file).await?;
+    let archive::ArchiveAnalysis {
+        record,
+        entries,
+        skipped: _,
+    } = analysis;
+
+    // One show lookup per distinct show, exactly like the plain-video path.
+    let mut show_requests: Vec<(String, String, Option<i64>)> = Vec::new();
+    let mut seen_shows = HashSet::new();
+    for entry in &entries {
+        if entry.parsed.kind != parse::MediaKind::Episode {
+            continue;
+        }
+        let key = parse::normalize_title(&entry.parsed.title);
+        if seen_shows.insert(key.clone()) {
+            show_requests.push((key, entry.parsed.title.clone(), entry.parsed.year));
+        }
+    }
+    let client = state.http.clone();
+    let tmdb_key = settings::load(state)
+        .map(|settings| settings.tmdb_api_key)
+        .unwrap_or_default();
+
+    let resolved = bounded_map(show_requests, BATCH, {
+        let client = client.clone();
+        let tmdb_key = tmdb_key.clone();
+        move |index, (show_key, title, year)| {
+            let client = client.clone();
+            let tmdb_key = tmdb_key.clone();
+            async move {
+                let metadata = enrich::match_title(&client, &tmdb_key, &title, year, true).await;
+                (index, (show_key, metadata))
+            }
+        }
+    })
+    .await;
+    let shows: HashMap<String, enrich::MediaMetadata> = resolved
+        .into_iter()
+        .filter_map(|(key, metadata)| metadata.map(|metadata| (key, metadata)))
+        .collect();
+
+    // Episode metadata already cached for a known show needs no request.
+    let cached: HashMap<(String, i64, i64), enrich::MediaMetadata> = {
+        let conn = state.db.conn();
+        let mut cached = HashMap::new();
+        for entry in &entries {
+            if entry.parsed.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (entry.parsed.season, entry.parsed.episode) else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&entry.parsed.title);
+            let Some(tmdb_id) = shows.get(&show_key).and_then(|show| show.tmdb_id) else {
+                continue;
+            };
+            if let Ok(Some(metadata)) =
+                library::cached_episode_metadata(&conn, tmdb_id, season, episode)
+            {
+                cached.insert((show_key, season, episode), metadata);
+            }
+        }
+        cached
+    };
+
+    let enriched = bounded_map(entries, BATCH, {
+        let client = client.clone();
+        let tmdb_key = tmdb_key.clone();
+        let shows = shows.clone();
+        let cached = cached.clone();
+        move |index, entry| {
+            let client = client.clone();
+            let tmdb_key = tmdb_key.clone();
+            let shows = shows.clone();
+            let cached = cached.clone();
+            async move {
+                match entry.parsed.kind {
+                    parse::MediaKind::Movie => {
+                        let metadata = enrich::match_title(
+                            &client,
+                            &tmdb_key,
+                            &entry.parsed.title,
+                            entry.parsed.year,
+                            false,
+                        )
+                        .await
+                        .unwrap_or_default();
+                        (index, (entry, None, metadata))
+                    }
+                    parse::MediaKind::Episode => {
+                        let show_key = parse::normalize_title(&entry.parsed.title);
+                        let show = shows.get(&show_key).cloned();
+                        let season = entry.parsed.season.unwrap_or(1);
+                        let episode = entry.parsed.episode.unwrap_or(0);
+                        let playable = match cached.get(&(show_key, season, episode)) {
+                            Some(metadata) => metadata.clone(),
+                            None => match &show {
+                                Some(show) => {
+                                    enrich::episode_metadata(&client, show, season, episode)
+                                        .await
+                                        .unwrap_or_default()
+                                }
+                                None => enrich::MediaMetadata::default(),
+                            },
+                        };
+                        (index, (entry, show, playable))
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    // Short DB scope: no await while the connection is held.
+    let conn = state.db.conn();
+    library::upsert_zip_archive(&conn, &record)?;
+    let mut rows = Vec::new();
+    let mut episode_metadata = Vec::new();
+    for (entry, show, playable) in enriched {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        let season = entry.parsed.season.unwrap_or(1);
+        let episode = entry.parsed.episode.unwrap_or(0);
+        let parent_id = if entry.parsed.kind == parse::MediaKind::Episode {
+            Some(library::find_or_create_show(
+                &conn,
+                root.as_deref(),
+                &entry.parsed,
+                show.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let (media_type, title) = match entry.parsed.kind {
+            parse::MediaKind::Episode => ("tvepisode".to_string(), entry.parsed.episode_label()),
+            parse::MediaKind::Movie => (
+                "movie".to_string(),
+                if playable.title.trim().is_empty() {
+                    entry.parsed.title.clone()
+                } else {
+                    playable.title.clone()
+                },
+            ),
+        };
+        rows.push(library::MediaRow {
+            parent_id,
+            file_path: Some(format!("zip://{}/{}", file.id, entry.path)),
+            media_type,
+            title,
+            year: show
+                .as_ref()
+                .and_then(|show| show.year)
+                .or(playable.year)
+                .or(entry.parsed.year),
+            overview: playable.overview.clone(),
+            cast_names: playable.cast_names.clone(),
+            director: playable.director.clone(),
+            poster_path: playable.poster.clone(),
+            season_number: (entry.parsed.kind == parse::MediaKind::Episode)
+                .then_some(season),
+            episode_number: (entry.parsed.kind == parse::MediaKind::Episode)
+                .then_some(episode),
+            episode_title: playable.episode_title.clone(),
+            still_path: playable.still.clone(),
+            duration_seconds: playable.runtime_seconds,
+            tmdb_id: show.as_ref().and_then(|show| show.tmdb_id).or(playable.tmdb_id),
+            imdb_id: show
+                .as_ref()
+                .and_then(|show| show.imdb_id.clone())
+                .or_else(|| playable.imdb_id.clone()),
+            cloud_file_id: Some(file.id.clone()),
+            cloud_folder_id: root.clone(),
+            file_size_bytes: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
+            archive_format: Some("zip".into()),
+            parent_zip_id: Some(file.id.clone()),
+            zip_entry_path: Some(entry.path.clone()),
+            zip_local_header_offset: Some(entry.local_header_offset.min(i64::MAX as u64) as i64),
+            zip_data_start_offset: Some(entry.data_start_offset.min(i64::MAX as u64) as i64),
+            zip_compressed_size: Some(entry.compressed_size.min(i64::MAX as u64) as i64),
+            zip_uncompressed_size: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
+            zip_crc32: Some(entry.crc32 as i64),
+            zip_compression_method: Some(entry.compression_method as i64),
+            ..library::MediaRow::default()
+        });
+        if entry.parsed.kind == parse::MediaKind::Episode
+            && let Some(tmdb_id) = show.as_ref().and_then(|show| show.tmdb_id)
+        {
+            episode_metadata.push((tmdb_id, season, episode, playable));
+        }
+    }
+    let written = library::index_archive_entries(&conn, &file.id, &rows)?;
+    for (tmdb_id, season, episode, playable) in episode_metadata {
+        let _ = library::save_episode_metadata(&conn, tmdb_id, season, episode, &playable);
+    }
+    let _ = library::clear_failure(&conn, &file.id);
+    drop(conn);
+
+    report.indexed += 1;
+    let summary_text = format!(
+        "Indexed {written} of {} video entries in {}.",
+        record.video_entries, file.name
+    );
+    publish(app, &state.cloud.scan, report, &summary_text);
+
+    Ok(archive::CloudArchiveReport {
+        archive_file_id: file.id.clone(),
+        filename: file.name.clone(),
+        entries: record.total_entries,
+        video_entries: record.video_entries,
+        indexed: written as i64,
+        skipped: record.skipped_entries,
+        message: summary_text,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Change sync
 // ---------------------------------------------------------------------------
 
@@ -856,9 +1118,24 @@ async fn sync_changes(
                 };
                 report.scanned += 1;
                 if kind == FileKind::Archive {
-                    let conn = state.db.conn();
-                    library::record_failure(&conn, &file.id, &file.name, ARCHIVE_REASON)?;
-                    report.skipped += 1;
+                    if archive::is_zip_file(&file) {
+                        if let Err(error) =
+                            index_archive(app, state, &file, Some(root), &mut report).await
+                        {
+                            report.failed += 1;
+                            let conn = state.db.conn();
+                            let _ = library::record_failure(
+                                &conn,
+                                &file.id,
+                                &file.name,
+                                &error,
+                            );
+                        }
+                    } else {
+                        let conn = state.db.conn();
+                        library::record_failure(&conn, &file.id, &file.name, ARCHIVE_REASON)?;
+                        report.skipped += 1;
+                    }
                     continue;
                 }
                 candidates.push(Candidate {
@@ -946,6 +1223,30 @@ pub async fn cloud_scan_status(
 pub async fn cloud_cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
     state.cloud.scan.cancel();
     Ok(())
+}
+
+/// Re-indexes one archive on demand. `media_id` is a `cloud_media.id` of any
+/// movie or episode that belongs to the archive; the archive's Drive id is
+/// resolved from that row.
+#[tauri::command]
+pub async fn cloud_archive_index(
+    media_id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<archive::CloudArchiveReport, String> {
+    let _guard = state.cloud.scan.begin("Indexing archive")?;
+    let (file_id, root) = {
+        let conn = state.db.conn();
+        let file_id = library::archive_id_for_media(&conn, media_id)?
+            .ok_or_else(|| "That Cloud item is not inside an archive.".to_string())?;
+        let root = library::folder_of_cloud_file(&conn, &file_id)?;
+        (file_id, root)
+    };
+    let file = drive::file_meta(&state, &file_id).await?;
+    let mut report = CloudScanReport::default();
+    let result = index_archive(&app, &state, &file, root, &mut report).await;
+    publish_done(&app, &state.cloud.scan, &report);
+    result
 }
 
 #[cfg(test)]

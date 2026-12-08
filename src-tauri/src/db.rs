@@ -183,7 +183,25 @@ CREATE TABLE IF NOT EXISTS cloud_episode_metadata (
 );
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3];
+// P2: one row per analyzed archive, keyed by its Drive file id.
+const V4: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_zip_archives (
+  zip_file_id TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  archive_format TEXT NOT NULL DEFAULT 'zip',
+  file_size_bytes INTEGER,
+  compression_type TEXT,
+  central_dir_offset INTEGER,
+  central_dir_size INTEGER,
+  total_entries INTEGER NOT NULL DEFAULT 0,
+  video_entries INTEGER NOT NULL DEFAULT 0,
+  skipped_entries INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_analyzed INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);

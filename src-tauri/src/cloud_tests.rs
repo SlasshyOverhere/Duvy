@@ -1,9 +1,9 @@
 //! Cloud store tests: schema, upserts, the failure log, progress and the
 //! library queries, against a real temp database like `db_tests`.
 
-use crate::cloud::{enrich, library, parse};
+use crate::cloud::{archive, enrich, library, parse};
 use crate::db;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct TempDb {
@@ -18,10 +18,6 @@ impl TempDb {
             path: std::env::temp_dir()
                 .join(format!("duvy-cloud-test-{}-{id}.db", std::process::id())),
         }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
     }
 
     fn open(&self) -> rusqlite::Connection {
@@ -66,13 +62,14 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         for table in [
             "cloud_folders",
             "cloud_kv",
             "cloud_index_failures",
             "cloud_media",
             "cloud_episode_metadata",
+            "cloud_zip_archives",
         ] {
             let found: i64 = conn
                 .query_row(
@@ -90,7 +87,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -406,4 +403,159 @@ fn cloud_kv_roundtrips() {
     assert_eq!(library::kv_get(&conn, "token").unwrap().as_deref(), Some("def"));
     library::kv_delete(&conn, "token").unwrap();
     assert_eq!(library::kv_get(&conn, "token").unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// ZIP archives
+// ---------------------------------------------------------------------------
+
+fn zip_row(archive_id: &str, path: &str, parent: Option<i64>) -> library::MediaRow {
+    library::MediaRow {
+        parent_id: parent,
+        media_type: "tvepisode".into(),
+        title: "S01E01".into(),
+        season_number: Some(1),
+        episode_number: Some(1),
+        cloud_file_id: Some(archive_id.into()),
+        parent_zip_id: Some(archive_id.into()),
+        zip_entry_path: Some(path.into()),
+        archive_format: Some("zip".into()),
+        zip_local_header_offset: Some(100),
+        zip_data_start_offset: Some(130),
+        zip_compressed_size: Some(50),
+        zip_uncompressed_size: Some(80),
+        zip_crc32: Some(1234),
+        zip_compression_method: Some(8),
+        file_size_bytes: Some(80),
+        ..library::MediaRow::default()
+    }
+}
+
+#[test]
+fn archive_analysis_rows_upsert_in_place() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let mut record = archive::ZipArchiveRecord {
+        zip_file_id: "archive-1".into(),
+        filename: "Show.zip".into(),
+        archive_format: "zip".into(),
+        file_size_bytes: Some(1000),
+        compression_type: Some("mixed".into()),
+        central_dir_offset: Some(900),
+        central_dir_size: Some(100),
+        total_entries: 3,
+        video_entries: 2,
+        skipped_entries: 1,
+        last_error: Some("1 entries skipped: encrypted entry".into()),
+        last_analyzed: 1,
+    };
+    library::upsert_zip_archive(&conn, &record).unwrap();
+    assert_eq!(count(&conn, "cloud_zip_archives"), 1);
+
+    record.video_entries = 1;
+    record.skipped_entries = 2;
+    record.last_error = None;
+    record.last_analyzed = 2;
+    library::upsert_zip_archive(&conn, &record).unwrap();
+
+    assert_eq!(count(&conn, "cloud_zip_archives"), 1);
+    let stored = library::zip_archive(&conn, "archive-1").unwrap().unwrap();
+    assert_eq!(stored.video_entries, 1);
+    assert_eq!(stored.skipped_entries, 2);
+    assert_eq!(stored.last_error, None);
+    assert_eq!(stored.last_analyzed, 2);
+    assert_eq!(stored.central_dir_offset, Some(900));
+    assert!(library::zip_archive(&conn, "missing").unwrap().is_none());
+}
+
+#[test]
+fn archive_entries_are_idempotent_and_stale_rows_are_deleted() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let archive_id = "archive-1";
+    let rows = vec![
+        zip_row(archive_id, "Show/S01E01.mkv", None),
+        zip_row(archive_id, "Show/S01E02.mkv", None),
+    ];
+
+    assert_eq!(
+        library::index_archive_entries(&conn, archive_id, &rows).unwrap(),
+        2
+    );
+    let ids = |conn: &rusqlite::Connection| -> Vec<i64> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM cloud_media WHERE cloud_file_id = ?1 ORDER BY zip_entry_path",
+            )
+            .unwrap();
+        stmt.query_map([archive_id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let first = ids(&conn);
+
+    // Indexing the same archive again lands on the same rows.
+    assert_eq!(
+        library::index_archive_entries(&conn, archive_id, &rows).unwrap(),
+        2
+    );
+    assert_eq!(ids(&conn), first);
+    assert_eq!(count(&conn, "cloud_media"), 2);
+
+    let stored: (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT zip_local_header_offset, zip_data_start_offset, zip_compressed_size,
+                    zip_uncompressed_size, zip_crc32
+             FROM cloud_media WHERE zip_entry_path = 'Show/S01E01.mkv'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, (100, 130, 50, 80, 1234));
+
+    // The entry disappeared from the archive: its row goes with it.
+    assert_eq!(
+        library::index_archive_entries(&conn, archive_id, &rows[..1]).unwrap(),
+        1
+    );
+    assert_eq!(ids(&conn), first[..1].to_vec());
+    assert_eq!(count(&conn, "cloud_media"), 1);
+}
+
+#[test]
+fn a_show_row_survives_archive_reindexing_and_archive_deletion_cleans_up() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let parsed = parse::parse_with_folders("Show.S01E01.mkv", &[]).unwrap();
+    let show = library::find_or_create_show(&conn, Some("root"), &parsed, None).unwrap();
+    let episode = library::upsert_media(&conn, &zip_row("archive-1", "Show/S01E01.mkv", Some(show)))
+        .unwrap();
+
+    assert_eq!(
+        library::archive_id_for_media(&conn, episode).unwrap().as_deref(),
+        Some("archive-1")
+    );
+    assert_eq!(library::archive_id_for_media(&conn, show).unwrap(), None);
+    assert_eq!(library::archive_id_for_media(&conn, 999).unwrap(), None);
+
+    // Re-indexing with no entries must not delete the show row.
+    library::index_archive_entries(&conn, "archive-1", &[]).unwrap();
+    assert_eq!(count(&conn, "cloud_media"), 1);
+    assert!(library::media_info(&conn, show).is_ok());
+
+    library::upsert_zip_archive(
+        &conn,
+        &archive::ZipArchiveRecord {
+            zip_file_id: "archive-1".into(),
+            filename: "Show.zip".into(),
+            archive_format: "zip".into(),
+            last_analyzed: 1,
+            ..archive::ZipArchiveRecord::default()
+        },
+    )
+    .unwrap();
+    library::delete_by_cloud_file(&conn, "archive-1").unwrap();
+    assert_eq!(count(&conn, "cloud_media"), 1, "the show row stays");
+    assert_eq!(count(&conn, "cloud_zip_archives"), 0);
 }
