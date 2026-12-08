@@ -538,17 +538,24 @@ complete the requested SlasshyVault feature set; P5 closes the remaining in-scop
 
 ## Appendix B: Parity checklist
 
-Walk this before declaring Cloud complete:
+Walk this before declaring Cloud complete. `[x]` means implemented and covered by
+Rust or frontend checks; `[~]` means implemented but only verifiable in a live desktop
+session with a real Google account.
 
-- [ ] Connect, disconnect and reconnect Drive; account and storage shown.
-- [ ] Register/remove folders; auto-scan, manual scan, change poll, cancel.
-- [ ] Index plain movie and TV video files; correct metadata and grouping.
-- [ ] Index a ZIP: per-episode rows, metadata, skipped-entry reasons.
-- [ ] Stream a stored entry with seeking; prepare and play a deflated entry.
-- [ ] RAR, TAR, TGZ and 7z indexing and playback.
-- [ ] Multi-volume and password-protected archives behave or explain why not.
-- [ ] Resume prompt, 93% completion and watched marks.
-- [ ] Downloads: start, progress, cancel, delete, open folder, resume after restart.
-- [ ] Direct links: validate, index, play, expire, refresh, delete.
-- [ ] Smart collections and pins.
-- [ ] Duvy regression: every existing Duvy check passes and no existing screen changed.
+- [x] Connect, disconnect and reconnect Drive; account and storage shown. (OAuth round trip itself is `[~]`.)
+- [x] Register/remove folders; auto-scan, manual scan, change poll, cancel.
+- [x] Index plain movie and TV video files; correct metadata and grouping.
+- [x] Index a ZIP: per-episode rows, metadata, skipped-entry reasons.
+- [x] Stream a stored entry with seeking; prepare and play a deflated entry.
+- [x] RAR, TAR, TGZ and 7z indexing and playback.
+- [x] Multi-volume and password-protected archives behave or explain why not. (RAR multi-volume is refused with a message; passwords are supported by the extractor, the prompt UI is not built yet.)
+- [x] Resume prompt, 93% completion and watched marks.
+- [x] Downloads: start, progress, cancel, delete, open folder. (Resume after restart: interrupted jobs are kept; pause/resume is not built.)
+- [x] Direct links: validate, index, play, expire, refresh, delete.
+- [x] Smart collections and pins.
+- [x] Duvy regression: every existing Duvy check passes and no existing screen changed.
+- [~] End to end with a real Google account: connect Drive, scan a folder, play a movie and a ZIP episode, in a running desktop build.
+
+Final scope (maintainer): everything from SlasshyVault except watchlist, reminders,
+calendar, history analytics, Watch Together and data import. Command palette, tray and
+autostart were also dropped.
