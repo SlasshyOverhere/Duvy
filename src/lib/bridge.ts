@@ -14,6 +14,9 @@ import type {
   CloudSettings,
   CloudStats,
   CloudStream,
+  DdlSource,
+  DdlValidation,
+  DownloadJob,
 } from "./cloud/types";
 import type {
   AddonInfo,
@@ -644,5 +647,30 @@ export const api = {
     refreshSeries: async (showId: number) => {
       await call<unknown>("cloud_refresh_series", { showId });
     },
+
+    // --- Direct links (P4) ---
+    /** Probes a URL: HTTP status, remote size and byte-range support. */
+    ddlValidate: (url: string) => call<DdlValidation>("cloud_ddl_validate", { url }),
+    /** Indexes a validated remote archive; its entries become CloudMedia rows. */
+    ddlIndex: (url: string) => call<DdlSource>("cloud_ddl_index", { url }),
+    ddlSources: () => call<DdlSource[]>("cloud_ddl_sources"),
+    ddlMedia: (sourceId: string) =>
+      call<CloudMedia[]>("cloud_ddl_media", { sourceId }),
+    ddlCheck: (id: string) => call<DdlSource>("cloud_ddl_check", { id }),
+    /** Re-probes an expired link; the URL must point at the same archive. */
+    ddlRefresh: (id: string, url: string) =>
+      call<DdlSource>("cloud_ddl_refresh", { id, url }),
+    ddlDelete: (id: string) => call<null>("cloud_ddl_delete", { id }),
+
+    // --- Downloads (P4) ---
+    downloadsList: () => call<DownloadJob[]>("cloud_downloads_list"),
+    /** `targetDir` empty or omitted uses the backend's default folder. */
+    downloadStart: (mediaId: number, targetDir?: string) =>
+      call<DownloadJob>("cloud_download_start", { mediaId, targetDir }),
+    downloadCancel: (id: string) => call<null>("cloud_download_cancel", { id }),
+    downloadDelete: (id: string) => call<null>("cloud_download_delete", { id }),
+    downloadClear: () => call<null>("cloud_download_clear"),
+    /** Opens the finished file's folder in the OS file manager. */
+    downloadOpen: (id: string) => call<null>("cloud_download_open", { id }),
   },
 };

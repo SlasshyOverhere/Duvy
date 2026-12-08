@@ -29,6 +29,10 @@ import {
   type CloudSettingsPatch,
   type CloudStats,
   type CloudStream,
+  type DdlSource,
+  type DdlValidation,
+  type DownloadJob,
+  isDownloadActive,
 } from "./types";
 
 const DESKTOP_ONLY = "Cloud needs the desktop app.";
@@ -39,6 +43,16 @@ const NO_PENDING: ReadonlySet<number> = new Set();
 const NO_PREPARE: ReadonlyMap<number, CloudPrepareState> = new Map();
 // A finished preparation lingers this long so its meter does not flash away.
 const PREPARE_LINGER_MS = 900;
+// The Downloads view's folder choice, kept across Cloud mounts.
+const DOWNLOAD_DIR_KEY = "duvy.cloud.downloadDir";
+
+function storedDownloadDir(): string {
+  try {
+    return window.localStorage.getItem(DOWNLOAD_DIR_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 type Row = Record<string, unknown>;
 
@@ -265,6 +279,133 @@ function normalizeCacheInfo(value: unknown): CloudCacheInfo {
   };
 }
 
+/** DDL ids are opaque strings; a numeric id from an older payload still works. */
+function readTextId(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  return "";
+}
+
+/** The last path segment of a URL, for a source with no filename of its own. */
+function filenameFromUrl(url: string): string {
+  try {
+    const name = new URL(url).pathname.split("/").filter(Boolean).pop();
+    return name ? decodeURIComponent(name) : "";
+  } catch {
+    return "";
+  }
+}
+
+function normalizeDdlValidation(value: unknown): DdlValidation {
+  const raw = row(value);
+  return {
+    url: readString(raw.url).trim(),
+    status: readNumber(raw.status, 0),
+    size: readNumber(raw.size, 0),
+    acceptsRanges: readBoolean(raw.acceptsRanges, false),
+  };
+}
+
+function normalizeDdlSource(value: unknown): DdlSource | null {
+  const raw = row(value);
+  const id = readTextId(raw.id);
+  if (!id) return null;
+  const url = readString(raw.url).trim();
+  const format = readString(raw.archiveFormat).trim();
+  return {
+    id,
+    url,
+    filename: readString(raw.filename).trim() || filenameFromUrl(url) || "Direct link",
+    fileSize: readNumber(raw.fileSize, 0),
+    archiveFormat: format || "archive",
+    entryCount: readNumber(raw.entryCount, 0),
+    videoCount: readNumber(raw.videoCount, 0),
+    createdAt: readTimestamp(raw.createdAt),
+    lastVerifiedAt: readTimestamp(raw.lastVerifiedAt),
+    isExpired: readBoolean(raw.isExpired, false),
+  };
+}
+
+function normalizeDdlSources(value: unknown): DdlSource[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: DdlSource[] = [];
+  for (const entry of value) {
+    const source = normalizeDdlSource(entry);
+    if (!source || seen.has(source.id)) continue;
+    seen.add(source.id);
+    out.push(source);
+  }
+  return out;
+}
+
+/** Known job states, with the spellings other backends use folded in. */
+function readDownloadStatus(value: unknown): DownloadJob["status"] {
+  const status = readString(value).trim().toLowerCase();
+  if (status === "preparing") return "preparing";
+  if (status === "downloading" || status === "running" || status === "active") {
+    return "downloading";
+  }
+  if (status === "completed" || status === "complete" || status === "done") return "completed";
+  if (status === "failed" || status === "error") return "failed";
+  if (status === "cancelled" || status === "canceled") return "cancelled";
+  return "queued";
+}
+
+function normalizeDownloadJob(value: unknown): DownloadJob | null {
+  const raw = row(value);
+  const id = readTextId(raw.id);
+  if (!id) return null;
+  return {
+    id,
+    mediaId: readId(raw.mediaId) || null,
+    title: readString(raw.title).trim() || "Download",
+    fileName: readString(raw.fileName).trim(),
+    targetPath: readString(raw.targetPath).trim(),
+    status: readDownloadStatus(raw.status),
+    receivedBytes: readNumber(raw.receivedBytes, 0),
+    totalBytes: readNumber(raw.totalBytes, 0),
+    speedBytes: readNumber(raw.speedBytes, 0),
+    error: readString(raw.error).trim() || null,
+    createdAt: readTimestamp(raw.createdAt),
+    updatedAt: readTimestamp(raw.updatedAt),
+  };
+}
+
+function normalizeDownloadJobs(value: unknown): DownloadJob[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: DownloadJob[] = [];
+  for (const entry of value) {
+    const job = normalizeDownloadJob(entry);
+    if (!job || seen.has(job.id)) continue;
+    seen.add(job.id);
+    out.push(job);
+  }
+  return out;
+}
+
+/** Newest activity first; a job with no stamp sinks to the end. */
+function byRecentActivity(a: DownloadJob, b: DownloadJob): number {
+  return (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+}
+
+/** The coalesced progress event; a payload without an id cannot be matched. */
+function normalizeDownloadEvent(
+  value: unknown,
+): { id: string; status: DownloadJob["status"]; received: number; total: number; speed: number } | null {
+  const raw = row(value);
+  const id = readTextId(raw.id);
+  if (!id) return null;
+  return {
+    id,
+    status: readDownloadStatus(raw.status),
+    received: readNumber(raw.received, 0),
+    total: readNumber(raw.total, 0),
+    speed: readNumber(raw.speed, 0),
+  };
+}
+
 /** A resume decision waiting on the dialog. */
 export interface CloudPlayChoice {
   media: CloudMedia;
@@ -368,6 +509,39 @@ export interface CloudStore {
   loadCacheInfo: () => Promise<CloudCacheInfo | null>;
   clearCache: () => Promise<CloudCacheInfo | null>;
   cleanupCache: () => Promise<CloudCacheInfo | null>;
+
+  // --- Direct links (P4) ---
+  ddlSources: DdlSource[];
+  /** Indexed entries per source id, filled as each source is opened. */
+  ddlMedia: Readonly<Record<string, CloudMedia[]>>;
+  ddlLoading: boolean;
+  /** A DDL command is in flight; its buttons should be disabled. */
+  ddlBusy: boolean;
+  /** The last probe result; the view hides it once the URL changes. */
+  ddlValidation: DdlValidation | null;
+  loadDdlSources: () => Promise<void>;
+  loadDdlMedia: (sourceId: string) => Promise<void>;
+  validateDdl: (url: string) => Promise<DdlValidation | null>;
+  indexDdl: (url: string) => Promise<DdlSource | null>;
+  checkDdl: (id: string) => Promise<DdlSource | null>;
+  refreshDdl: (id: string, url: string) => Promise<DdlSource | null>;
+  deleteDdl: (id: string) => Promise<boolean>;
+
+  // --- Downloads (P4) ---
+  downloads: DownloadJob[];
+  downloadsLoading: boolean;
+  /** A download command is in flight. */
+  downloadBusy: boolean;
+  /** Default folder for new downloads; empty uses the backend's Downloads folder. */
+  downloadDir: string;
+  setDownloadDir: (dir: string) => void;
+  loadDownloads: () => Promise<void>;
+  /** Starts a download for one Cloud media id; exposed for episode and details rows. */
+  startDownload: (mediaId: number, targetDir?: string) => Promise<DownloadJob | null>;
+  cancelDownload: (id: string) => Promise<void>;
+  deleteDownload: (id: string) => Promise<void>;
+  clearDownloads: () => Promise<void>;
+  openDownload: (id: string) => Promise<void>;
 }
 
 const CloudContext = createContext<CloudStore | null>(null);
@@ -410,6 +584,15 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [prepare, setPrepare] = useState<ReadonlyMap<number, CloudPrepareState>>(NO_PREPARE);
   const [cacheInfo, setCacheInfo] = useState<CloudCacheInfo | null>(null);
   const [resumeChoice, setResumeChoice] = useState<CloudPlayChoice | null>(null);
+  const [ddlSources, setDdlSources] = useState<DdlSource[]>([]);
+  const [ddlMedia, setDdlMedia] = useState<Record<string, CloudMedia[]>>({});
+  const [ddlLoading, setDdlLoading] = useState(false);
+  const [ddlBusy, setDdlBusy] = useState(false);
+  const [ddlValidation, setDdlValidation] = useState<DdlValidation | null>(null);
+  const [downloads, setDownloads] = useState<DownloadJob[]>([]);
+  const [downloadsLoading, setDownloadsLoading] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadDir, setDownloadDirState] = useState(storedDownloadDir);
 
   const mounted = useRef(true);
   const settingsRef = useRef(settings);
@@ -436,6 +619,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const showGen = useRef(0);
   const mediaGen = useRef(0);
   const searchGen = useRef(0);
+  const ddlSourcesGen = useRef(0);
+  const ddlMediaGens = useRef<Map<string, number>>(new Map());
+  const downloadsGen = useRef(0);
+  const ddlBusyRef = useRef(false);
+  const downloadBusyRef = useRef(false);
   // The scan event and the scan commands share these, so no second scan starts.
   const scanRunningRef = useRef(false);
   const scanPendingRef = useRef(false);
@@ -1309,6 +1497,297 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const isPending = useCallback((id: number) => pendingIds.has(id), [pendingIds]);
 
+  // --- P4: direct links ---------------------------------------------------
+
+  /** Puts a fresh source into the list, replacing its old row in place. */
+  const applyDdlSource = useCallback((next: DdlSource) => {
+    if (!mounted.current) return;
+    setDdlSources((current) => {
+      const index = current.findIndex((source) => source.id === next.id);
+      if (index === -1) return [next, ...current];
+      const copy = current.slice();
+      copy[index] = next;
+      return copy;
+    });
+  }, []);
+
+  const loadDdlSources = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    const run = ++ddlSourcesGen.current;
+    if (mounted.current) setDdlLoading(true);
+    try {
+      const next = normalizeDdlSources(await api.cloud.ddlSources());
+      if (mounted.current && run === ddlSourcesGen.current) setDdlSources(next);
+    } catch (e) {
+      if (mounted.current && run === ddlSourcesGen.current) {
+        fail(errorMessage(e, "Could not load direct links."));
+      }
+    } finally {
+      if (mounted.current && run === ddlSourcesGen.current) setDdlLoading(false);
+    }
+  }, [available, fail]);
+
+  const loadDdlMedia = useCallback(
+    async (sourceId: string): Promise<void> => {
+      if (!available || !sourceId) return;
+      const gens = ddlMediaGens.current;
+      const run = (gens.get(sourceId) ?? 0) + 1;
+      gens.set(sourceId, run);
+      try {
+        const next = normalizeMediaList(await api.cloud.ddlMedia(sourceId));
+        if (mounted.current && gens.get(sourceId) === run) {
+          setDdlMedia((current) => ({ ...current, [sourceId]: next }));
+        }
+      } catch (e) {
+        if (mounted.current && gens.get(sourceId) === run) {
+          fail(errorMessage(e, "Could not load that archive's entries."));
+        }
+      }
+    },
+    [available, fail],
+  );
+
+  /** One DDL command at a time, so two clicks cannot race the same source. */
+  const runDdl = useCallback(
+    async <T,>(task: () => Promise<T>, failText: string): Promise<T | null> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return null;
+      }
+      if (ddlBusyRef.current) return null;
+      ddlBusyRef.current = true;
+      if (mounted.current) setDdlBusy(true);
+      try {
+        const result = await task();
+        if (mounted.current) setError(null);
+        return result;
+      } catch (e) {
+        fail(errorMessage(e, failText));
+        return null;
+      } finally {
+        ddlBusyRef.current = false;
+        if (mounted.current) setDdlBusy(false);
+      }
+    },
+    [available, fail],
+  );
+
+  const validateDdl = useCallback(
+    async (url: string): Promise<DdlValidation | null> => {
+      const link = url.trim();
+      if (!link) return null;
+      if (!/^https:\/\//i.test(link)) {
+        fail("Direct links must start with https://.");
+        return null;
+      }
+      const next = await runDdl(
+        async () => normalizeDdlValidation(await api.cloud.ddlValidate(link)),
+        "Could not validate that link.",
+      );
+      if (next && mounted.current) setDdlValidation(next);
+      return next;
+    },
+    [fail, runDdl],
+  );
+
+  const indexDdl = useCallback(
+    async (url: string): Promise<DdlSource | null> => {
+      const link = url.trim();
+      if (!link) return null;
+      const source = await runDdl(
+        async () => normalizeDdlSource(await api.cloud.ddlIndex(link)),
+        "Could not index that archive.",
+      );
+      if (!source) return null;
+      applyDdlSource(source);
+      if (mounted.current) setDdlValidation(null);
+      void loadDdlMedia(source.id);
+      return source;
+    },
+    [applyDdlSource, loadDdlMedia, runDdl],
+  );
+
+  const checkDdl = useCallback(
+    async (id: string): Promise<DdlSource | null> => {
+      const source = await runDdl(
+        async () => normalizeDdlSource(await api.cloud.ddlCheck(id)),
+        "Could not check that link.",
+      );
+      if (source) applyDdlSource(source);
+      return source;
+    },
+    [applyDdlSource, runDdl],
+  );
+
+  const refreshDdl = useCallback(
+    async (id: string, url: string): Promise<DdlSource | null> => {
+      const link = url.trim();
+      if (!link) return null;
+      const source = await runDdl(
+        async () => normalizeDdlSource(await api.cloud.ddlRefresh(id, link)),
+        "Could not refresh that link.",
+      );
+      if (!source) return null;
+      applyDdlSource(source);
+      // The old URL's entries may be gone; read them again under the new one.
+      if (mounted.current) {
+        setDdlMedia((current) => {
+          if (!(source.id in current)) return current;
+          const copy = { ...current };
+          delete copy[source.id];
+          return copy;
+        });
+      }
+      void loadDdlMedia(source.id);
+      return source;
+    },
+    [applyDdlSource, loadDdlMedia, runDdl],
+  );
+
+  const deleteDdl = useCallback(
+    async (id: string): Promise<boolean> => {
+      const done = await runDdl(async () => {
+        await api.cloud.ddlDelete(id);
+        return true;
+      }, "Could not delete that link.");
+      if (!done) return false;
+      if (mounted.current) {
+        setDdlSources((current) => current.filter((source) => source.id !== id));
+        setDdlMedia((current) => {
+          if (!(id in current)) return current;
+          const copy = { ...current };
+          delete copy[id];
+          return copy;
+        });
+      }
+      return true;
+    },
+    [runDdl],
+  );
+
+  // --- P4: downloads ------------------------------------------------------
+
+  const loadDownloads = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    const run = ++downloadsGen.current;
+    if (mounted.current) setDownloadsLoading(true);
+    try {
+      const next = normalizeDownloadJobs(await api.cloud.downloadsList());
+      if (mounted.current && run === downloadsGen.current) {
+        setDownloads(next.slice().sort(byRecentActivity));
+      }
+    } catch (e) {
+      if (mounted.current && run === downloadsGen.current) {
+        fail(errorMessage(e, "Could not load downloads."));
+      }
+    } finally {
+      if (mounted.current && run === downloadsGen.current) setDownloadsLoading(false);
+    }
+  }, [available, fail]);
+
+  /** One download command at a time; progress itself arrives on the event. */
+  const runDownload = useCallback(
+    async <T,>(task: () => Promise<T>, failText: string): Promise<T | null> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return null;
+      }
+      if (downloadBusyRef.current) return null;
+      downloadBusyRef.current = true;
+      if (mounted.current) setDownloadBusy(true);
+      try {
+        const result = await task();
+        if (mounted.current) setError(null);
+        return result;
+      } catch (e) {
+        fail(errorMessage(e, failText));
+        return null;
+      } finally {
+        downloadBusyRef.current = false;
+        if (mounted.current) setDownloadBusy(false);
+      }
+    },
+    [available, fail],
+  );
+
+  const setDownloadDir = useCallback((dir: string) => {
+    setDownloadDirState(dir);
+    try {
+      window.localStorage.setItem(DOWNLOAD_DIR_KEY, dir);
+    } catch {
+      // Persistence is a nicety; the session still uses the value.
+    }
+  }, []);
+
+  const startDownload = useCallback(
+    async (mediaId: number, targetDir?: string): Promise<DownloadJob | null> => {
+      if (!(mediaId > 0)) return null;
+      const folder = targetDir?.trim() || downloadDir.trim() || undefined;
+      const started = await runDownload(
+        async () => normalizeDownloadJob(await api.cloud.downloadStart(mediaId, folder)),
+        "Could not start that download.",
+      );
+      if (!started) return null;
+      if (mounted.current) {
+        setDownloads((current) => [
+          started,
+          ...current.filter((job) => job.id !== started.id),
+        ]);
+      }
+      return started;
+    },
+    [downloadDir, runDownload],
+  );
+
+  const cancelDownload = useCallback(
+    async (id: string): Promise<void> => {
+      const done = await runDownload(async () => {
+        await api.cloud.downloadCancel(id);
+        return true;
+      }, "Could not cancel that download.");
+      if (!done || !mounted.current) return;
+      setDownloads((current) =>
+        current.map((job) =>
+          job.id === id
+            ? { ...job, status: "cancelled", speedBytes: 0, updatedAt: Date.now() }
+            : job,
+        ),
+      );
+    },
+    [runDownload],
+  );
+
+  const deleteDownload = useCallback(
+    async (id: string): Promise<void> => {
+      const done = await runDownload(async () => {
+        await api.cloud.downloadDelete(id);
+        return true;
+      }, "Could not delete that download.");
+      if (!done || !mounted.current) return;
+      setDownloads((current) => current.filter((job) => job.id !== id));
+    },
+    [runDownload],
+  );
+
+  const clearDownloads = useCallback(async (): Promise<void> => {
+    const done = await runDownload(async () => {
+      await api.cloud.downloadClear();
+      return true;
+    }, "Could not clear the download history.");
+    if (!done || !mounted.current) return;
+    // Active transfers stay visible; only the finished history is cleared.
+    setDownloads((current) => current.filter((job) => isDownloadActive(job.status)));
+  }, [runDownload]);
+
+  const openDownload = useCallback(
+    async (id: string): Promise<void> => {
+      await runDownload(async () => {
+        await api.cloud.downloadOpen(id);
+      }, "Could not open that folder.");
+    },
+    [runDownload],
+  );
+
   // --- Boot, refresh and settings (P0) ------------------------------------
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -1364,11 +1843,13 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         setAccount(null);
         resetLibraryData();
       }
+      // Downloads do not need Drive auth, so they load even when it is off.
+      void loadDownloads();
       if (problems.length && run === loadingGen.current) setError(problems[0]);
     } finally {
       if (mounted.current && run === loadingGen.current) setLoading(false);
     }
-  }, [applyDrive, applySettings, available, loadLibraryData, resetLibraryData]);
+  }, [applyDrive, applySettings, available, loadDownloads, loadLibraryData, resetLibraryData]);
 
   const saveSettings = useCallback(
     (patch: CloudSettingsPatch): Promise<CloudSettings | null> => {
@@ -1413,6 +1894,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       showGen.current += 1;
       mediaGen.current += 1;
       searchGen.current += 1;
+      ddlSourcesGen.current += 1;
+      ddlMediaGens.current.clear();
+      downloadsGen.current += 1;
+      ddlBusyRef.current = false;
+      downloadBusyRef.current = false;
       connectingRef.current = false;
       for (const timer of prepareTimers.current.values()) window.clearTimeout(timer);
       prepareTimers.current.clear();
@@ -1481,6 +1967,51 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     };
   }, [applyPrepare, available]);
 
+  // Coalesced download progress. Same isTauri guard and dispose pattern.
+  useEffect(() => {
+    if (!available) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<unknown>("cloud:download", (event) => {
+      const patch = normalizeDownloadEvent(event.payload);
+      if (!patch || !mounted.current) return;
+      setDownloads((current) => {
+        let found = false;
+        const next = current.map((job) => {
+          if (job.id !== patch.id) return job;
+          found = true;
+          return {
+            ...job,
+            status: patch.status,
+            receivedBytes: patch.received > 0 ? patch.received : job.receivedBytes,
+            totalBytes: patch.total > 0 ? patch.total : job.totalBytes,
+            speedBytes: isDownloadActive(patch.status) ? patch.speed : 0,
+            updatedAt: Date.now(),
+          };
+        });
+        return found ? next : current;
+      });
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // No event bridge: the list command still reports the job state.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [available]);
+
+  // Direct links are Drive-independent, but they load with the Drive boot when
+  // one is connected; their view also loads them on mount.
+  useEffect(() => {
+    if (!available || !drive.connected) return;
+    void loadDdlSources();
+  }, [available, drive.connected, loadDdlSources]);
+
   const value = useMemo<CloudStore>(
     () => ({
       available,
@@ -1544,6 +2075,29 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       loadCacheInfo,
       clearCache,
       cleanupCache,
+      ddlSources,
+      ddlMedia,
+      ddlLoading,
+      ddlBusy,
+      ddlValidation,
+      loadDdlSources,
+      loadDdlMedia,
+      validateDdl,
+      indexDdl,
+      checkDdl,
+      refreshDdl,
+      deleteDdl,
+      downloads,
+      downloadsLoading,
+      downloadBusy,
+      downloadDir,
+      setDownloadDir,
+      loadDownloads,
+      startDownload,
+      cancelDownload,
+      deleteDownload,
+      clearDownloads,
+      openDownload,
     }),
     [
       available,
@@ -1607,6 +2161,29 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       loadCacheInfo,
       clearCache,
       cleanupCache,
+      ddlSources,
+      ddlMedia,
+      ddlLoading,
+      ddlBusy,
+      ddlValidation,
+      loadDdlSources,
+      loadDdlMedia,
+      validateDdl,
+      indexDdl,
+      checkDdl,
+      refreshDdl,
+      deleteDdl,
+      downloads,
+      downloadsLoading,
+      downloadBusy,
+      downloadDir,
+      setDownloadDir,
+      loadDownloads,
+      startDownload,
+      cancelDownload,
+      deleteDownload,
+      clearDownloads,
+      openDownload,
     ],
   );
 

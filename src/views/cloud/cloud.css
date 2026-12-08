@@ -1861,3 +1861,428 @@
     transition: none;
   }
 }
+
+/* --- Direct links -------------------------------------------------------- */
+
+.cloud-ddl,
+.cloud-dl {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cloud-ddl-add {
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.cloud-ddl-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cloud-ddl-form .field {
+  flex: 1 1 320px;
+}
+
+.cloud-ddl-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cloud-ddl-validation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-ddl-validation svg {
+  flex: 0 0 auto;
+  color: var(--faint);
+}
+
+.cloud-ddl-validation.is-ok svg {
+  color: var(--good);
+}
+
+.cloud-ddl-validation.is-bad {
+  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
+}
+
+.cloud-ddl-validation.is-bad svg {
+  color: var(--danger);
+}
+
+.cloud-ddl-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cloud-ddl-source {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.cloud-ddl-source-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cloud-ddl-source-title svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.cloud-ddl-source-title h2 {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-ddl-source-url {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-ddl-source-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-ddl-source-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.cloud-ddl-refresh {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.cloud-ddl-refresh .field {
+  flex: 1 1 280px;
+}
+
+.cloud-ddl-refresh-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cloud-ddl-entries {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.cloud-ddl-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  text-align: left;
+  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
+}
+
+.cloud-ddl-entry:hover {
+  border-color: var(--line-strong);
+  background: var(--glass-fill-soft);
+}
+
+.cloud-ddl-entry-art {
+  display: grid;
+  place-items: center;
+  flex: 0 0 56px;
+  width: 56px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--faint);
+}
+
+.cloud-ddl-entry-art > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cloud-ddl-entry-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cloud-ddl-entry-title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-ddl-entry-meta {
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-ddl-entries-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.cloud-ddl-entries-note .spinner {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+}
+
+/* --- Downloads ----------------------------------------------------------- */
+
+.cloud-dl-dir-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cloud-dl-dir {
+  flex: 1 1 320px;
+  max-width: 460px;
+}
+
+.cloud-dl-dir-note {
+  flex: 1 1 240px;
+  max-width: 46ch;
+  padding-bottom: 8px;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.cloud-dl-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cloud-dl-summary {
+  color: var(--faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-dl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-dl-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cloud-dl-group-head span {
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-dl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-dl-job {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.cloud-dl-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-dl-title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-dl-title {
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-dl-file {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-dl-status {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cloud-dl-status.is-completed {
+  color: var(--good);
+}
+
+.cloud-dl-status.is-failed {
+  color: var(--danger);
+}
+
+.cloud-dl-status.is-downloading,
+.cloud-dl-status.is-preparing {
+  color: var(--text);
+}
+
+.cloud-dl-meterline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.cloud-dl-meterline .cloud-meter {
+  flex: 1 1 auto;
+  max-width: 420px;
+}
+
+.cloud-dl-percent {
+  flex: 0 0 auto;
+  min-width: 34px;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.cloud-dl-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-dl-stats span + span::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--faint);
+}
+
+.cloud-dl-error {
+  margin-top: 6px;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cloud-dl-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+@media (max-width: 720px) {
+  .cloud-ddl-form .field {
+    flex-basis: 100%;
+  }
+
+  .cloud-dl-job {
+    padding: 10px 12px;
+  }
+
+  .cloud-dl-actions {
+    width: 100%;
+  }
+}
+

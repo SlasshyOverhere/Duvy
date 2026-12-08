@@ -239,3 +239,149 @@ export function cloudMediaSubtitle(media: CloudMedia): string {
   const code = cloudEpisodeCode(media);
   return [media.year, code || cloudMediaKind(media)].filter(Boolean).join(" · ");
 }
+
+/** Bytes in binary units, the one formatter every Cloud screen shares. */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+// --- P4: direct links ------------------------------------------------------
+
+/** What a URL probe found: reachability, size and range support. */
+export interface DdlValidation {
+  url: string;
+  /** HTTP status of the probe; 0 when the backend did not report one. */
+  status: number;
+  size: number;
+  acceptsRanges: boolean;
+}
+
+export const EMPTY_DDL_VALIDATION: DdlValidation = {
+  url: "",
+  status: 0,
+  size: 0,
+  acceptsRanges: false,
+};
+
+/** One indexed direct-link archive. Entries are ordinary CloudMedia rows. */
+export interface DdlSource {
+  id: string;
+  url: string;
+  filename: string;
+  fileSize: number;
+  archiveFormat: string;
+  entryCount: number;
+  videoCount: number;
+  /** Epoch milliseconds, or null when the backend sent nothing usable. */
+  createdAt: number | null;
+  lastVerifiedAt: number | null;
+  isExpired: boolean;
+}
+
+// --- P4: downloads ---------------------------------------------------------
+
+export type DownloadStatus =
+  | "queued"
+  | "preparing"
+  | "downloading"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** One persistent download job, as the backend stores it. */
+export interface DownloadJob {
+  id: string;
+  mediaId: number | null;
+  title: string;
+  fileName: string;
+  targetPath: string;
+  status: DownloadStatus;
+  receivedBytes: number;
+  totalBytes: number;
+  /** Current transfer rate; 0 when the job is not moving. */
+  speedBytes: number;
+  error: string | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+}
+
+/** The coalesced `cloud:download` event payload. */
+export interface DownloadEvent {
+  id: string;
+  status: DownloadStatus;
+  received: number;
+  total: number;
+  speed: number;
+}
+
+export const DOWNLOAD_STATUS_LABELS: Record<DownloadStatus, string> = {
+  queued: "Queued",
+  preparing: "Preparing",
+  downloading: "Downloading",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+export function downloadStatusLabel(status: DownloadStatus): string {
+  return DOWNLOAD_STATUS_LABELS[status] ?? "Queued";
+}
+
+const ACTIVE_DOWNLOAD_STATUSES: ReadonlySet<DownloadStatus> = new Set([
+  "queued",
+  "preparing",
+  "downloading",
+]);
+
+export function isDownloadActive(status: DownloadStatus): boolean {
+  return ACTIVE_DOWNLOAD_STATUSES.has(status);
+}
+
+export function isDownloadFinished(status: DownloadStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/** 0-100 for a download's meter, or null when the total is unknown. */
+export function downloadPercent(
+  job: Pick<DownloadJob, "receivedBytes" | "totalBytes">,
+): number | null {
+  if (!(job.totalBytes > 0)) return null;
+  const received = Math.max(0, Math.min(job.receivedBytes, job.totalBytes));
+  return Math.min(100, Math.round((received / job.totalBytes) * 100));
+}
+
+/** Seconds still to go at the current speed, or null when it cannot be known. */
+export function downloadEtaSeconds(
+  job: Pick<DownloadJob, "receivedBytes" | "totalBytes" | "speedBytes" | "status">,
+): number | null {
+  if (job.status !== "downloading" || !(job.speedBytes > 0) || !(job.totalBytes > 0)) {
+    return null;
+  }
+  const remaining = job.totalBytes - job.receivedBytes;
+  if (!(remaining > 0)) return null;
+  return Math.ceil(remaining / job.speedBytes);
+}
+
+/** True when a probe reached the archive and it can be read by byte ranges. */
+export function ddlValidationOk(validation: DdlValidation | null): boolean {
+  return Boolean(
+    validation &&
+      validation.acceptsRanges &&
+      validation.status >= 200 &&
+      validation.status < 400,
+  );
+}
+
+/** The format a source card shows, e.g. "ZIP". */
+export function ddlFormatLabel(source: Pick<DdlSource, "archiveFormat">): string {
+  const format = source.archiveFormat.trim();
+  return format ? format.toUpperCase() : "ARCHIVE";
+}
