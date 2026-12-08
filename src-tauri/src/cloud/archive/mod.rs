@@ -7,6 +7,9 @@
 //! in-memory test fixtures.
 
 pub(crate) mod entry;
+pub(crate) mod rar;
+pub(crate) mod sevenz;
+pub(crate) mod tar;
 pub(crate) mod zip;
 
 use crate::AppState;
@@ -19,8 +22,17 @@ use std::pin::Pin;
 pub(crate) const MAX_TAIL_BYTES: u64 = 128 * 1024;
 /// One local file header is 30 bytes plus its name and extra field.
 pub(crate) const LOCAL_HEADER_BYTES: u64 = 4096;
+/// A format that cannot expose independent entries: it must be extracted.
+pub(crate) const METHOD_EXTRACT_ONLY: u16 = 0xFFFF;
 
 const ZIP_MIME: &[&str] = &["application/zip", "application/x-zip-compressed"];
+const RAR_MIME: &[&str] = &[
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/x-rar",
+];
+const SEVENZ_MIME: &[&str] = &["application/x-7z-compressed"];
+const GZIP_MIME: &[&str] = &["application/gzip", "application/x-gzip"];
 
 /// The command result for `cloud_archive_index`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +133,77 @@ pub(crate) async fn analyze_zip(
         file_id: &file.id,
     };
     analyze_with(&file.id, &file.name, file_size, &reader).await
+}
+
+/// The archive format a Drive file carries, from its name then its MIME type.
+pub(crate) fn archive_format_of(file: &drive::DriveFile) -> Option<&'static str> {
+    let name = file.name.to_ascii_lowercase();
+    let mime = file.mime_type.as_str();
+    if is_zip_file(file) {
+        return Some("zip");
+    }
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return Some("tar.gz");
+    }
+    if name.ends_with(".tar") {
+        return Some("tar");
+    }
+    if name.ends_with(".rar") || RAR_MIME.contains(&mime) {
+        return Some("rar");
+    }
+    if name.ends_with(".7z") || SEVENZ_MIME.contains(&mime) {
+        return Some("7z");
+    }
+    if GZIP_MIME.contains(&mime) {
+        return Some("tar.gz");
+    }
+    None
+}
+
+pub(crate) fn is_archive_file(file: &drive::DriveFile) -> bool {
+    archive_format_of(file).is_some()
+}
+
+/// Analyzes a Drive archive with the module that owns its format.
+pub(crate) async fn analyze_archive(
+    state: &AppState,
+    file: &drive::DriveFile,
+) -> Result<ArchiveAnalysis, String> {
+    let reader = DriveReader {
+        state,
+        file_id: &file.id,
+    };
+    match archive_format_of(file) {
+        Some("zip") => analyze_zip(state, file).await,
+        Some("rar") => rar::analyze(&reader, file, None).await,
+        Some("tar") | Some("tar.gz") => tar::analyze(&reader, file).await,
+        Some("7z") => sevenz::analyze(&reader, file, None).await,
+        Some(other) => Err(format!("{other} archives are not supported yet.")),
+        None => Err("That file is not an archive Duvy can read.".into()),
+    }
+}
+
+/// Extracts one entry of an extract-only archive (`METHOD_EXTRACT_ONLY`).
+pub(crate) async fn extract_only_entry(
+    state: &AppState,
+    archive_id: &str,
+    format: &str,
+    entry: &IndexedEntry,
+    password: Option<&str>,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<(), String> {
+    let reader = DriveReader {
+        state,
+        file_id: archive_id,
+    };
+    match format {
+        "rar" => rar::extract_entry(&reader, entry, password, out).await,
+        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, out).await,
+        "7z" => sevenz::extract_entry(&reader, entry, password, out).await,
+        other => Err(format!(
+            "Extracting from {other} archives is not supported here."
+        )),
+    }
 }
 
 /// The whole remote analysis, independent of where the bytes come from.

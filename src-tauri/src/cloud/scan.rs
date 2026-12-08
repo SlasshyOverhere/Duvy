@@ -361,7 +361,7 @@ async fn scan_folder(
         match classify(&entry.file) {
             FileKind::Archive => {
                 archive_ids.insert(entry.file.id.clone());
-                if archive::is_zip_file(&entry.file) {
+                if archive::is_archive_file(&entry.file) {
                     if let Err(error) =
                         index_archive(app, state, &entry.file, Some(folder.folder_id.clone()), &mut report)
                             .await
@@ -774,7 +774,7 @@ async fn index_archive(
     } else {
         file.clone()
     };
-    let analysis = archive::analyze_zip(state, &file).await?;
+    let analysis = archive::analyze_archive(state, &file).await?;
     let archive::ArchiveAnalysis {
         record,
         entries,
@@ -1118,7 +1118,7 @@ async fn sync_changes(
                 };
                 report.scanned += 1;
                 if kind == FileKind::Archive {
-                    if archive::is_zip_file(&file) {
+                    if archive::is_archive_file(&file) {
                         if let Err(error) =
                             index_archive(app, state, &file, Some(root), &mut report).await
                         {

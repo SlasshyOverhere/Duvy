@@ -4,7 +4,7 @@
 //! Cloud sessions write only `cloud_media`'s resume/watch fields. Duvy's
 //! `progress` and `watched` tables are never touched from here.
 
-use super::{archive, cache, drive, library, proxy, settings};
+use super::{archive, cache, drive, library, parse, proxy, settings};
 use crate::{player, AppState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,7 @@ fn local_file_path(conn: &Connection, id: i64) -> Result<Option<String>, String>
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ArchiveEntryRow {
     archive_id: String,
+    archive_format: String,
     entry_path: String,
     data_start: u64,
     compressed_size: u64,
@@ -117,7 +118,8 @@ fn positive(value: Option<i64>, what: &str) -> Result<u64, String> {
 fn archive_entry(conn: &Connection, id: i64) -> Result<Option<ArchiveEntryRow>, String> {
     let row = conn
         .query_row(
-            "SELECT COALESCE(parent_zip_id, cloud_file_id), zip_entry_path,
+            "SELECT COALESCE(parent_zip_id, cloud_file_id), COALESCE(archive_format, 'zip'),
+                    zip_entry_path,
                     zip_data_start_offset, zip_compressed_size, zip_uncompressed_size,
                     zip_crc32, zip_compression_method
              FROM cloud_media WHERE id = ?1",
@@ -126,17 +128,18 @@ fn archive_entry(conn: &Connection, id: i64) -> Result<Option<ArchiveEntryRow>, 
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, Option<i64>>(5)?,
                     row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    let Some((archive_id, entry_path, data_start, compressed, uncompressed, crc, method)) = row
+    let Some((archive_id, archive_format, entry_path, data_start, compressed, uncompressed, crc, method)) = row
     else {
         return Ok(None);
     };
@@ -147,6 +150,7 @@ fn archive_entry(conn: &Connection, id: i64) -> Result<Option<ArchiveEntryRow>, 
         archive_id.ok_or("That archive entry is no longer attached to an archive.")?;
     Ok(Some(ArchiveEntryRow {
         archive_id,
+        archive_format: archive_format.unwrap_or_else(|| "zip".to_string()),
         entry_path,
         data_start: positive(data_start, "data offset")?,
         compressed_size: positive(compressed, "compressed size")?,
@@ -231,6 +235,12 @@ async fn resolve_archive(
             let path = prepare_deflate(app, state, id, entry).await?;
             let path = path.to_string_lossy().to_string();
             // The extension comes from the entry name, so mpv accepts it.
+            player::validate_media_url(&path)?;
+            Ok(path)
+        }
+        archive::METHOD_EXTRACT_ONLY => {
+            let path = prepare_extract_only(app, state, id, entry).await?;
+            let path = path.to_string_lossy().to_string();
             player::validate_media_url(&path)?;
             Ok(path)
         }
@@ -354,6 +364,83 @@ async fn download_and_extract(
     if prepare.is_cancelled() {
         emit_prepare(app, id, "cancelled", total, total);
         return Err("Playback preparation was cancelled.".into());
+    }
+    emit_prepare(app, id, "ready", total, total);
+    prepare.finalize(entry.uncompressed_size)
+}
+
+/// Returns a verified cached file for an extract-only entry (solid RAR, 7z,
+/// TAR.GZ), materialized by the format module that owns the archive.
+async fn prepare_extract_only(
+    app: &AppHandle,
+    state: &AppState,
+    id: i64,
+    entry: &ArchiveEntryRow,
+) -> Result<PathBuf, String> {
+    let config = cache::CacheConfig::from_settings(&settings::load(state)?);
+    let key = cache::CacheKey::new(
+        &entry.archive_id,
+        &entry.entry_path,
+        entry.crc32,
+        entry.uncompressed_size,
+        &archive::entry_extension(&entry.entry_path),
+    );
+    if let Some(path) = state.cloud.cache.inspect(&config, &key) {
+        state.cloud.cache.pin(&path);
+        return Ok(path);
+    }
+    let prepare = state.cloud.cache.begin(&config, &key)?;
+    let total = entry.uncompressed_size;
+
+    let parsed = parse::parse_file_name(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {
+        kind: parse::MediaKind::Movie,
+        title: entry.entry_path.clone(),
+        year: None,
+        season: None,
+        episode: None,
+        episode_end: None,
+    });
+    let indexed = archive::IndexedEntry {
+        name: entry
+            .entry_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.entry_path)
+            .to_string(),
+        path: entry.entry_path.clone(),
+        parsed,
+        compression_method: archive::METHOD_EXTRACT_ONLY,
+        local_header_offset: 0,
+        data_start_offset: 0,
+        compressed_size: entry.compressed_size,
+        uncompressed_size: entry.uncompressed_size,
+        crc32: entry.crc32,
+    };
+
+    emit_prepare(app, id, "extracting", 0, total);
+    {
+        let output = std::fs::File::create(prepare.part_path())
+            .map_err(|error| format!("Could not open the Cloud cache file: {error}"))?;
+        let mut writer = std::io::BufWriter::new(output);
+        archive::extract_only_entry(
+            state,
+            &entry.archive_id,
+            &entry.archive_format,
+            &indexed,
+            None,
+            &mut writer,
+        )
+        .await?;
+        writer
+            .flush()
+            .map_err(|error| format!("Could not write the extracted entry: {error}"))?;
+    }
+    if prepare.is_cancelled() {
+        emit_prepare(app, id, "cancelled", total, total);
+        return Err("Playback preparation was cancelled.".into());
+    }
+    if let Err(error) = state.cloud.cache.enforce(&config) {
+        eprintln!("[cloud cache] could not enforce the cache policy: {error}");
     }
     emit_prepare(app, id, "ready", total, total);
     prepare.finalize(entry.uncompressed_size)
