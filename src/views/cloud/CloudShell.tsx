@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuItemIcon,
+  MenuSeparator,
+  MenuTrigger,
+} from "@ui-sdk/react/menu";
 import { Tabs, TabsIndicator, TabsList, TabsTab, TabsTabIcon } from "@ui-sdk/react/tabs";
 import { Button, Icon, type IconName } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
+import { useApp } from "../../lib/store";
 import type { CloudSection } from "../../lib/cloud/types";
 import { CloudDirectLinks } from "./CloudDirectLinks";
 import { CloudDetails } from "./CloudDetails";
@@ -84,6 +93,7 @@ export function CloudShell({
     folders,
     scanAll,
     cancelScan,
+    disconnect,
     showId,
     mediaId,
     closeShow,
@@ -123,6 +133,17 @@ export function CloudShell({
   };
 
   const current = SECTIONS.find((item) => item.id === active) ?? SECTIONS[0];
+  const { confirm } = useApp();
+
+  const disconnectDrive = async () => {
+    const ok = await confirm({
+      title: "Disconnect Google Drive?",
+      body: "Cloud stops scanning and streaming your Drive until you connect again. Indexed media stays on this machine.",
+      confirmLabel: "Disconnect",
+      danger: true,
+    });
+    if (ok) await disconnect();
+  };
 
   return (
     <div className="cloud">
@@ -145,12 +166,47 @@ export function CloudShell({
               </div>
               {drive.connected ? (
                 <div className="cloud-acct-chip">
-                  <span className="cloud-acct-email" title={acctEmail}>
-                    <span className="cloud-avatar" aria-hidden="true">
-                      {acctInitial}
-                    </span>
-                    <span className="cloud-acct-email-text">{acctEmail}</span>
-                  </span>
+                  <Menu
+                    onAction={(value) => {
+                      if (value === "manage") select("settings");
+                      if (value === "disconnect") void disconnectDrive();
+                    }}
+                  >
+                    <MenuTrigger className="cloud-acct-trigger" aria-label="Google Drive account">
+                      <span className="cloud-avatar" aria-hidden="true">
+                        {acctInitial}
+                      </span>
+                      <span className="cloud-acct-email-text">{acctEmail}</span>
+                      <span className="cloud-acct-chev" aria-hidden="true">
+                        <Icon name="chevron" size={13} />
+                      </span>
+                    </MenuTrigger>
+                    <MenuContent className="cloud-acct-menu" align="end" sideOffset={8}>
+                      <div className="cloud-acct-menu-head">
+                        <p className="cloud-acct-menu-email">{acctEmail}</p>
+                        {account && account.storageTotal > 0 ? (
+                          <p className="cloud-acct-menu-sub">
+                            {formatBytes(account.storageUsed)} of{" "}
+                            {formatBytes(account.storageTotal)} used
+                          </p>
+                        ) : null}
+                      </div>
+                      <MenuSeparator className="cloud-acct-menu-sep" />
+                      <MenuItem value="manage" className="cloud-acct-menu-item">
+                        <MenuItemIcon>
+                          <Icon name="settings" size={14} />
+                        </MenuItemIcon>
+                        Manage folders &amp; settings
+                      </MenuItem>
+                      <MenuSeparator className="cloud-acct-menu-sep" />
+                      <MenuItem value="disconnect" destructive className="cloud-acct-menu-item">
+                        <MenuItemIcon>
+                          <Icon name="x" size={14} />
+                        </MenuItemIcon>
+                        Disconnect Drive
+                      </MenuItem>
+                    </MenuContent>
+                  </Menu>
                   <Button
                     variant="primary"
                     icon="refresh"
