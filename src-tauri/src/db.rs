@@ -235,7 +235,18 @@ CREATE TABLE IF NOT EXISTS cloud_download_jobs (
 );
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+const V6: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);

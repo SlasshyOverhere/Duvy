@@ -2420,6 +2420,95 @@
   color: var(--muted);
 }
 
+.cloud-pill-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: var(--pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-pill[data-selected] .cloud-pill-count {
+  background: rgba(0, 0, 0, 0.22);
+  color: inherit;
+}
+
+.cloud-notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.cloud-notif-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cloud-notif {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.cloud-notif.is-unread {
+  border-color: var(--line-strong);
+}
+
+.cloud-notif-icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--good);
+}
+
+.cloud-notif-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-notif-title {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.cloud-notif-body {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.cloud-notif-time {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cloud-notif-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 .cloud-collection-filter {
   display: flex;
   align-items: center;

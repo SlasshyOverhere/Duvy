@@ -22,6 +22,7 @@ import {
   type CloudDriveFolder,
   type CloudDriveStatus,
   type CloudFolder,
+  type CloudNotification,
   type CloudLibraryFilter,
   type CloudMedia,
   type CloudPrepareState,
@@ -183,6 +184,25 @@ function normalizeFolder(value: unknown): CloudFolder | null {
     autoScan: readBoolean(raw.autoScan, true),
     lastScanned: readTimestamp(raw.lastScanned),
   };
+}
+
+function normalizeNotifications(value: unknown): CloudNotification[] {
+  if (!Array.isArray(value)) return [];
+  const out: CloudNotification[] = [];
+  for (const entry of value) {
+    const raw = row(entry);
+    const id = readId(raw.id);
+    if (!id) continue;
+    out.push({
+      id,
+      kind: readString(raw.kind).trim() || "scan",
+      title: readString(raw.title).trim() || "Cloud",
+      body: readString(raw.body).trim(),
+      isRead: readBoolean(raw.isRead, false),
+      createdAt: readNumber(raw.createdAt, 0),
+    });
+  }
+  return out;
 }
 
 function normalizeFolders(value: unknown): CloudFolder[] {
@@ -479,6 +499,11 @@ export interface CloudStore {
 
   // --- P1 library surface ---
   folders: CloudFolder[];
+  /** Background scan events, newest first. */
+  notifications: CloudNotification[];
+  unreadNotifications: number;
+  loadNotifications: () => Promise<void>;
+  markNotificationsRead: () => Promise<void>;
   /** Whether the tracked-folder list has loaded at least once. */
   foldersLoaded: boolean;
   /** Every folder in the account, for the picker; empty until loaded. */
@@ -602,7 +627,7 @@ export function useCloud(): CloudStore {
 
 export function CloudProvider({ children }: { children: ReactNode }) {
   const available = isTauri();
-  const { navigate, playRequest } = useApp();
+  const { navigate, playRequest, notify } = useApp();
   const [settings, setSettings] = useState<CloudSettings>(DEFAULT_CLOUD_SETTINGS);
   const [drive, setDrive] = useState<CloudDriveStatus>(DISCONNECTED);
   const [account, setAccount] = useState<CloudDriveAccount | null>(null);
@@ -612,6 +637,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const [folders, setFolders] = useState<CloudFolder[]>([]);
   const [foldersLoaded, setFoldersLoaded] = useState(false);
+  const [notifications, setNotifications] = useState<CloudNotification[]>([]);
   const [driveFolders, setDriveFolders] = useState<CloudDriveFolder[]>([]);
   const [driveFoldersLoading, setDriveFoldersLoading] = useState(false);
   const [library, setLibrary] = useState<CloudMedia[]>([]);
@@ -807,6 +833,26 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     }
   }, [available, fail]);
 
+  const loadNotifications = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    try {
+      const next = normalizeNotifications(await api.cloud.notifications());
+      if (mounted.current) setNotifications(next);
+    } catch {
+      // Advisory: the list refreshes again after the next scan.
+    }
+  }, [available]);
+
+  const markNotificationsRead = useCallback(async (): Promise<void> => {
+    if (!available) return;
+    try {
+      await api.cloud.markNotificationsRead();
+      await loadNotifications();
+    } catch (e) {
+      fail(errorMessage(e, "Could not mark notifications as read."));
+    }
+  }, [available, fail, loadNotifications]);
+
   const loadDriveFolders = useCallback(async (): Promise<void> => {
     if (!available) {
       fail(DESKTOP_ONLY);
@@ -937,8 +983,13 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const loadLibraryData = useCallback(async (): Promise<void> => {
     if (!available) return;
-    await Promise.allSettled([refreshLibrary(), loadFolders(), loadScanStatus()]);
-  }, [available, loadFolders, loadScanStatus, refreshLibrary]);
+    await Promise.allSettled([
+      refreshLibrary(),
+      loadFolders(),
+      loadScanStatus(),
+      loadNotifications(),
+    ]);
+  }, [available, loadFolders, loadNotifications, loadScanStatus, refreshLibrary]);
 
   const resetLibraryData = useCallback(() => {
     folderGen.current += 1;
@@ -956,6 +1007,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     wholeDriveTriedRef.current = false;
     setFolders([]);
     setFoldersLoaded(false);
+    setNotifications([]);
     setDriveFolders([]);
     setLibrary([]);
     setStats(EMPTY_CLOUD_STATS);
@@ -2046,7 +2098,15 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       applyScanStatus(next);
       if (wasRunning && !next.running && driveRef.current.connected) {
         // A finished scan changed rows and the folders' last-scanned stamps.
-        void Promise.allSettled([refreshLibrary(), loadFolders()]);
+        void Promise.allSettled([refreshLibrary(), loadFolders(), loadNotifications()]);
+        if (next.indexed > 0) {
+          notify(
+            `Indexed ${next.indexed.toLocaleString()} new item${next.indexed === 1 ? "" : "s"} from Google Drive`,
+            "success",
+          );
+        } else if (next.failed > 0) {
+          notify(`${next.failed.toLocaleString()} Drive items couldn't be indexed`, "error");
+        }
       }
     })
       .then((stop) => {
@@ -2060,7 +2120,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unlisten?.();
     };
-  }, [applyScanStatus, available, loadFolders, refreshLibrary]);
+  }, [applyScanStatus, available, loadFolders, loadNotifications, notify, refreshLibrary]);
 
   // Live archive preparation. Same guard and dispose pattern as the scan feed.
   useEffect(() => {
@@ -2129,6 +2189,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     void loadDdlSources();
   }, [available, drive.connected, loadDdlSources]);
 
+  const unreadNotifications = notifications.reduce(
+    (count, note) => (note.isRead ? count : count + 1),
+    0,
+  );
+
   const value = useMemo<CloudStore>(
     () => ({
       available,
@@ -2147,6 +2212,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       refresh,
       folders,
       foldersLoaded,
+      notifications,
+      unreadNotifications,
+      loadNotifications,
+      markNotificationsRead,
       driveFolders,
       driveFoldersLoading,
       loadDriveFolders,
@@ -2238,6 +2307,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       refresh,
       folders,
       foldersLoaded,
+      notifications,
+      unreadNotifications,
+      loadNotifications,
+      markNotificationsRead,
       driveFolders,
       driveFoldersLoading,
       loadDriveFolders,

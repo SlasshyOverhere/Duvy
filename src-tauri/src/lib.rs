@@ -867,6 +867,8 @@ pub fn run() {
             cloud::settings::cloud_settings_get,
             cloud::settings::cloud_settings_set,
             cloud::library::cloud_folders,
+            cloud::library::cloud_notifications,
+            cloud::library::cloud_notifications_mark_read,
             cloud::library::cloud_drive_folders,
             cloud::library::cloud_add_folder,
             cloud::library::cloud_remove_folder,

@@ -8,6 +8,7 @@ import type {
   CloudDriveStatus,
   CloudDriveFolder,
   CloudFolder,
+  CloudNotification,
   CloudLibraryFilter,
   CloudMedia,
   CloudResume,
@@ -601,6 +602,8 @@ export const api = {
 
     // --- Folders and scanning (P1) ---
     folders: () => call<CloudFolder[]>("cloud_folders"),
+    notifications: () => call<CloudNotification[]>("cloud_notifications"),
+    markNotificationsRead: () => call<number>("cloud_notifications_mark_read"),
     /** Every folder in the connected Drive account, for the picker. */
     driveFolders: () => call<CloudDriveFolder[]>("cloud_drive_folders"),
     /** `input` is a Drive folder URL or a bare folder id. */

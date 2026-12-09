@@ -1473,8 +1473,30 @@ pub(crate) async fn background_poll(app: AppHandle) {
                 Ok(reports) => {
                     last_error = None;
                     let indexed: i64 = reports.iter().map(|report| report.indexed).sum();
+                    let failed: i64 = reports.iter().map(|report| report.failed).sum();
                     if indexed > 0 {
                         eprintln!("[cloud bg] indexed {indexed} new items");
+                    }
+                    if indexed > 0 || failed > 0 {
+                        let (kind, title, body) = if indexed > 0 {
+                            (
+                                "scan",
+                                "New media indexed",
+                                format!("Indexed {indexed} new items from Google Drive"),
+                            )
+                        } else {
+                            (
+                                "scan_failed",
+                                "Some files couldn't be indexed",
+                                format!("{failed} Drive items failed to index"),
+                            )
+                        };
+                        {
+                            let conn = state.db.conn();
+                            let _ = library::add_notification(&conn, kind, title, &body);
+                        }
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = app.notification().builder().title(title).body(&body).show();
                     }
                 }
                 Err(error) => {

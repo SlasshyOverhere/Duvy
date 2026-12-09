@@ -383,6 +383,51 @@ export function CloudSettings() {
       </Group>
 
       <Group
+        title="Notifications"
+        hint="Background events from the Drive poll: new media indexed and anything that failed. Native notifications also appear while Duvy is in the background."
+      >
+        {cloud.notifications.length === 0 ? (
+          <p className="cloud-hint">
+            Nothing yet. When background indexing finds new media, it shows up here.
+          </p>
+        ) : (
+          <>
+            <div className="cloud-notif-head">
+              <p className="cloud-hint">
+                {cloud.unreadNotifications > 0
+                  ? `${cloud.unreadNotifications} unread`
+                  : "All caught up"}
+              </p>
+              {cloud.unreadNotifications > 0 ? (
+                <Button variant="text" onClick={() => void cloud.markNotificationsRead()}>
+                  Mark all read
+                </Button>
+              ) : null}
+            </div>
+            <ul className="cloud-notif-list">
+              {cloud.notifications.slice(0, 20).map((note) => (
+                <li key={note.id} className={`cloud-notif${note.isRead ? "" : " is-unread"}`}>
+                  <Icon
+                    name={note.kind === "scan_failed" ? "alert" : "check"}
+                    size={15}
+                    className="cloud-notif-icon"
+                  />
+                  <div className="cloud-notif-copy">
+                    <p className="cloud-notif-title">{note.title}</p>
+                    <p className="cloud-notif-body">{note.body}</p>
+                  </div>
+                  <span className="cloud-notif-time">
+                    {new Date(note.createdAt).toLocaleString()}
+                  </span>
+                  {!note.isRead ? <span className="cloud-notif-dot" aria-label="Unread" /> : null}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </Group>
+
+      <Group
         title="Drive folders"
         hint="By default Cloud scans your whole Drive. Track specific folders below instead, or as well. Folder changes apply immediately, separate from the saved settings below."
       >

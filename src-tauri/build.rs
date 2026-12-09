@@ -81,6 +81,8 @@ const COMMANDS: &[&str] = &[
     "cloud_settings_get",
     "cloud_settings_set",
     "cloud_folders",
+    "cloud_notifications",
+    "cloud_notifications_mark_read",
     "cloud_drive_folders",
     "cloud_add_folder",
     "cloud_remove_folder",

@@ -25,6 +25,74 @@ pub struct CloudFolder {
     pub last_scanned: Option<i64>,
 }
 
+/// One background event worth remembering (scan finished, failures).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudNotification {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub is_read: bool,
+    pub created_at: i64,
+}
+
+const NOTIFICATION_LIMIT: i64 = 100;
+
+/// Records a background event and prunes the list to the newest 100.
+pub(crate) fn add_notification(
+    conn: &Connection,
+    kind: &str,
+    title: &str,
+    body: &str,
+) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO cloud_notifications (kind, title, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![kind, title, body, crate::db::now()],
+    )
+    .map_err(|error| error.to_string())?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "DELETE FROM cloud_notifications WHERE id NOT IN
+           (SELECT id FROM cloud_notifications ORDER BY id DESC LIMIT ?1)",
+        params![NOTIFICATION_LIMIT],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+pub(crate) fn list_notifications(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<CloudNotification>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, title, body, is_read, created_at FROM cloud_notifications
+             ORDER BY id DESC LIMIT ?1",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(params![limit.clamp(1, 200)], |row| {
+            Ok(CloudNotification {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                title: row.get(2)?,
+                body: row.get(3)?,
+                is_read: row.get::<_, i64>(4)? != 0,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+pub(crate) fn mark_notifications_read(conn: &Connection) -> Result<usize, String> {
+    conn.execute("UPDATE cloud_notifications SET is_read = 1 WHERE is_read = 0", [])
+        .map_err(|error| error.to_string())
+}
+
 /// One folder that exists in Drive, for the folder picker.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1366,6 +1434,21 @@ pub async fn cloud_add_folder(
 }
 
 /// Every folder in the connected Drive account, for picking one to track.
+#[tauri::command]
+pub async fn cloud_notifications(
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudNotification>, String> {
+    let conn = state.db.conn();
+    list_notifications(&conn, 50)
+}
+
+#[tauri::command]
+pub async fn cloud_notifications_mark_read(state: State<'_, AppState>) -> Result<u32, String> {
+    let conn = state.db.conn();
+    let marked = mark_notifications_read(&conn)?;
+    Ok(u32::try_from(marked).unwrap_or(u32::MAX))
+}
+
 #[tauri::command]
 pub async fn cloud_drive_folders(
     state: State<'_, AppState>,

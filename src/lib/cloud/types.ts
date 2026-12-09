@@ -58,6 +58,16 @@ export interface CloudFolder {
   lastScanned?: number | null;
 }
 
+/** One background event (scan finished, failures) kept for later review. */
+export interface CloudNotification {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  isRead: boolean;
+  createdAt: number;
+}
+
 /** One folder that exists in Drive, offered by the folder picker. */
 export interface CloudDriveFolder {
   id: string;

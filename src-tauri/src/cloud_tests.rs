@@ -65,7 +65,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         for table in [
             "cloud_folders",
             "cloud_kv",
@@ -75,6 +75,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
             "cloud_zip_archives",
             "cloud_ddl_sources",
             "cloud_download_jobs",
+            "cloud_notifications",
         ] {
             let found: i64 = conn
                 .query_row(
@@ -92,7 +93,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 #[test]
@@ -672,6 +673,22 @@ fn suspicious_top_level_finds_untagged_and_unmatched_rows() {
     assert!(titles.contains(&"file-bad"), "tagged title must be suspicious");
     assert!(titles.contains(&"file-unmatched"), "unmatched must be suspicious");
     assert!(!titles.contains(&"file-good"), "complete row must be left alone");
+}
+
+#[test]
+fn notifications_round_trip_and_mark_read() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let id = library::add_notification(&conn, "scan", "New media indexed", "Indexed 3 items").unwrap();
+    assert!(id > 0);
+    let list = library::list_notifications(&conn, 50).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title, "New media indexed");
+    assert!(!list[0].is_read);
+    assert_eq!(library::mark_notifications_read(&conn).unwrap(), 1);
+    assert_eq!(library::mark_notifications_read(&conn).unwrap(), 0);
+    let list = library::list_notifications(&conn, 50).unwrap();
+    assert!(list[0].is_read);
 }
 
 #[test]
