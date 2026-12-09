@@ -83,6 +83,24 @@ export function CloudShell({
   onSection?: (section: CloudSection) => void;
 }) {
   const [active, setActive] = useState<CloudSection>(() => known(section) ?? "home");
+  const [bellOpen, setBellOpen] = useState(false);
+  const bellRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!bellRef.current?.contains(event.target as Node)) setBellOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setBellOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointer, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointer, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [bellOpen]);
   const routeSection = useRef(section);
   const {
     drive,
@@ -94,7 +112,10 @@ export function CloudShell({
     scanAll,
     cancelScan,
     disconnect,
+    notifications,
     unreadNotifications,
+    loadNotifications,
+    markNotificationsRead,
     showId,
     mediaId,
     closeShow,
@@ -166,7 +187,76 @@ export function CloudShell({
                 ) : null}
               </div>
               {drive.connected ? (
-                <div className="cloud-acct-chip">
+                <div className="cloud-head-actions">
+                  <div className="cloud-bell-wrap" ref={bellRef}>
+                    <button
+                      type="button"
+                      className="cloud-bell-btn"
+                      aria-label={
+                        unreadNotifications > 0
+                          ? `Notifications, ${unreadNotifications} unread`
+                          : "Notifications"
+                      }
+                      aria-expanded={bellOpen}
+                      onClick={() => {
+                        setBellOpen((open) => !open);
+                        void loadNotifications();
+                      }}
+                    >
+                      <Icon name="bell" size={17} />
+                      {unreadNotifications > 0 ? (
+                        <span className="cloud-bell-badge" aria-hidden="true">
+                          {unreadNotifications}
+                        </span>
+                      ) : null}
+                    </button>
+                    {bellOpen ? (
+                      <div className="cloud-bell-panel" role="dialog" aria-label="Notifications">
+                        <div className="cloud-bell-head">
+                          <p className="cloud-bell-title">Notifications</p>
+                          {unreadNotifications > 0 ? (
+                            <Button
+                              variant="text"
+                              onClick={() => void markNotificationsRead()}
+                            >
+                              Mark all read
+                            </Button>
+                          ) : null}
+                        </div>
+                        {notifications.length === 0 ? (
+                          <p className="cloud-hint">
+                            No notifications yet. Background indexing results will appear here.
+                          </p>
+                        ) : (
+                          <ul className="cloud-notif-list">
+                            {notifications.slice(0, 20).map((note) => (
+                              <li
+                                key={note.id}
+                                className={`cloud-notif${note.isRead ? "" : " is-unread"}`}
+                              >
+                                <Icon
+                                  name={note.kind === "scan_failed" ? "alert" : "check"}
+                                  size={15}
+                                  className="cloud-notif-icon"
+                                />
+                                <div className="cloud-notif-copy">
+                                  <p className="cloud-notif-title">{note.title}</p>
+                                  <p className="cloud-notif-body">{note.body}</p>
+                                </div>
+                                <span className="cloud-notif-time">
+                                  {new Date(note.createdAt).toLocaleString()}
+                                </span>
+                                {!note.isRead ? (
+                                  <span className="cloud-notif-dot" aria-label="Unread" />
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="cloud-acct-chip">
                   <Menu
                     onAction={(value) => {
                       if (value === "manage") select("settings");
@@ -217,6 +307,7 @@ export function CloudShell({
                   >
                     {scanning ? "Scanning…" : "Scan"}
                   </Button>
+                  </div>
                 </div>
               ) : (
                 <Button variant="text" icon="cloud" onClick={() => select("settings")}>

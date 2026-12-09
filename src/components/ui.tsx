@@ -56,6 +56,7 @@ export type IconName =
   | "clock"
   | "tag"
   | "minus"
+  | "bell"
   | "arrowUpRight";
 
 const STROKE: Record<IconName, ReactNode> = {
@@ -199,6 +200,12 @@ const STROKE: Record<IconName, ReactNode> = {
     </>
   ),
   arrowUpRight: <path d="M7 17 17 7M9 7h8v8" />,
+  bell: (
+    <>
+      <path d="M6 9a6 6 0 1 1 12 0c0 5 2 6 2 6H4s2-1 2-6" />
+      <path d="M10 20a2 2 0 0 0 4 0" />
+    </>
+  ),
   trash: (
     <>
       <path d="M4.5 7h15M9 7V4.5h6V7" />
