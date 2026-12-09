@@ -691,25 +691,47 @@ async fn index_candidates(
                     stored.parent_poster_path.is_some() || stored.parent_tmdb_id.is_some()
                 }
             };
-            let unchanged = size_same
-                && complete
-                && match media.kind {
-                    parse::MediaKind::Movie => {
-                        parse::normalize_title(&stored.title)
-                            == parse::normalize_title(&media.title)
-                    }
-                    parse::MediaKind::Episode => {
-                        stored.season == media.season
-                            && stored.episode == media.episode
-                            && stored.parent_title.as_deref().is_some_and(|parent| {
-                                parse::normalize_title(parent)
-                                    == parse::normalize_title(&media.title)
-                            })
-                    }
-                };
+            let identity_match = match media.kind {
+                parse::MediaKind::Movie => {
+                    parse::normalize_title(&stored.title)
+                        == parse::normalize_title(&media.title)
+                }
+                parse::MediaKind::Episode => {
+                    stored.season == media.season
+                        && stored.episode == media.episode
+                        && stored.parent_title.as_deref().is_some_and(|parent| {
+                            parse::normalize_title(parent)
+                                == parse::normalize_title(&media.title)
+                        })
+                }
+            };
+            // An item enrichment can never complete (no TMDB match exists)
+            // must not retry on every 5s poll forever: three repair attempts
+            // per unchanged identity, then it is left alone until its name
+            // or size changes.
+            const MAX_REPAIR_ATTEMPTS: i64 = 3;
+            let repair_key = format!("repair:{}", candidate.file.id);
+            let retries: i64 = {
+                let conn = state.db.conn();
+                library::kv_get(&conn, &repair_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            };
+            let unchanged =
+                size_same && identity_match && (complete || retries >= MAX_REPAIR_ATTEMPTS);
             if unchanged {
                 report.skipped += 1;
                 continue;
+            }
+            {
+                let conn = state.db.conn();
+                if identity_match && !complete && size_same {
+                    let _ = library::kv_set(&conn, &repair_key, &(retries + 1).to_string());
+                } else {
+                    let _ = library::kv_delete(&conn, &repair_key);
+                }
             }
         }
         parsed.push((candidate, media));
