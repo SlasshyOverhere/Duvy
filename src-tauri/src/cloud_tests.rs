@@ -644,6 +644,37 @@ fn archive_indexed_current_skips_unchanged_archives_only() {
 }
 
 #[test]
+fn suspicious_top_level_finds_untagged_and_unmatched_rows() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let mut bad = zip_row("file-bad", "", None);
+    bad.media_type = "movie".into();
+    bad.title = "Ghost Mansion WEB-DL 0-Korean H 264".into();
+    bad.cloud_file_id = Some("file-bad".into());
+    library::upsert_media(&conn, &bad).unwrap();
+
+    let mut good = zip_row("file-good", "", None);
+    good.media_type = "movie".into();
+    good.title = "Dhindora".into();
+    good.poster_path = Some("https://img.example/p.jpg".into());
+    good.tmdb_id = Some(42);
+    good.cloud_file_id = Some("file-good".into());
+    library::upsert_media(&conn, &good).unwrap();
+
+    let mut unmatched = zip_row("file-unmatched", "", None);
+    unmatched.media_type = "movie".into();
+    unmatched.title = "Some Obscure Film".into();
+    unmatched.cloud_file_id = Some("file-unmatched".into());
+    library::upsert_media(&conn, &unmatched).unwrap();
+
+    let found = library::suspicious_top_level(&conn).unwrap();
+    let titles: Vec<&str> = found.iter().map(|row| row.file_id.as_deref().unwrap_or("")).collect();
+    assert!(titles.contains(&"file-bad"), "tagged title must be suspicious");
+    assert!(titles.contains(&"file-unmatched"), "unmatched must be suspicious");
+    assert!(!titles.contains(&"file-good"), "complete row must be left alone");
+}
+
+#[test]
 fn archive_entries_are_idempotent_and_stale_rows_are_deleted() {
     let temp = TempDb::new();
     let conn = temp.open();

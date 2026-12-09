@@ -700,7 +700,21 @@ pub(crate) fn archive_indexed_current(
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        return Ok(children > 0);
+        if children == 0 {
+            return Ok(false);
+        }
+        // A movie entry that never matched metadata (no poster, no TMDB id)
+        // gets another chance on the next scan instead of being skipped.
+        let incomplete: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_media
+                 WHERE cloud_file_id = ?1 AND media_type = 'movie'
+                   AND poster_path IS NULL AND tmdb_id IS NULL",
+                params![archive_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(incomplete == 0);
     }
     Ok(true)
 }
@@ -708,10 +722,83 @@ pub(crate) fn archive_indexed_current(
 /// What is stored for one Drive file, for unchanged-file detection.
 pub(crate) struct StoredIdentity {
     pub parent_title: Option<String>,
+    pub parent_poster_path: Option<String>,
+    pub parent_tmdb_id: Option<i64>,
     pub title: String,
+    pub poster_path: Option<String>,
+    pub tmdb_id: Option<i64>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub file_size_bytes: Option<i64>,
+}
+
+/// One top-level row a scan should repair: missing metadata or a title that
+/// still carries release tags, plus a Drive file to re-check it against.
+pub(crate) struct RepairRow {
+    pub id: i64,
+    pub media_type: String,
+    pub file_id: Option<String>,
+    pub folder_id: Option<String>,
+}
+
+/// Top-level rows whose stored title/metadata looks wrong: no poster and no
+/// TMDB id, or a title still containing release-quality tags.
+pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.media_type,
+                    COALESCE(m.cloud_file_id,
+                        (SELECT c.cloud_file_id FROM cloud_media c
+                         WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL
+                         ORDER BY c.id LIMIT 1)),
+                    COALESCE(m.cloud_folder_id,
+                        (SELECT c.cloud_folder_id FROM cloud_media c
+                         WHERE c.parent_id = m.id AND c.cloud_folder_id IS NOT NULL
+                         ORDER BY c.id LIMIT 1))
+             FROM cloud_media m
+             WHERE m.media_type IN ('movie', 'tvshow')
+               AND (
+                    (m.poster_path IS NULL AND m.tmdb_id IS NULL)
+                    OR lower(m.title) LIKE '%2160p%'
+                    OR lower(m.title) LIKE '%1080p%'
+                    OR lower(m.title) LIKE '%720p%'
+                    OR lower(m.title) LIKE '%web-dl%'
+                    OR lower(m.title) LIKE '%x265%'
+                    OR lower(m.title) LIKE '%x264%'
+                    OR lower(m.title) LIKE '%hdhub%'
+                    OR lower(m.title) LIKE '%bluray%'
+                    OR lower(m.title) LIKE '%dts%'
+                    OR lower(m.title) LIKE '%ddp%'
+                    OR lower(m.title) LIKE '%atmos%'
+                    OR lower(m.title) LIKE '%remux%'
+               )
+             ORDER BY m.id",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(RepairRow {
+                id: row.get(0)?,
+                media_type: row.get(1)?,
+                file_id: row.get(2)?,
+                folder_id: row.get(3)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+/// Removes show rows with no episodes left (repair passes can orphan the old
+/// garbage-titled row when episodes move to a correctly named show).
+pub(crate) fn delete_empty_shows(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM cloud_media WHERE media_type = 'tvshow'
+           AND NOT EXISTS (SELECT 1 FROM cloud_media c WHERE c.parent_id = cloud_media.id)",
+        [],
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn media_identity_by_cloud_file(
@@ -719,7 +806,8 @@ pub(crate) fn media_identity_by_cloud_file(
     file_id: &str,
 ) -> Result<Option<StoredIdentity>, String> {
     conn.query_row(
-        "SELECT m.title, m.season_number, m.episode_number, m.file_size_bytes, p.title
+        "SELECT m.title, m.season_number, m.episode_number, m.file_size_bytes, p.title,
+                m.poster_path, m.tmdb_id, p.poster_path, p.tmdb_id
          FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
          WHERE m.cloud_file_id = ?1 LIMIT 1",
         params![file_id],
@@ -730,6 +818,10 @@ pub(crate) fn media_identity_by_cloud_file(
                 episode: row.get(2)?,
                 file_size_bytes: row.get(3)?,
                 parent_title: row.get(4)?,
+                poster_path: row.get(5)?,
+                tmdb_id: row.get(6)?,
+                parent_poster_path: row.get(7)?,
+                parent_tmdb_id: row.get(8)?,
             })
         },
     )

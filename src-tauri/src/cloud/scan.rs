@@ -466,6 +466,7 @@ async fn scan_folder(
     let candidates = retry_candidates;
 
     index_candidates(app, state, candidates, &mut report).await?;
+    repair_pass(app, state, &mut report).await?;
 
     if !state.cloud.scan.cancelled() {
         let conn = state.db.conn();
@@ -678,7 +679,20 @@ async fn index_candidates(
                 }
                 _ => true,
             };
+            // Unchanged only when the identity matches AND enrichment
+            // previously produced something (a poster or a TMDB id on the
+            // movie, or on its show for episodes). Rows indexed by an older
+            // parser/enricher fail this and get repaired on this scan.
+            let complete = match media.kind {
+                parse::MediaKind::Movie => {
+                    stored.poster_path.is_some() || stored.tmdb_id.is_some()
+                }
+                parse::MediaKind::Episode => {
+                    stored.parent_poster_path.is_some() || stored.parent_tmdb_id.is_some()
+                }
+            };
             let unchanged = size_same
+                && complete
                 && match media.kind {
                     parse::MediaKind::Movie => {
                         parse::normalize_title(&stored.title)
@@ -836,6 +850,56 @@ async fn index_candidates(
             publish(app, &state.cloud.scan, report, &summary(report));
         }
     }
+    Ok(())
+}
+
+/// Repair pass at the end of every scan: rows whose stored title still
+/// carries release tags, or that never matched metadata (no poster, no TMDB
+/// id), are re-parsed and re-enriched from their Drive file. This is what
+/// makes Scan / Check-for-changes heal libraries indexed by older parsers.
+/// Archive entries repair through the archive gate instead (re-analysis).
+async fn repair_pass(
+    app: &AppHandle,
+    state: &AppState,
+    report: &mut CloudScanReport,
+) -> Result<(), String> {
+    if state.cloud.scan.cancelled() {
+        return Ok(());
+    }
+    let rows = {
+        let conn = state.db.conn();
+        library::suspicious_top_level(&conn)?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    publish(
+        app,
+        &state.cloud.scan,
+        report,
+        &format!("Repairing {} titles", rows.len()),
+    );
+    let mut candidates = Vec::new();
+    for row in rows {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        let Some(file_id) = row.file_id else {
+            continue;
+        };
+        if let Ok(file) = drive::file_meta(state, &file_id).await
+            && classify(&file) == FileKind::Video
+        {
+            candidates.push(Candidate {
+                file,
+                folders: Vec::new(),
+                root: row.folder_id.unwrap_or_else(|| "root".to_string()),
+            });
+        }
+    }
+    index_candidates(app, state, candidates, report).await?;
+    let conn = state.db.conn();
+    let _ = library::delete_empty_shows(&conn);
     Ok(())
 }
 
@@ -1319,6 +1383,7 @@ async fn sync_changes(
                 });
             }
             index_candidates(app, state, candidates, &mut report).await?;
+            repair_pass(app, state, &mut report).await?;
             if let Some(token) = new_token {
                 let conn = state.db.conn();
                 library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
