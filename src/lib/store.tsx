@@ -280,17 +280,22 @@ export function pickSource(
   // The source this session used last time wins, as long as the addon still
   // offers it.
   if (remembered) {
+    // A Drive row's URL names one specific file (its media id), so the next
+    // episode's Drive row never matches it: any Drive copy counts instead.
+    const rememberedDrive = cloudIdFromUrl(remembered.url) !== null;
     const memoryHash = lower(remembered.infoHash);
     const same = playable.find((stream) =>
-      memoryHash
-        ? stream.addon === remembered.addon &&
-          lower(stream.infoHash) === memoryHash &&
-          (remembered.fileIdx == null || stream.fileIdx === remembered.fileIdx)
-        : remembered.url
-          ? stream.addon === remembered.addon && stream.url === remembered.url
-          : stream.addon === remembered.addon &&
-            stream.quality === remembered.quality &&
-            (stream.fileIdx ?? null) === remembered.fileIdx,
+      rememberedDrive
+        ? stream.addon === remembered.addon && cloudIdFromUrl(stream.url) !== null
+        : memoryHash
+          ? stream.addon === remembered.addon &&
+            lower(stream.infoHash) === memoryHash &&
+            (remembered.fileIdx == null || stream.fileIdx === remembered.fileIdx)
+          : remembered.url
+            ? stream.addon === remembered.addon && stream.url === remembered.url
+            : stream.addon === remembered.addon &&
+              stream.quality === remembered.quality &&
+              (stream.fileIdx ?? null) === remembered.fileIdx,
     );
     if (same) return same;
   }
@@ -300,6 +305,12 @@ export function pickSource(
   if (seasonPack) {
     const samePack = playable.find((stream) => lower(stream.infoHash) === seasonPack);
     if (samePack) return samePack;
+  }
+  if (pack && cloudIdFromUrl(pack.url) !== null) {
+    const sameDrive = playable.find(
+      (stream) => stream.addon === pack.addon && cloudIdFromUrl(stream.url) !== null,
+    );
+    if (sameDrive) return sameDrive;
   }
   if (wanted !== null) {
     const match = playable.find(fits);
@@ -365,9 +376,10 @@ function liveMemory(
   memory: SourceMemory | null,
   addons: AddonInfo[],
 ): SourceMemory | null {
-  return memory && addons.some((addon) => addon.enabled && addon.name === memory.addon)
-    ? memory
-    : null;
+  if (!memory) return null;
+  // A Drive copy needs no addon: it stays live while Drive is connected.
+  if (cloudIdFromUrl(memory.url) !== null) return memory;
+  return addons.some((addon) => addon.enabled && addon.name === memory.addon) ? memory : null;
 }
 
 export function rememberSource(key: string | null | undefined, stream: StreamOption): void {
@@ -1490,7 +1502,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             : 0;
         let source: StreamOption | null = null;
         let url: string | null = null;
-        if (memory) {
+        // A remembered Drive row names the previous episode's file, so it can
+        // only steer the hunt (below), never play directly.
+        if (memory && cloudIdFromUrl(memory.url) === null) {
           // The same source worked last time: skip the hunt and resolve it.
           try {
             url = await resolveStream(memory);
@@ -1605,7 +1619,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // The entry already carries every session field, and a tt id is exactly
         // what the stream addons key on, so metadata is only needed to hunt.
         const imdbId = entry.metaId.startsWith("tt") ? entry.metaId : null;
-        const session: PlaybackSession = {
+        let session: PlaybackSession = {
           key: entry.key,
           metaId: entry.metaId,
           type: entry.type,
@@ -1619,7 +1633,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const memory = liveMemory(rememberedSource(session.key), addons);
         let source: StreamOption | null = null;
         let url: string | null = null;
-        if (memory) {
+        // A remembered Drive row names the previous episode's file, so it can
+        // only steer the hunt (below), never play directly.
+        if (memory && cloudIdFromUrl(memory.url) === null) {
           // The same source worked last time: skip the hunt and resolve it.
           try {
             url = await resolveStream(memory);
@@ -1644,14 +1660,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             imdbId: imdbId ?? details?.imdbId ?? null,
           });
           if (startToken.current !== token) return;
+          const cloudOptions = isTauri()
+            ? await api.cloud
+                .streamsFor(
+                  imdbId ?? details?.imdbId ?? details?.id ?? entry.metaId,
+                  imdbId ?? details?.imdbId ?? null,
+                  entry.season,
+                  entry.episode,
+                )
+                .then((rows) => rows.map(cloudStreamOption))
+                .catch(() => [])
+            : [];
+          const allSources = [...sources, ...cloudOptions];
           const found = pickSource(
-            sources,
+            allSources,
             settings?.preferredQuality ?? "auto",
             playingSource,
             memory,
             rememberedPack(session.key),
           );
-          if (!found) throw noSourceError(sources);
+          if (!found) throw noSourceError(allSources);
           url = await resolveStream(found);
           source = found;
         }
@@ -1668,13 +1696,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return;
         }
         if (startToken.current !== token) return;
+        let startAt = resumePosition(entry.position, entry.duration);
+        const cloud = await resolveCloudStream(source);
+        if (cloud) {
+          url = cloud.url;
+          session = { ...session, cloudId: cloud.cloudId };
+          startAt = cloud.startAt;
+        }
         const opened = await playRequest({
           url,
           title:
             entry.type === "series"
               ? `${entry.name} · ${seasonLabel(entry.season, entry.episode)}`
               : entry.name,
-          startAt: resumePosition(entry.position, entry.duration),
+          startAt,
           session,
         });
         if (opened) rememberSource(session.key, source);
