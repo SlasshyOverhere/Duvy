@@ -25,12 +25,70 @@ function formatBytes(bytes: number): string {
 }
 
 function initials(name: string): string {
-  return name
+  const words = name
     .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((word) => word[0]?.toUpperCase() ?? "")
-    .join("");
+    .map((word) => word.replace(/[^\p{L}\p{N}]/gu, ""))
+    .filter(Boolean);
+  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  return (words[0] ?? "").slice(0, 2).toUpperCase();
+}
+
+/** One card per show in Continue watching: episodes collapse onto their series. */
+function dedupeContinueWatching(rows: CloudMedia[]): CloudMedia[] {
+  const seen = new Set<number>();
+  return rows.filter((row) => {
+    const key = row.parentId ?? row.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function recentCardKey(row: CloudMedia): string {
+  if (row.parentId != null) return `show:${row.parentId}`;
+  if (row.mediaType === "tvshow") return `show:${row.id}`;
+  return `self:${row.id}`;
+}
+
+/** Recently added is one card per movie/show; orphan episodes never render. */
+function dedupeRecentlyAdded(rows: CloudMedia[]): CloudMedia[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (row.mediaType === "tvepisode" && row.parentId == null) return false;
+    const key = recentCardKey(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * An episode row stands in for its show: show title, poster and meta, and a
+ * tvshow shape so clicking it opens the series instead of one episode.
+ */
+function recentDisplayMedia(media: CloudMedia, library: CloudMedia[]): CloudMedia {
+  if (media.mediaType !== "tvepisode" || media.parentId == null) return media;
+  const show = library.find(
+    (item) => item.id === media.parentId && item.mediaType === "tvshow",
+  );
+  const titleWord = media.title.trim();
+  const titleIsCode = /^S\d+E\d+$/i.test(titleWord);
+  const title =
+    show?.title?.trim() ||
+    (titleIsCode ? "" : titleWord) ||
+    media.episodeTitle?.trim() ||
+    "Series";
+  return {
+    ...media,
+    id: media.parentId,
+    mediaType: "tvshow",
+    title,
+    year: show?.year ?? media.year,
+    posterPath: show?.posterPath ?? media.posterPath,
+    seasonNumber: null,
+    episodeNumber: null,
+    episodeTitle: null,
+  };
 }
 
 /** Artwork that falls back to a flat tonal block with initials, never a torn icon. */
@@ -228,12 +286,23 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
     else void cloud.loadMedia(media.id, media);
   };
 
-  const counts = [
-    { label: "Movies", value: stats.movies.toLocaleString() },
-    { label: "Shows", value: stats.shows.toLocaleString() },
-    { label: "Episodes", value: stats.episodes.toLocaleString() },
-    { label: "On Drive", value: formatBytes(stats.bytes) },
-  ];
+  const continueItems = dedupeContinueWatching(continueWatching);
+  const recentItems = dedupeRecentlyAdded(recentlyAdded).map((media) => ({
+    key: recentCardKey(media),
+    media: recentDisplayMedia(media, library),
+  }));
+
+  const email = account?.email ?? drive.email ?? "Google Drive";
+  const plural = (value: number, word: string) =>
+    `${value.toLocaleString()} ${word}${value === 1 ? "" : "s"}`;
+  const statParts = [
+    stats.movies > 0 ? plural(stats.movies, "movie") : null,
+    stats.shows > 0 ? plural(stats.shows, "show") : null,
+    stats.episodes > 0 ? plural(stats.episodes, "episode") : null,
+    stats.bytes > 0 ? `${formatBytes(stats.bytes)} indexed` : null,
+  ].filter((part): part is string => part !== null);
+  const statsLine =
+    statParts.length > 0 ? statParts.join(" · ") : "Nothing indexed yet";
 
   return (
     <div className="cloud-home">
@@ -248,11 +317,11 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
       ) : null}
 
       <section className="cloud-pulse" aria-labelledby="cloud-pulse-title">
-        <header className="cloud-pulse-head">
-          <div className="cloud-pulse-copy">
-            <h2 id="cloud-pulse-title">
+        <div className="cloud-pulse-main">
+          <div className="cloud-pulse-account">
+            <h2 id="cloud-pulse-title" className="cloud-pulse-email" title={email}>
               <Icon name="cloud" size={16} />
-              {account?.email ?? drive.email ?? "Google Drive"}
+              <span>{email}</span>
             </h2>
             {storagePercent !== null ? (
               <div className="cloud-pulse-storage">
@@ -274,6 +343,7 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
               <p className="cloud-pulse-sub">Connected account</p>
             )}
           </div>
+          <p className="cloud-pulse-stats">{statsLine}</p>
           <div className="cloud-pulse-actions">
             <Button
               variant="primary"
@@ -288,19 +358,10 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
               Manage
             </Button>
           </div>
-        </header>
-
-        <dl className="cloud-stats">
-          {counts.map((item) => (
-            <div className="cloud-stat" key={item.label}>
-              <dt>{item.label}</dt>
-              <dd>{item.value}</dd>
-            </div>
-          ))}
-        </dl>
+        </div>
 
         {folders.length === 0 ? (
-          <p className="cloud-pulse-sub">
+          <p className="cloud-pulse-note">
             No Drive folders tracked yet. Add one in Manage, then scan it.
           </p>
         ) : null}
@@ -326,19 +387,19 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
         ) : null}
       </section>
 
-      {libraryLoading && library.length === 0 && recentlyAdded.length === 0 ? (
+      {libraryLoading && library.length === 0 && recentItems.length === 0 ? (
         <Loading variant="rows" label="Loading your Cloud library" />
       ) : (
         <>
           <MediaRow
             title="Continue watching"
-            hasItems={continueWatching.length > 0}
+            hasItems={continueItems.length > 0}
             detail={
-              <span className="row-detail">{continueWatching.length} in progress</span>
+              <span className="row-detail">{continueItems.length} in progress</span>
             }
             empty="Nothing in progress. Resume points show up here once you start watching."
           >
-            {continueWatching.map((entry) => (
+            {continueItems.map((entry) => (
               <ContinueCard
                 key={entry.id}
                 entry={entry}
@@ -350,12 +411,12 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
 
           <MediaRow
             title="Recently added"
-            hasItems={recentlyAdded.length > 0}
+            hasItems={recentItems.length > 0}
             detail={<span className="row-detail">Newest first</span>}
             empty="Nothing indexed yet. Scan a Drive folder and its videos appear here."
           >
-            {recentlyAdded.map((media) => (
-              <PosterCard key={media.id} media={media} onOpen={openMedia} />
+            {recentItems.map(({ key, media }) => (
+              <PosterCard key={key} media={media} onOpen={openMedia} />
             ))}
           </MediaRow>
 
