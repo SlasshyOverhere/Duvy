@@ -1064,8 +1064,8 @@
 }
 
 .cloud-show-art {
-  flex: 0 0 118px;
-  width: 118px;
+  flex: 0 0 152px;
+  width: 152px;
   aspect-ratio: 2 / 3;
   overflow: hidden;
   border-radius: var(--radius);
@@ -1091,21 +1091,21 @@
 }
 
 .cloud-show-meta {
-  margin-top: 6px;
-  color: var(--faint);
-  font-size: 12.5px;
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 13.5px;
   font-variant-numeric: tabular-nums;
 }
 
 .cloud-show-overview {
   display: -webkit-box;
-  margin-top: 10px;
-  max-width: 68ch;
+  margin-top: 12px;
+  max-width: 72ch;
   overflow: hidden;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 1.6;
-  -webkit-line-clamp: 3;
+  font-size: 14px;
+  line-height: 1.65;
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
 }
 
@@ -1118,7 +1118,7 @@
 }
 
 .cloud-season {
-  margin-top: 26px;
+  margin-top: 36px;
 }
 
 .cloud-season-head {
@@ -1126,25 +1126,25 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 14px;
 }
 
 .cloud-season-head h3 {
-  font-size: 15px;
+  font-size: 19px;
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 
 .cloud-season-count {
   color: var(--faint);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 
 .cloud-ep-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
 }
 
 .cloud-ep {
@@ -1163,10 +1163,10 @@
 .cloud-ep-main {
   display: flex;
   align-items: flex-start;
-  gap: 14px;
+  gap: 20px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 10px;
+  padding: 14px;
   border: 0;
   border-radius: inherit;
   background: none;
@@ -1175,11 +1175,11 @@
 
 .cloud-ep-still {
   position: relative;
-  flex: 0 0 132px;
-  width: 132px;
+  flex: 0 0 208px;
+  width: 208px;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: var(--surface-2);
 }
 
@@ -1205,23 +1205,24 @@
 .cloud-ep-copy {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
   flex: 1 1 auto;
   min-width: 0;
+  padding-top: 4px;
 }
 
 .cloud-ep-top {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
 }
 
 .cloud-ep-code {
   flex: 0 0 auto;
-  color: var(--faint);
-  font-size: 11px;
-  font-weight: 600;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1229,8 +1230,9 @@
   min-width: 0;
   overflow: hidden;
   color: var(--text);
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 16.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1238,16 +1240,16 @@
 .cloud-ep-overview {
   display: -webkit-box;
   overflow: hidden;
-  color: var(--faint);
-  font-size: 12px;
-  line-height: 1.5;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 
 .cloud-ep-meta {
   color: var(--faint);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1257,8 +1259,8 @@
 }
 
 .cloud-ep .cloud-meter {
-  max-width: 320px;
-  height: 3px;
+  max-width: 380px;
+  height: 4px;
 }
 
 .cloud-ep-more {
@@ -1554,15 +1556,17 @@
 .cloud-ep-play {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   flex: 0 0 auto;
-  height: 30px;
-  padding: 0 10px;
+  align-self: center;
+  height: 36px;
+  margin-right: 10px;
+  padding: 0 16px;
   border: 0;
   border-radius: var(--pill);
   background: none;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
   white-space: nowrap;
   transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
