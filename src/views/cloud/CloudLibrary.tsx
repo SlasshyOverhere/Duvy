@@ -97,7 +97,7 @@ function LibraryCard({
         title={pinned ? "Unpin" : "Pin to the top"}
         onClick={() => onTogglePin(media)}
       >
-        <Icon name="star" size={14} />
+        <Icon name="star" size={16} />
       </button>
     </div>
   );

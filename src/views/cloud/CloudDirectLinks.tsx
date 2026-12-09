@@ -183,7 +183,7 @@ export function CloudDirectLinks() {
             />
           </label>
           <div className="cloud-ddl-form-actions">
-            <Button variant="text" onClick={() => void validate()} disabled={!link || busy}>
+            <Button variant="soft" onClick={() => void validate()} disabled={!link || busy}>
               {validating ? "Validating…" : "Validate"}
             </Button>
             <Button

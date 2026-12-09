@@ -1939,18 +1939,26 @@
 .cloud-ddl-form {
   display: flex;
   align-items: flex-end;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
 .cloud-ddl-form .field {
-  flex: 1 1 320px;
+  flex: 1 1 420px;
+  min-width: 240px;
 }
 
 .cloud-ddl-form-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex: 0 0 auto;
+  gap: 10px;
+  padding-bottom: 1px;
+}
+
+.cloud-ddl-form-actions .btn {
+  min-height: 40px;
+  flex: 0 0 auto;
 }
 
 .cloud-ddl-validation {
@@ -2158,22 +2166,21 @@
 
 .cloud-dl-dir-row {
   display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
 }
 
 .cloud-dl-dir {
-  flex: 1 1 320px;
-  max-width: 460px;
+  flex: none;
+  width: 100%;
+  max-width: 560px;
 }
 
 .cloud-dl-dir-note {
-  flex: 1 1 240px;
-  max-width: 46ch;
-  padding-bottom: 8px;
+  max-width: 62ch;
   color: var(--faint);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -2183,6 +2190,7 @@
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  margin-top: 18px;
 }
 
 .cloud-dl-summary {
@@ -2350,20 +2358,22 @@
   position: relative;
 }
 
-.cloud-pin {
+.cloud-poster-wrap > .cloud-pin {
   position: absolute;
   top: 8px;
   right: 8px;
+  left: auto;
   z-index: 2;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  flex: none;
+  width: 36px;
+  height: 36px;
   padding: 0;
-  border: 1px solid color-mix(in srgb, var(--bg) 45%, transparent);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 50%;
-  background: color-mix(in srgb, var(--bg) 62%, transparent);
-  color: var(--text);
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
   transition:
     background-color 0.14s var(--ease),
     color 0.14s var(--ease),
