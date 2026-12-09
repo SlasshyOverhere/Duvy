@@ -590,13 +590,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     else delete document.documentElement.dataset.fullscreen;
   }, [fullscreen]);
 
-  // The app opens filling the monitor. Going windowed is the user's call, so
-  // this runs once and never takes the choice back.
-  useEffect(() => {
-    if (!isTauri()) return;
-    void requestFullscreen(true);
-  }, [requestFullscreen]);
-
   const clearFrameWatchdog = useCallback(() => {
     if (frameTimer.current !== null) window.clearTimeout(frameTimer.current);
     frameTimer.current = null;
