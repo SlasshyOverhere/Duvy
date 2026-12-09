@@ -10,7 +10,6 @@ import type {
 import { useApp } from "../../lib/store";
 
 interface Draft {
-  driveClientId: string;
   scanIntervalSeconds: string;
   archiveCacheDir: string;
   archiveCacheMaxGb: string;
@@ -35,7 +34,6 @@ function formatBytes(bytes: number): string {
 
 function toDraft(settings: CloudSettingsData): Draft {
   return {
-    driveClientId: settings.driveClientId,
     scanIntervalSeconds: String(settings.scanIntervalSeconds),
     archiveCacheDir: settings.archiveCacheDir,
     archiveCacheMaxGb: String(settings.archiveCacheMaxGb),
@@ -56,8 +54,6 @@ function toNumber(value: string, fallback: number): number {
 
 function toPatch(settings: CloudSettingsData, draft: Draft): CloudSettingsPatch {
   const patch: CloudSettingsPatch = {};
-  const clientId = draft.driveClientId.trim();
-  if (clientId !== settings.driveClientId) patch.driveClientId = clientId;
   const scan = toNumber(draft.scanIntervalSeconds, settings.scanIntervalSeconds);
   if (scan !== settings.scanIntervalSeconds) patch.scanIntervalSeconds = scan;
   const cacheDir = draft.archiveCacheDir.trim();
@@ -168,15 +164,6 @@ export function CloudSettings() {
 
   const startConnect = async () => {
     if (cloud.connecting || !cloud.available) return;
-    const clientId = draft.driveClientId.trim();
-    if (clientId !== saved.driveClientId) {
-      const next = await cloud.saveSettings({ driveClientId: clientId });
-      if (!next) {
-        notify("Could not save the OAuth client ID.", "error");
-        return;
-      }
-      setField("driveClientId", next.driveClientId);
-    }
     await cloud.connect();
   };
 
@@ -347,21 +334,6 @@ export function CloudSettings() {
           </div>
         ) : (
           <>
-            <label className="field cloud-client">
-              <span>OAuth client ID</span>
-              <input
-                value={draft.driveClientId}
-                onChange={(event) => setField("driveClientId", event.target.value)}
-                placeholder="Paste your Google OAuth desktop client ID"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <p className="cloud-field-note">
-              Duvy ships with its own desktop OAuth client, so you can connect straight away. Paste
-              a different id only to use your own Google project. The redirect runs on a loopback
-              port, so nothing is exposed to the network.
-            </p>
             <div className="cloud-account-actions">
               <Button
                 variant="primary"
