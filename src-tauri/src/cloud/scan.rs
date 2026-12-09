@@ -1027,6 +1027,11 @@ async fn under_tracked(
         match drive::file_meta(state, &id).await {
             Ok(parent) => {
                 let mut found = None;
+                // The whole-drive folder is tracked as "root"; a folder chain
+                // that ends with no parents lives directly under My Drive.
+                if parent.parents.is_empty() && tracked.contains("root") {
+                    found = Some("root".to_string());
+                }
                 for next in &parent.parents {
                     if tracked.contains(next) {
                         found = Some(next.clone());

@@ -96,6 +96,7 @@
     "allow-cloud-settings-get",
     "allow-cloud-settings-set",
     "allow-cloud-folders",
+    "allow-cloud-drive-folders",
     "allow-cloud-add-folder",
     "allow-cloud-remove-folder",
     "allow-cloud-library",

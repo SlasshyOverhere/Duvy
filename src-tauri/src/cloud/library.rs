@@ -25,6 +25,15 @@ pub struct CloudFolder {
     pub last_scanned: Option<i64>,
 }
 
+/// One folder that exists in Drive, for the folder picker.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDriveFolder {
+    pub id: String,
+    pub name: String,
+    pub modified_time: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudMedia {
@@ -1180,6 +1189,23 @@ pub async fn cloud_add_folder(
     }
     let conn = state.db.conn();
     add_folder(&conn, &folder_id, &file.name).map_err(|error| error.to_string())
+}
+
+/// Every folder in the connected Drive account, for picking one to track.
+#[tauri::command]
+pub async fn cloud_drive_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudDriveFolder>, String> {
+    let files = drive::list_all_folders(&state).await?;
+    Ok(files
+        .into_iter()
+        .filter(|file| file.is_folder() && !file.trashed)
+        .map(|file| CloudDriveFolder {
+            id: file.id,
+            name: file.name,
+            modified_time: file.modified_time,
+        })
+        .collect())
 }
 
 #[tauri::command]

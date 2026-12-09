@@ -625,6 +625,40 @@ pub(crate) async fn list_folder(
     Err("Google Drive returned too many pages for one folder.".into())
 }
 
+/// Every folder in the account, for the folder picker. One query across all
+/// drives, paged and sorted by name; bounded by MAX_PAGES like list_folder.
+pub(crate) async fn list_all_folders(state: &AppState) -> Result<Vec<DriveFile>, String> {
+    let token = ensure_access_token(state).await?;
+    let mut folders = Vec::new();
+    let mut page: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut url = drive_url("/files")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair(
+                "q",
+                &format!("mimeType = '{FOLDER_MIME}' and trashed = false"),
+            );
+            pairs.append_pair("fields", &format!("nextPageToken,files({FILE_FIELDS})"));
+            pairs.append_pair("pageSize", "1000");
+            pairs.append_pair("orderBy", "name");
+            pairs.append_pair("supportsAllDrives", "true");
+            pairs.append_pair("includeItemsFromAllDrives", "true");
+            if let Some(page) = &page {
+                pairs.append_pair("pageToken", page);
+            }
+        }
+        let value = get_json(&state.http, url.as_str(), &token).await?;
+        let (mut page_files, next) = files_from_json(&value);
+        folders.append(&mut page_files);
+        match next {
+            Some(next) => page = Some(next),
+            None => return Ok(folders),
+        }
+    }
+    Err("Google Drive returned too many folder pages.".into())
+}
+
 pub(crate) async fn file_meta(state: &AppState, file_id: &str) -> Result<DriveFile, String> {
     if !valid_drive_id(file_id) {
         return Err("That is not a Google Drive file id.".into());
@@ -1035,6 +1069,7 @@ mod tests {
     #[test]
     fn folder_links_and_bare_ids_parse() {
         assert_eq!(folder_id_from_input("1AbCdEfGhIjK").unwrap(), "1AbCdEfGhIjK");
+        assert_eq!(folder_id_from_input("root").unwrap(), "root");
         for link in [
             "https://drive.google.com/drive/folders/1AbCdEfGhIjK?usp=sharing",
             "https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjK",
