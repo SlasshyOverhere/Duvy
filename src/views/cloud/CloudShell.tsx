@@ -336,11 +336,6 @@ export function CloudShell({
                     <Icon name={item.icon} size={14} />
                   </TabsTabIcon>
                   <span>{item.label}</span>
-                  {item.id === "settings" && unreadNotifications > 0 ? (
-                    <span className="cloud-pill-count" aria-label={`${unreadNotifications} unread notifications`}>
-                      {unreadNotifications}
-                    </span>
-                  ) : null}
                 </TabsTab>
               ))}
               <TabsIndicator className="cloud-pill-indicator" />

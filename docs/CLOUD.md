@@ -293,7 +293,9 @@ Downloads are in scope (5.8).
 
 A Cloud-owned settings surface, separate from Duvy Settings:
 
-- Drive account (connect, disconnect, storage, tracked folders, scan now, scan interval).
+- Drive account (connect, disconnect, storage, tracked folders, scan now). The background
+  poll runs every 5 seconds, fixed like SlasshyVault; it is not configurable. Past
+  notifications live under the bell icon, not in Configure.
 - Archive behavior (enabled formats, cache directory, max GB, expiry days, extraction concurrency).
 - Playback (resume prompt, completion threshold fixed at 93% for parity, subtitle language,
   preferred audio language, subtitle style defaults).

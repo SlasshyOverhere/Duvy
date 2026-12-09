@@ -1688,18 +1688,16 @@ pub async fn cloud_check_changes(
     Ok(reports.into_iter().next().unwrap_or_default())
 }
 
-/// SlasshyVault parity: poll Drive for changes every
-/// `scan_interval_seconds` (default 5s) for the app's whole lifetime, so new
-/// files appear without anyone pressing Scan. The first poll stamps the
-/// changes token; later polls index deltas and the repair pass.
+/// SlasshyVault parity: poll Drive for changes every 5 seconds (fixed, not
+/// configurable) for the app's whole lifetime, so new files appear without
+/// anyone pressing Scan. The first poll stamps the changes token; later
+/// polls index deltas and the repair pass.
 pub(crate) async fn background_poll(app: AppHandle) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let mut last_error: Option<String> = None;
     loop {
         let state = app.state::<AppState>();
-        let interval = settings::load(&state)
-            .map(|settings| settings.scan_interval_seconds.max(1) as u64)
-            .unwrap_or(5);
+        let interval: u64 = 5;
         let tracked = {
             let conn = state.db.conn();
             library::list_folders(&conn).map(|folders| !folders.is_empty()).unwrap_or(false)

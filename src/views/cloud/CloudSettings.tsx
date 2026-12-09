@@ -11,7 +11,6 @@ import { WHOLE_DRIVE_FOLDER_ID } from "../../lib/cloud/types";
 import { useApp } from "../../lib/store";
 
 interface Draft {
-  scanIntervalSeconds: string;
   archiveCacheDir: string;
   archiveCacheMaxGb: string;
   archiveCacheExpiryDays: string;
@@ -35,7 +34,6 @@ function formatBytes(bytes: number): string {
 
 function toDraft(settings: CloudSettingsData): Draft {
   return {
-    scanIntervalSeconds: String(settings.scanIntervalSeconds),
     archiveCacheDir: settings.archiveCacheDir,
     archiveCacheMaxGb: String(settings.archiveCacheMaxGb),
     archiveCacheExpiryDays: String(settings.archiveCacheExpiryDays),
@@ -55,8 +53,6 @@ function toNumber(value: string, fallback: number): number {
 
 function toPatch(settings: CloudSettingsData, draft: Draft): CloudSettingsPatch {
   const patch: CloudSettingsPatch = {};
-  const scan = toNumber(draft.scanIntervalSeconds, settings.scanIntervalSeconds);
-  if (scan !== settings.scanIntervalSeconds) patch.scanIntervalSeconds = scan;
   const cacheDir = draft.archiveCacheDir.trim();
   if (cacheDir !== settings.archiveCacheDir) patch.archiveCacheDir = cacheDir;
   const maxGb = toNumber(draft.archiveCacheMaxGb, settings.archiveCacheMaxGb);
@@ -138,8 +134,6 @@ export function CloudSettings() {
   }
 
   const problem = (): string | null => {
-    const scan = Number(draft.scanIntervalSeconds);
-    if (!Number.isFinite(scan) || scan < 5) return "Scan interval must be at least 5 seconds.";
     const maxGb = Number(draft.archiveCacheMaxGb);
     if (!Number.isFinite(maxGb) || maxGb < 0) return "Archive cache size cannot be negative.";
     const expiry = Number(draft.archiveCacheExpiryDays);
@@ -383,56 +377,6 @@ export function CloudSettings() {
       </Group>
 
       <Group
-        title="Notifications"
-        hint="Background events from the Drive poll: new media indexed and anything that failed. Native notifications also appear while Duvy is in the background."
-      >
-        {cloud.notifications.length === 0 ? (
-          <p className="cloud-hint">
-            Nothing yet. When background indexing finds new media, it shows up here.
-          </p>
-        ) : (
-          <>
-            <div className="cloud-notif-head">
-              <p className="cloud-hint">
-                {cloud.unreadNotifications > 0
-                  ? `${cloud.unreadNotifications} unread`
-                  : "All caught up"}
-              </p>
-              {cloud.unreadNotifications > 0 ? (
-                <Button variant="text" onClick={() => void cloud.markNotificationsRead()}>
-                  Mark all read
-                </Button>
-              ) : null}
-            </div>
-            <ul className="cloud-notif-list">
-              {cloud.notifications.slice(0, 20).map((note) => (
-                <li key={note.id} className={`cloud-notif${note.isRead ? "" : " is-unread"}`}>
-                  <Icon
-                    name={note.kind === "scan_failed" ? "alert" : "check"}
-                    size={15}
-                    className={`cloud-notif-icon${note.kind === "scan_failed" ? " is-failed" : ""}`}
-                  />
-                  <div className="cloud-notif-copy">
-                    <p className="cloud-notif-title">{note.title}</p>
-                    <p className="cloud-notif-body">{note.body}</p>
-                    <p className="cloud-notif-time">
-                      {new Date(note.createdAt).toLocaleString(undefined, {
-                        month: "short",
-                        day: "numeric",
-                        hour: "numeric",
-                        minute: "2-digit",
-                      })}
-                    </p>
-                  </div>
-                  {!note.isRead ? <span className="cloud-notif-dot" aria-label="Unread" /> : null}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </Group>
-
-      <Group
         title="Drive folders"
         hint="By default Cloud scans your whole Drive. Track specific folders below instead, or as well. Folder changes apply immediately, separate from the saved settings below."
       >
@@ -647,28 +591,6 @@ export function CloudSettings() {
             ) : null}
           </>
         )}
-      </Group>
-
-      <Group
-        title="Scanning"
-        hint="Cloud polls Drive for changes instead of rescanning everything. A longer interval protects your Drive quota."
-      >
-        <Row
-          title="Scan interval"
-          hint="Seconds between background Drive change checks. 5 is the default, like SlasshyVault."
-          control={
-            <label className="field cloud-inline-field">
-              <input
-                type="number"
-                min={5}
-                step={5}
-                value={draft.scanIntervalSeconds}
-                onChange={(event) => setField("scanIntervalSeconds", event.target.value)}
-                aria-label="Scan interval in seconds"
-              />
-            </label>
-          }
-        />
       </Group>
 
       <Group

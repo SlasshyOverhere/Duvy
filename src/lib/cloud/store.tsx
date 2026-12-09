@@ -153,7 +153,6 @@ function normalizeSettings(value: unknown): CloudSettings {
   const base = DEFAULT_CLOUD_SETTINGS;
   return {
     driveClientId: readString(raw.driveClientId).trim() || base.driveClientId,
-    scanIntervalSeconds: readNumber(raw.scanIntervalSeconds, base.scanIntervalSeconds),
     archiveCacheDir: readString(raw.archiveCacheDir, base.archiveCacheDir),
     archiveCacheMaxGb: readNumber(raw.archiveCacheMaxGb, base.archiveCacheMaxGb),
     archiveCacheExpiryDays: readNumber(

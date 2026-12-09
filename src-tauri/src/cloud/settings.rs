@@ -46,7 +46,6 @@ pub struct CloudSettings {
     pub drive_client_secret: String,
     /// Hosted auth-broker base URL; used when non-empty (the default).
     pub auth_server_url: String,
-    pub scan_interval_seconds: i64,
     pub archive_cache_dir: String,
     pub archive_cache_max_gb: i64,
     pub archive_cache_expiry_days: i64,
@@ -63,7 +62,6 @@ impl Default for CloudSettings {
             drive_client_id: DEFAULT_DRIVE_CLIENT_ID.to_string(),
             drive_client_secret: DEFAULT_DRIVE_CLIENT_SECRET.to_string(),
             auth_server_url: DEFAULT_AUTH_SERVER_URL.to_string(),
-            scan_interval_seconds: 5,
             archive_cache_dir: String::new(),
             archive_cache_max_gb: 20,
             archive_cache_expiry_days: 7,
@@ -87,7 +85,6 @@ impl CloudSettings {
             self.drive_client_secret = DEFAULT_DRIVE_CLIENT_SECRET.to_string();
         }
         self.auth_server_url = sanitize_auth_server_url(&self.auth_server_url);
-        self.scan_interval_seconds = self.scan_interval_seconds.clamp(5, 3600);
         self.archive_cache_max_gb = self.archive_cache_max_gb.clamp(1, 1024);
         self.archive_cache_expiry_days = self.archive_cache_expiry_days.clamp(1, 365);
     }
@@ -151,7 +148,6 @@ mod tests {
         assert_eq!(settings.drive_client_id, DEFAULT_DRIVE_CLIENT_ID);
         assert_eq!(settings.drive_client_secret, DEFAULT_DRIVE_CLIENT_SECRET);
         assert_eq!(settings.auth_server_url, DEFAULT_AUTH_SERVER_URL);
-        assert_eq!(settings.scan_interval_seconds, 5);
         assert_eq!(settings.archive_cache_dir, "");
         assert_eq!(settings.archive_cache_max_gb, 20);
         assert_eq!(settings.archive_cache_expiry_days, 7);
@@ -172,7 +168,6 @@ mod tests {
         let conn = test_conn();
         let settings = CloudSettings {
             drive_client_id: "client.apps.googleusercontent.com".into(),
-            scan_interval_seconds: 120,
             resume_prompt: false,
             tmdb_api_key: "tmdb-key".into(),
             ..CloudSettings::default()
@@ -185,24 +180,20 @@ mod tests {
     fn stored_numbers_are_clamped() {
         let conn = test_conn();
         let stored = serde_json::json!({
-            "scanIntervalSeconds": 0,
             "archiveCacheMaxGb": 0,
             "archiveCacheExpiryDays": 10_000,
         });
         db::write_secret_kv(&conn, SETTINGS_KEY, &stored).unwrap();
         let settings = read(&conn).unwrap();
-        assert_eq!(settings.scan_interval_seconds, 5);
         assert_eq!(settings.archive_cache_max_gb, 1);
         assert_eq!(settings.archive_cache_expiry_days, 365);
 
         let stored = serde_json::json!({
-            "scanIntervalSeconds": 99_999,
             "archiveCacheMaxGb": 99_999,
             "archiveCacheExpiryDays": 0,
         });
         db::write_secret_kv(&conn, SETTINGS_KEY, &stored).unwrap();
         let settings = read(&conn).unwrap();
-        assert_eq!(settings.scan_interval_seconds, 3600);
         assert_eq!(settings.archive_cache_max_gb, 1024);
         assert_eq!(settings.archive_cache_expiry_days, 1);
     }
@@ -210,10 +201,10 @@ mod tests {
     #[test]
     fn unknown_fields_are_ignored_and_missing_ones_defaulted() {
         let conn = test_conn();
+        // A removed setting from an older build is just another unknown field.
         let stored = serde_json::json!({ "scanIntervalSeconds": 90, "fromTheFuture": true });
         db::write_secret_kv(&conn, SETTINGS_KEY, &stored).unwrap();
         let settings = read(&conn).unwrap();
-        assert_eq!(settings.scan_interval_seconds, 90);
         assert_eq!(settings.archive_cache_max_gb, 20);
         assert!(settings.resume_prompt);
     }

@@ -15,8 +15,6 @@ export interface CloudDriveAccount {
 export interface CloudSettings {
   /** Google OAuth desktop client id; built-in default, user-overridable. */
   driveClientId: string;
-  /** Seconds between Drive change polls. */
-  scanIntervalSeconds: number;
   /** Where prepared archive entries are cached; empty uses the app data dir. */
   archiveCacheDir: string;
   archiveCacheMaxGb: number;
@@ -33,7 +31,6 @@ export interface CloudSettings {
 export const DEFAULT_CLOUD_SETTINGS: CloudSettings = {
   driveClientId:
     "857685953420-m7r1thueekha6vhm0ff85k82n8stuv5k.apps.googleusercontent.com",
-  scanIntervalSeconds: 5,
   archiveCacheDir: "",
   archiveCacheMaxGb: 20,
   archiveCacheExpiryDays: 7,
