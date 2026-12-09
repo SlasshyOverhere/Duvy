@@ -139,7 +139,7 @@ export function CloudSettings() {
 
   const problem = (): string | null => {
     const scan = Number(draft.scanIntervalSeconds);
-    if (!Number.isFinite(scan) || scan < 10) return "Scan interval must be at least 10 seconds.";
+    if (!Number.isFinite(scan) || scan < 5) return "Scan interval must be at least 5 seconds.";
     const maxGb = Number(draft.archiveCacheMaxGb);
     if (!Number.isFinite(maxGb) || maxGb < 0) return "Archive cache size cannot be negative.";
     const expiry = Number(draft.archiveCacheExpiryDays);
@@ -605,13 +605,13 @@ export function CloudSettings() {
       >
         <Row
           title="Scan interval"
-          hint="Seconds between Drive change checks. 60 is the default."
+          hint="Seconds between background Drive change checks. 5 is the default, like SlasshyVault."
           control={
             <label className="field cloud-inline-field">
               <input
                 type="number"
-                min={10}
-                step={10}
+                min={5}
+                step={5}
                 value={draft.scanIntervalSeconds}
                 onChange={(event) => setField("scanIntervalSeconds", event.target.value)}
                 aria-label="Scan interval in seconds"

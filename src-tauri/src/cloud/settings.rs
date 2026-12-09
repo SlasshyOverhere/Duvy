@@ -63,7 +63,7 @@ impl Default for CloudSettings {
             drive_client_id: DEFAULT_DRIVE_CLIENT_ID.to_string(),
             drive_client_secret: DEFAULT_DRIVE_CLIENT_SECRET.to_string(),
             auth_server_url: DEFAULT_AUTH_SERVER_URL.to_string(),
-            scan_interval_seconds: 60,
+            scan_interval_seconds: 5,
             archive_cache_dir: String::new(),
             archive_cache_max_gb: 20,
             archive_cache_expiry_days: 7,
@@ -87,7 +87,7 @@ impl CloudSettings {
             self.drive_client_secret = DEFAULT_DRIVE_CLIENT_SECRET.to_string();
         }
         self.auth_server_url = sanitize_auth_server_url(&self.auth_server_url);
-        self.scan_interval_seconds = self.scan_interval_seconds.clamp(10, 3600);
+        self.scan_interval_seconds = self.scan_interval_seconds.clamp(5, 3600);
         self.archive_cache_max_gb = self.archive_cache_max_gb.clamp(1, 1024);
         self.archive_cache_expiry_days = self.archive_cache_expiry_days.clamp(1, 365);
     }
@@ -151,7 +151,7 @@ mod tests {
         assert_eq!(settings.drive_client_id, DEFAULT_DRIVE_CLIENT_ID);
         assert_eq!(settings.drive_client_secret, DEFAULT_DRIVE_CLIENT_SECRET);
         assert_eq!(settings.auth_server_url, DEFAULT_AUTH_SERVER_URL);
-        assert_eq!(settings.scan_interval_seconds, 60);
+        assert_eq!(settings.scan_interval_seconds, 5);
         assert_eq!(settings.archive_cache_dir, "");
         assert_eq!(settings.archive_cache_max_gb, 20);
         assert_eq!(settings.archive_cache_expiry_days, 7);
@@ -191,7 +191,7 @@ mod tests {
         });
         db::write_secret_kv(&conn, SETTINGS_KEY, &stored).unwrap();
         let settings = read(&conn).unwrap();
-        assert_eq!(settings.scan_interval_seconds, 10);
+        assert_eq!(settings.scan_interval_seconds, 5);
         assert_eq!(settings.archive_cache_max_gb, 1);
         assert_eq!(settings.archive_cache_expiry_days, 365);
 

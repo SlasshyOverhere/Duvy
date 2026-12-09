@@ -33,7 +33,7 @@ export interface CloudSettings {
 export const DEFAULT_CLOUD_SETTINGS: CloudSettings = {
   driveClientId:
     "857685953420-m7r1thueekha6vhm0ff85k82n8stuv5k.apps.googleusercontent.com",
-  scanIntervalSeconds: 60,
+  scanIntervalSeconds: 5,
   archiveCacheDir: "",
   archiveCacheMaxGb: 20,
   archiveCacheExpiryDays: 7,
