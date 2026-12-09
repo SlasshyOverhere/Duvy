@@ -12,18 +12,6 @@ import {
 } from "../../lib/cloud/types";
 import { CloudResumeDialog } from "./CloudResumeDialog";
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
-}
-
 function initials(name: string): string {
   const words = name
     .split(/\s+/)
@@ -232,19 +220,12 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
   const cloud = useCloud();
   const {
     drive,
-    account,
     loading,
     error,
-    stats,
-    scanStatus,
-    scanBusy,
     recentlyAdded,
     continueWatching,
-    folders,
     library,
     libraryLoading,
-    scanAll,
-    cancelScan,
     playMedia,
     playingId,
   } = cloud;
@@ -276,11 +257,6 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
     );
   }
 
-  const used = account?.storageUsed ?? 0;
-  const total = account?.storageTotal ?? 0;
-  const storagePercent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : null;
-  const scanning = scanStatus.running || scanBusy;
-
   const openMedia = (media: CloudMedia) => {
     if (media.mediaType === "tvshow") void cloud.loadShow(media.id, media);
     else void cloud.loadMedia(media.id, media);
@@ -291,18 +267,6 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
     key: recentCardKey(media),
     media: recentDisplayMedia(media, library),
   }));
-
-  const email = account?.email ?? drive.email ?? "Google Drive";
-  const plural = (value: number, word: string) =>
-    `${value.toLocaleString()} ${word}${value === 1 ? "" : "s"}`;
-  const statParts = [
-    stats.movies > 0 ? plural(stats.movies, "movie") : null,
-    stats.shows > 0 ? plural(stats.shows, "show") : null,
-    stats.episodes > 0 ? plural(stats.episodes, "episode") : null,
-    stats.bytes > 0 ? `${formatBytes(stats.bytes)} indexed` : null,
-  ].filter((part): part is string => part !== null);
-  const statsLine =
-    statParts.length > 0 ? statParts.join(" · ") : "Nothing indexed yet";
 
   return (
     <div className="cloud-home">
@@ -316,76 +280,6 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
         </div>
       ) : null}
 
-      <section className="cloud-pulse" aria-labelledby="cloud-pulse-title">
-        <div className="cloud-pulse-main">
-          <div className="cloud-pulse-account">
-            <h2 id="cloud-pulse-title" className="cloud-pulse-email" title={email}>
-              <Icon name="cloud" size={16} />
-              <span>{email}</span>
-            </h2>
-            {storagePercent !== null ? (
-              <div className="cloud-pulse-storage">
-                <span>
-                  {formatBytes(used)} of {formatBytes(total)} used
-                </span>
-                <div
-                  className="cloud-meter"
-                  role="progressbar"
-                  aria-label="Google Drive storage used"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={storagePercent}
-                >
-                  <span style={{ width: `${storagePercent}%` }} />
-                </div>
-              </div>
-            ) : (
-              <p className="cloud-pulse-sub">Connected account</p>
-            )}
-          </div>
-          <p className="cloud-pulse-stats">{statsLine}</p>
-          <div className="cloud-pulse-actions">
-            <Button
-              variant="primary"
-              icon="refresh"
-              onClick={() => void scanAll()}
-              disabled={scanning || folders.length === 0}
-              title={folders.length === 0 ? "Add a Drive folder in Manage first" : undefined}
-            >
-              {scanning ? "Scanning…" : "Scan now"}
-            </Button>
-            <Button variant="text" icon="settings" onClick={onOpenSettings}>
-              Manage
-            </Button>
-          </div>
-        </div>
-
-        {folders.length === 0 ? (
-          <p className="cloud-pulse-note">
-            No Drive folders tracked yet. Add one in Manage, then scan it.
-          </p>
-        ) : null}
-
-        {scanning ? (
-          <div className="cloud-scan" role="status" aria-live="polite">
-            <span className="spinner" aria-hidden="true" />
-            <div className="cloud-scan-copy">
-              <p>{scanStatus.message || "Scanning Google Drive…"}</p>
-              <p className="cloud-scan-counts">
-                {scanStatus.scanned.toLocaleString()} seen ·{" "}
-                {scanStatus.indexed.toLocaleString()} indexed ·{" "}
-                {scanStatus.skipped.toLocaleString()} skipped ·{" "}
-                {scanStatus.failed.toLocaleString()} failed
-              </p>
-            </div>
-            {scanStatus.running ? (
-              <Button variant="text" icon="stop" onClick={() => void cancelScan()}>
-                Cancel
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </section>
 
       {libraryLoading && library.length === 0 && recentItems.length === 0 ? (
         <Loading variant="rows" label="Loading your Cloud library" />
