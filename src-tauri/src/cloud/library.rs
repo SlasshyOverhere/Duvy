@@ -655,11 +655,73 @@ pub(crate) fn archive_id_for_media(
 /// Writes every entry row for one archive and removes the rows whose entry is
 /// no longer in the archive. The unique identity index makes a re-index land on
 /// the same rows, so progress is kept.
+/// Whether an archive was already analyzed successfully at this size, so a
+/// rescan can skip re-reading its whole directory and re-enriching entries.
+pub(crate) fn archive_indexed_current(
+    conn: &Connection,
+    archive_id: &str,
+    size: Option<u64>,
+) -> Result<bool, String> {
+    let row = conn
+        .query_row(
+            "SELECT file_size_bytes FROM cloud_zip_archives
+             WHERE zip_file_id = ?1 AND last_error IS NULL",
+            params![archive_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(stored_size) = row else {
+        return Ok(false);
+    };
+    Ok(match (stored_size, size) {
+        (Some(stored), Some(now)) => stored == now.min(i64::MAX as u64) as i64,
+        _ => true,
+    })
+}
+
+/// What is stored for one Drive file, for unchanged-file detection.
+pub(crate) struct StoredIdentity {
+    pub parent_title: Option<String>,
+    pub title: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub file_size_bytes: Option<i64>,
+}
+
+pub(crate) fn media_identity_by_cloud_file(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<Option<StoredIdentity>, String> {
+    conn.query_row(
+        "SELECT m.title, m.season_number, m.episode_number, m.file_size_bytes, p.title
+         FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
+         WHERE m.cloud_file_id = ?1 LIMIT 1",
+        params![file_id],
+        |row| {
+            Ok(StoredIdentity {
+                title: row.get(0)?,
+                season: row.get(1)?,
+                episode: row.get(2)?,
+                file_size_bytes: row.get(3)?,
+                parent_title: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn index_archive_entries(
     conn: &Connection,
     archive_id: &str,
     rows: &[MediaRow],
 ) -> Result<usize, String> {
+    // An empty analysis (rate limit, unreadable tail) must never wipe the
+    // episodes a previous good scan indexed.
+    if rows.is_empty() {
+        return Ok(0);
+    }
     let tx = conn
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;

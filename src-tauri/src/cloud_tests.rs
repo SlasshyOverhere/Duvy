@@ -608,6 +608,32 @@ fn archive_analysis_rows_upsert_in_place() {
 }
 
 #[test]
+fn archive_indexed_current_skips_unchanged_archives_only() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let record = archive::ZipArchiveRecord {
+        zip_file_id: "archive-9".into(),
+        filename: "Show.zip".into(),
+        archive_format: "zip".into(),
+        file_size_bytes: Some(4096),
+        last_analyzed: 1,
+        ..archive::ZipArchiveRecord::default()
+    };
+    assert!(!library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
+    library::upsert_zip_archive(&conn, &record).unwrap();
+    assert!(library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
+    assert!(library::archive_indexed_current(&conn, "archive-9", None).unwrap());
+    assert!(!library::archive_indexed_current(&conn, "archive-9", Some(8192)).unwrap());
+
+    let failed = archive::ZipArchiveRecord {
+        last_error: Some("nope".into()),
+        ..record
+    };
+    library::upsert_zip_archive(&conn, &failed).unwrap();
+    assert!(!library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
+}
+
+#[test]
 fn archive_entries_are_idempotent_and_stale_rows_are_deleted() {
     let temp = TempDb::new();
     let conn = temp.open();
@@ -678,9 +704,9 @@ fn a_show_row_survives_archive_reindexing_and_archive_deletion_cleans_up() {
     assert_eq!(library::archive_id_for_media(&conn, show).unwrap(), None);
     assert_eq!(library::archive_id_for_media(&conn, 999).unwrap(), None);
 
-    // Re-indexing with no entries must not delete the show row.
+    // Re-indexing with no entries must not delete the show or its episodes.
     library::index_archive_entries(&conn, "archive-1", &[]).unwrap();
-    assert_eq!(count(&conn, "cloud_media"), 1);
+    assert_eq!(count(&conn, "cloud_media"), 2);
     assert!(library::media_info(&conn, show).is_ok());
 
     library::upsert_zip_archive(

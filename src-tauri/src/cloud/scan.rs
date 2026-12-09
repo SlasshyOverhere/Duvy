@@ -380,7 +380,14 @@ async fn scan_folder(
         match classify(&entry.file) {
             FileKind::Archive => {
                 archive_ids.insert(entry.file.id.clone());
-                if archive::is_archive_file(&entry.file) {
+                let already_current = {
+                    let conn = state.db.conn();
+                    library::archive_indexed_current(&conn, &entry.file.id, entry.file.size)
+                        .unwrap_or(false)
+                };
+                if already_current {
+                    report.skipped += 1;
+                } else if archive::is_archive_file(&entry.file) {
                     if let Err(error) =
                         index_archive(app, state, &entry.file, Some(folder.folder_id.clone()), &mut report)
                             .await
@@ -625,10 +632,11 @@ async fn index_candidates(
         if state.cloud.scan.cancelled() {
             break;
         }
-        let already_indexed = {
+        let stored = {
             let conn = state.db.conn();
-            library::media_by_cloud_file(&conn, &candidate.file.id)?.is_some()
+            library::media_identity_by_cloud_file(&conn, &candidate.file.id)?
         };
+        let already_indexed = stored.is_some();
         let Some(media) = parse::parse_with_folders(&candidate.file.name, &candidate.folders)
         else {
             if already_indexed {
@@ -660,6 +668,35 @@ async fn index_candidates(
                 report.failed += 1;
             }
             continue;
+        }
+        // Already indexed under this name and size: re-enriching and
+        // re-upserting on every poll is pure waste (and quota burn).
+        if let Some(stored) = &stored {
+            let size_same = match (stored.file_size_bytes, candidate.file.size) {
+                (Some(stored_size), Some(now)) => {
+                    stored_size == now.min(i64::MAX as u64) as i64
+                }
+                _ => true,
+            };
+            let unchanged = size_same
+                && match media.kind {
+                    parse::MediaKind::Movie => {
+                        parse::normalize_title(&stored.title)
+                            == parse::normalize_title(&media.title)
+                    }
+                    parse::MediaKind::Episode => {
+                        stored.season == media.season
+                            && stored.episode == media.episode
+                            && stored.parent_title.as_deref().is_some_and(|parent| {
+                                parse::normalize_title(parent)
+                                    == parse::normalize_title(&media.title)
+                            })
+                    }
+                };
+            if unchanged {
+                report.skipped += 1;
+                continue;
+            }
         }
         parsed.push((candidate, media));
     }
@@ -1247,7 +1284,14 @@ async fn sync_changes(
                 };
                 report.scanned += 1;
                 if kind == FileKind::Archive {
-                    if archive::is_archive_file(&file) {
+                    let already_current = {
+                        let conn = state.db.conn();
+                        library::archive_indexed_current(&conn, &file.id, file.size)
+                            .unwrap_or(false)
+                    };
+                    if already_current {
+                        report.skipped += 1;
+                    } else if archive::is_archive_file(&file) {
                         if let Err(error) =
                             index_archive(app, state, &file, Some(root), &mut report).await
                         {
