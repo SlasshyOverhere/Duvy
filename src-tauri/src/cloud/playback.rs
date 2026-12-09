@@ -39,6 +39,89 @@ pub struct CloudStream {
     pub title: String,
 }
 
+/// One Drive copy of a title, offered in the main Duvy source picker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDriveSource {
+    pub cloud_id: i64,
+    pub label: String,
+    pub size_bytes: Option<i64>,
+}
+
+/// Splits a main-app meta id into the ids Cloud rows are matched by:
+/// `tt…` is IMDb, `tmdb:movie:123` / `tmdb:series:123` is TMDB.
+fn meta_id_keys(meta_id: &str, imdb_id: Option<&str>) -> (Option<String>, Option<i64>) {
+    let meta_id = meta_id.trim();
+    let imdb = imdb_id
+        .map(str::trim)
+        .filter(|value| value.starts_with("tt"))
+        .map(str::to_string)
+        .or_else(|| meta_id.starts_with("tt").then(|| meta_id.to_string()));
+    let tmdb = meta_id
+        .strip_prefix("tmdb:")
+        .and_then(|rest| rest.rsplit(':').next())
+        .and_then(|digits| digits.parse::<i64>().ok())
+        .or_else(|| {
+            meta_id
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0)
+        });
+    (imdb, tmdb)
+}
+
+pub(crate) fn drive_sources_for(
+    conn: &Connection,
+    meta_id: &str,
+    imdb_id: Option<&str>,
+    season: Option<i64>,
+    episode: Option<i64>,
+) -> Result<Vec<CloudDriveSource>, String> {
+    let (imdb, tmdb) = meta_id_keys(meta_id, imdb_id);
+    let episode_query = season.is_some() && episode.is_some();
+    let sql = if episode_query {
+        "SELECT m.id, COALESCE(NULLIF(m.episode_title, ''), m.title), m.file_size_bytes
+         FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
+         WHERE m.media_type = 'tvepisode' AND m.season_number = ?3 AND m.episode_number = ?4
+           AND ((?1 IS NOT NULL AND (m.tmdb_id = ?1 OR p.tmdb_id = ?1))
+                OR (?2 IS NOT NULL AND (m.imdb_id = ?2 OR p.imdb_id = ?2)))
+         ORDER BY m.id"
+    } else {
+        "SELECT m.id, m.title, m.file_size_bytes
+         FROM cloud_media m
+         WHERE m.media_type = 'movie'
+           AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
+                OR (?2 IS NOT NULL AND m.imdb_id = ?2))
+         ORDER BY m.id"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
+    let values: Vec<rusqlite::types::Value> = if episode_query {
+        vec![
+            tmdb.map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+            imdb.clone().map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+            season.map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+            episode.map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+        ]
+    } else {
+        vec![
+            tmdb.map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+            imdb.clone().map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
+        ]
+    };
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            Ok(CloudDriveSource {
+                cloud_id: row.get(0)?,
+                label: row.get(1)?,
+                size_bytes: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // Handles
 // ---------------------------------------------------------------------------
@@ -522,6 +605,20 @@ pub async fn cloud_stream_url(
     stream(&app, &state, id).await
 }
 
+/// Drive copies of a title for the main Duvy source picker, matched by the
+/// TMDB/IMDb ids the metadata carries.
+#[tauri::command]
+pub async fn cloud_streams_for(
+    meta_id: String,
+    imdb_id: Option<String>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<Vec<CloudDriveSource>, String> {
+    let conn = state.db.conn();
+    drive_sources_for(&conn, &meta_id, imdb_id.as_deref(), season, episode)
+}
+
 #[tauri::command]
 pub async fn cloud_stop_stream(state: State<'_, AppState>) -> Result<(), String> {
     state.cloud.stream.stop();
@@ -612,6 +709,71 @@ mod tests {
                 assert!(parse_handle(junk).is_err(), "{junk}");
             }
         }
+    }
+
+    #[test]
+    fn drive_sources_match_by_tmdb_and_imdb_for_movies_and_episodes() {
+        let temp = TempDb::new();
+        let conn = temp.open();
+        let movie = library::upsert_media(
+            &conn,
+            &library::MediaRow {
+                media_type: "movie".into(),
+                title: "Apocalypto".into(),
+                tmdb_id: Some(1579),
+                imdb_id: Some("tt0479043".into()),
+                cloud_file_id: Some("file-apocalypto".into()),
+                file_size_bytes: Some(36_164_698_287),
+                ..library::MediaRow::default()
+            },
+        )
+        .unwrap();
+        let show = library::upsert_media(
+            &conn,
+            &library::MediaRow {
+                media_type: "tvshow".into(),
+                title: "The 8 Show".into(),
+                tmdb_id: Some(156484),
+                imdb_id: Some("tt29929539".into()),
+                cloud_file_id: Some("file-show".into()),
+                ..library::MediaRow::default()
+            },
+        )
+        .unwrap();
+        library::upsert_media(
+            &conn,
+            &library::MediaRow {
+                parent_id: Some(show),
+                media_type: "tvepisode".into(),
+                title: "S01E01".into(),
+                episode_title: Some("Money Game".into()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                tmdb_id: Some(156484),
+                imdb_id: Some("tt29929539".into()),
+                cloud_file_id: Some("file-e01".into()),
+                ..library::MediaRow::default()
+            },
+        )
+        .unwrap();
+
+        let by_imdb = drive_sources_for(&conn, "tt0479043", None, None, None).unwrap();
+        assert_eq!(by_imdb.len(), 1);
+        assert_eq!(by_imdb[0].cloud_id, movie);
+
+        let by_tmdb = drive_sources_for(&conn, "tmdb:movie:1579", None, None, None).unwrap();
+        assert_eq!(by_tmdb.len(), 1);
+        assert_eq!(by_tmdb[0].label, "Apocalypto");
+
+        let episode = drive_sources_for(&conn, "tt29929539", None, Some(1), Some(1)).unwrap();
+        assert_eq!(episode.len(), 1);
+        assert_eq!(episode[0].label, "Money Game");
+
+        let wrong_episode =
+            drive_sources_for(&conn, "tt29929539", None, Some(1), Some(2)).unwrap();
+        assert!(wrong_episode.is_empty());
+        let unknown = drive_sources_for(&conn, "tt0000001", None, None, None).unwrap();
+        assert!(unknown.is_empty());
     }
 
     #[test]

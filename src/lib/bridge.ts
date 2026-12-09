@@ -14,6 +14,7 @@ import type {
   CloudScanStatus,
   CloudSettings,
   CloudStats,
+  CloudDriveSource,
   CloudStream,
   DdlSource,
   DdlValidation,
@@ -629,6 +630,19 @@ export const api = {
      * The proxy must be stopped when playback ends; `stopStream` does that.
      */
     streamUrl: (id: number) => call<CloudStream>("cloud_stream_url", { id }),
+    /** Drive copies of a title, matched by TMDB/IMDb id, for the source picker. */
+    streamsFor: (
+      metaId: string,
+      imdbId?: string | null,
+      season?: number | null,
+      episode?: number | null,
+    ) =>
+      call<CloudDriveSource[]>("cloud_streams_for", {
+        metaId,
+        imdbId: imdbId ?? null,
+        season: season ?? null,
+        episode: episode ?? null,
+      }),
     /** Stops any Cloud stream proxy. Safe when nothing is running. */
     stopStream: () => call<null>("cloud_stop_stream"),
 
@@ -677,3 +691,30 @@ export const api = {
     downloadOpen: (id: string) => call<null>("cloud_download_open", { id }),
   },
 };
+
+/** The addon name the main source picker groups Drive copies under. */
+export const DRIVE_SOURCE_ADDON = "Google Drive";
+
+/** A Drive copy as a picker row; `url` is a `duvy-cloud://<id>` handle. */
+export function cloudStreamOption(source: CloudDriveSource): StreamOption {
+  return {
+    addon: DRIVE_SOURCE_ADDON,
+    name: source.label,
+    title: source.label,
+    description: "Your Google Drive copy",
+    url: `duvy-cloud://${source.cloudId}`,
+    quality: "Drive",
+    sizeBytes: source.sizeBytes ?? null,
+    languages: [],
+    badges: [],
+    cached: false,
+    playable: true,
+    score: 1000,
+  };
+}
+
+/** The media id behind a `duvy-cloud://<id>` picker row, or null. */
+export function cloudIdFromUrl(url: string | null | undefined): number | null {
+  const match = url ? /^duvy-cloud:\/\/(\d+)$/.exec(url.trim()) : null;
+  return match ? Number(match[1]) : null;
+}

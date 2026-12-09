@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, isTauri, validUpdate } from "./bridge";
+import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./bridge";
 import { rememberedLogo } from "./art";
 import { errorMessage, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
@@ -133,6 +133,10 @@ interface Store {
   resumeEntry: (entry: ProgressItem) => Promise<void>;
   buildSession: (details: Details, video: Video | null) => PlaybackSession;
   resolveStream: (stream: StreamOption) => Promise<string>;
+  /** Resolves a Google Drive picker row; null when the row is not one. */
+  resolveCloudStream: (
+    stream: StreamOption,
+  ) => Promise<{ url: string; startAt: number; cloudId: number } | null>;
   /** The source behind what is playing now; the next episode prefers its pack. */
   playingSource: StreamOption | null;
   /** The exact link mpv opened, after debrid or the local engine resolved it. */
@@ -1369,6 +1373,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    */
   const resolveStream = useCallback(
     async (stream: StreamOption): Promise<string> => {
+      // A Google Drive row carries a duvy-cloud:// handle, resolved to the
+      // loopback proxy the player can open.
+      const cloudId = cloudIdFromUrl(stream.url);
+      if (cloudId !== null) {
+        const resolved = await api.cloud.streamUrl(cloudId);
+        setPlayingSource(stream);
+        return resolved.url;
+      }
       // Some addons put a magnet or a bare hash in `url`; both are torrents.
       const raw = stream.url ?? "";
       const magnetUrl = /^magnet:/i.test(raw);
@@ -1410,6 +1422,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const url = await api.debrid.resolve(magnet);
       setPlayingSource(stream);
       return url;
+    },
+    [],
+  );
+
+  const resolveCloudStream = useCallback(
+    async (
+      stream: StreamOption,
+    ): Promise<{ url: string; startAt: number; cloudId: number } | null> => {
+      const cloudId = cloudIdFromUrl(stream.url);
+      if (cloudId === null) return null;
+      const resolved = await api.cloud.streamUrl(cloudId);
+      setPlayingSource(stream);
+      return { url: resolved.url, startAt: resolved.startAt, cloudId };
     },
     [],
   );
@@ -1456,10 +1481,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             null;
           if (!video) throw new Error("This show has no episodes listed yet.");
         }
-        const session = sessionFor(details, video);
+        let session = sessionFor(details, video);
         const memory = liveMemory(rememberedSource(session.key), addons);
         const stored = progressFor(session.key);
-        const resume =
+        let resume =
           settings?.autoResume && !fromStart
             ? resumePosition(stored?.position ?? 0, stored?.duration ?? 0)
             : 0;
@@ -1485,16 +1510,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               imdbId: details.imdbId,
             }));
           if (startToken.current !== token) return;
+          // The viewer's own Drive copies ride along as extra sources, so a
+          // remembered or preferred Drive source can win the hunt too.
+          const cloudOptions = isTauri()
+            ? await api.cloud
+                .streamsFor(
+                  details.imdbId ?? details.id,
+                  details.imdbId,
+                  session.season,
+                  session.episode,
+                )
+                .then((rows) => rows.map(cloudStreamOption))
+                .catch(() => [])
+            : [];
+          const allOptions = [...options, ...cloudOptions];
           const found = pickSource(
-            options,
+            allOptions,
             settings?.preferredQuality ?? "auto",
             playingSource,
             memory,
             rememberedPack(session.key),
           );
-          if (!found) throw noSourceError(options);
+          if (!found) throw noSourceError(allOptions);
           url = await resolveStream(found);
           source = found;
+        }
+        if (source) {
+          const cloud = await resolveCloudStream(source);
+          if (cloud) {
+            url = cloud.url;
+            session = { ...session, cloudId: cloud.cloudId };
+            if (!fromStart && settings?.autoResume) resume = cloud.startAt;
+          }
         }
         if (!url || !source) {
           note("hunt resolved nothing", { session: session.key });
@@ -1533,6 +1580,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       progress,
       progressFor,
       resolveStream,
+      resolveCloudStream,
       settings?.autoResume,
       settings?.preferredQuality,
       playingSource,
@@ -1651,6 +1699,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       notify,
       playRequest,
       resolveStream,
+      resolveCloudStream,
       settings?.preferredQuality,
       playingSource,
     ],
@@ -1703,6 +1752,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       resumeEntry,
       buildSession,
       resolveStream,
+      resolveCloudStream,
       playingSource,
       playingUrl,
     }),
@@ -1752,6 +1802,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       resumeEntry,
       buildSession,
       resolveStream,
+      resolveCloudStream,
       playingSource,
       playingUrl,
     ],

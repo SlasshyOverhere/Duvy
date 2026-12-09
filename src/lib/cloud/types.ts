@@ -174,6 +174,13 @@ export interface CloudStream {
   title: string;
 }
 
+/** One Drive copy of a title, offered in the main Duvy source picker. */
+export interface CloudDriveSource {
+  cloudId: number;
+  label: string;
+  sizeBytes?: number | null;
+}
+
 /** The stages a deflated archive entry goes through before playback. */
 export type CloudPreparePhase = "downloading" | "extracting" | "ready" | "cancelled";
 
