@@ -220,12 +220,14 @@ function MediaRow({
   hasItems,
   detail,
   empty,
+  scrollKey,
   children,
 }: {
   title: string;
   hasItems: boolean;
   detail?: ReactNode;
   empty: ReactNode;
+  scrollKey?: string | null;
   children: ReactNode;
 }) {
   if (!hasItems) {
@@ -237,7 +239,7 @@ function MediaRow({
     );
   }
   return (
-    <Row title={title} detail={detail}>
+    <Row title={title} detail={detail} scrollKey={scrollKey}>
       {children}
     </Row>
   );
@@ -332,6 +334,7 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
 
           <MediaRow
             title="Recently added"
+            scrollKey={recentItems[0]?.key ?? null}
             hasItems={recentItems.length > 0}
             detail={<span className="row-detail">Newest first</span>}
             empty="Nothing indexed yet. Scan a Drive folder and its videos appear here."

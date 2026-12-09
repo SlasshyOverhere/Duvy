@@ -962,17 +962,34 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const loadHomeRows = useCallback(async (): Promise<void> => {
     if (!available) return;
     const run = ++rowsGen.current;
-    const [recent, cont] = await Promise.allSettled([
-      api.cloud.recentlyAdded(ROW_LIMIT),
-      api.cloud.continueWatching(ROW_LIMIT),
-    ]);
-    if (!mounted.current || run !== rowsGen.current) return;
-    if (recent.status === "fulfilled") setRecentlyAdded(normalizeMediaList(recent.value));
-    if (cont.status === "fulfilled") setContinueWatching(normalizeMediaList(cont.value));
-    const problem = [recent, cont].find((result) => result.status === "rejected");
-    if (problem && problem.status === "rejected") {
-      fail(errorMessage(problem.reason, "Could not load the Cloud home rows."));
-    }
+    // Land each row as soon as its own fetch resolves: waiting for both
+    // lets one slow invoke stall Recently Added behind the generation
+    // guard, which is how the mounted view stayed stale while stats moved.
+    const recent = api.cloud.recentlyAdded(ROW_LIMIT).then(
+      (value) => {
+        if (mounted.current && run === rowsGen.current) {
+          setRecentlyAdded(normalizeMediaList(value));
+        }
+      },
+      (error: unknown) => {
+        if (mounted.current && run === rowsGen.current) {
+          fail(errorMessage(error, "Could not load the Cloud home rows."));
+        }
+      },
+    );
+    const cont = api.cloud.continueWatching(ROW_LIMIT).then(
+      (value) => {
+        if (mounted.current && run === rowsGen.current) {
+          setContinueWatching(normalizeMediaList(value));
+        }
+      },
+      (error: unknown) => {
+        if (mounted.current && run === rowsGen.current) {
+          fail(errorMessage(error, "Could not load the Cloud home rows."));
+        }
+      },
+    );
+    await Promise.allSettled([recent, cont]);
   }, [available, fail]);
 
   const loadLibrary = useCallback(
