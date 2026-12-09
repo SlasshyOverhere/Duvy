@@ -1,12 +1,12 @@
 //! Cloud store tests: schema, upserts, the failure log, progress and the
 //! library queries, against a real temp database like `db_tests`.
 
-use crate::cloud::{archive, ddl, downloads, enrich, library, parse, tools};
+use crate::cloud::{archive, ddl, downloads, enrich, library, parse, scan, tools};
 use crate::db;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct TempDb {
@@ -328,12 +328,146 @@ fn the_library_filters_by_type_parent_and_query() {
     assert_eq!(stats.bytes, 1234);
 
     let recent = library::recently_added(&conn, 10).unwrap();
-    assert_eq!(recent.len(), 2, "files, not the show row");
-    assert!(recent.iter().any(|row| row.id == episode));
+    assert_eq!(recent.len(), 2, "one card per piece of content");
+    assert!(recent.iter().any(|row| row.id == show));
+    assert!(recent.iter().all(|row| row.id != episode));
 
     let searched = library::search(&conn, "S01E02").unwrap();
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].id, episode);
+}
+
+#[test]
+fn recently_added_is_one_card_per_top_level_row_ordered_by_newest_episode() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let movie = library::upsert_media(&conn, &movie_row("movie-file", "A Film")).unwrap();
+    let parsed = parse::parse_with_folders("Some.Show.S01E01.mkv", &[]).unwrap();
+    let show = library::find_or_create_show(&conn, Some("folder-1"), &parsed, None).unwrap();
+
+    let mut episodes = Vec::new();
+    for number in 1..=3 {
+        episodes.push(
+            library::upsert_media(
+                &conn,
+                &library::MediaRow {
+                    parent_id: Some(show),
+                    media_type: "tvepisode".into(),
+                    title: format!("S01E0{number}"),
+                    season_number: Some(1),
+                    episode_number: Some(number),
+                    cloud_file_id: Some(format!("episode-{number}")),
+                    ..library::MediaRow::default()
+                },
+            )
+            .unwrap(),
+        );
+    }
+    let set_indexed_at = |id: i64, at: i64| {
+        conn.execute(
+            "UPDATE cloud_media SET indexed_at = ?1 WHERE id = ?2",
+            rusqlite::params![at, id],
+        )
+        .unwrap();
+    };
+    // The show row itself is old; its newest episode (3000) puts it first.
+    set_indexed_at(show, 500);
+    set_indexed_at(episodes[0], 1000);
+    set_indexed_at(episodes[1], 3000);
+    set_indexed_at(episodes[2], 1500);
+    set_indexed_at(movie, 2000);
+
+    let recent = library::recently_added(&conn, 10).unwrap();
+    let ids: Vec<i64> = recent.iter().map(|row| row.id).collect();
+    assert_eq!(ids, vec![show, movie], "show once, then the movie");
+    assert_eq!(recent[0].media_type, "tvshow");
+    assert_eq!(recent[1].media_type, "movie");
+
+    // Once no episode is newer than the movie, the movie leads instead.
+    set_indexed_at(episodes[1], 900);
+    let recent = library::recently_added(&conn, 10).unwrap();
+    let ids: Vec<i64> = recent.iter().map(|row| row.id).collect();
+    assert_eq!(ids, vec![movie, show]);
+}
+
+#[test]
+fn adaptive_window_grows_on_success_streaks_and_halves_on_failure() {
+    let mut window = scan::AdaptiveWindow::new();
+    assert_eq!(window.window, 4);
+    assert!((8..=16).contains(&window.ceiling));
+    for _ in 0..8 {
+        window.on_success();
+    }
+    assert_eq!(window.window, 5);
+    for _ in 0..8 {
+        window.on_success();
+    }
+    assert_eq!(window.window, 6);
+    window.on_failure();
+    assert_eq!(window.window, 3);
+    window.on_failure();
+    assert_eq!(window.window, 2, "floor is 2");
+    window.on_failure();
+    assert_eq!(window.window, 2);
+
+    let mut capped = scan::AdaptiveWindow::new();
+    for _ in 0..1000 {
+        capped.on_success();
+    }
+    assert_eq!(capped.window, capped.ceiling);
+    assert_eq!(capped.stats().max_window, capped.ceiling);
+}
+
+#[tokio::test]
+async fn adaptive_map_preserves_order_and_bounds_concurrency() {
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (results, stats) = scan::bounded_map_adaptive((0..64usize).collect(), {
+        let live = live.clone();
+        let peak = peak.clone();
+        move |index, item| {
+            let live = live.clone();
+            let peak = peak.clone();
+            async move {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                live.fetch_sub(1, Ordering::SeqCst);
+                (index, item * 10, item % 3 != 0)
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        results,
+        (0..64usize).map(|item| item * 10).collect::<Vec<_>>()
+    );
+    // Ok-flag propagation: multiples of 3 fail (22 of 0..64), the rest pass.
+    assert_eq!(stats.failures, 22);
+    assert_eq!(stats.successes, 42);
+    assert_eq!(stats.initial_window, 4);
+    assert!((8..=16).contains(&stats.ceiling));
+    assert!(stats.max_window <= stats.ceiling);
+    assert!(stats.final_window >= 2 && stats.final_window <= stats.ceiling);
+    let observed = peak.load(Ordering::SeqCst);
+    assert!(observed > 1, "futures actually overlapped");
+    assert!(observed <= stats.max_window && observed <= stats.ceiling);
+}
+
+#[tokio::test]
+async fn adaptive_map_grows_its_window_after_every_eight_successes() {
+    let (results, stats) =
+        scan::bounded_map_adaptive((0..64usize).collect(), |index, item| async move {
+            tokio::task::yield_now().await;
+            (index, item, true)
+        })
+        .await;
+    assert_eq!(results, (0..64usize).collect::<Vec<_>>());
+    assert_eq!(stats.successes, 64);
+    assert_eq!(stats.failures, 0);
+    // 64 successes grow the window 8 times from 4, capped at the ceiling.
+    assert_eq!(stats.final_window, (4 + 8).min(stats.ceiling));
+    assert_eq!(stats.max_window, stats.final_window);
 }
 
 #[test]

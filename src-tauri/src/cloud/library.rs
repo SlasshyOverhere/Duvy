@@ -913,8 +913,8 @@ pub(crate) fn recently_added(conn: &Connection, limit: i64) -> Result<Vec<CloudM
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {MEDIA_COLUMNS} FROM cloud_media m
-             WHERE m.media_type IN ('movie', 'tvepisode')
-             ORDER BY m.indexed_at DESC, m.id DESC LIMIT ?1"
+             WHERE m.media_type IN ('movie', 'tvshow')
+             ORDER BY COALESCE((SELECT MAX(c.indexed_at) FROM cloud_media c WHERE c.parent_id = m.id), m.indexed_at) DESC, m.id DESC LIMIT ?1"
         ))
         .map_err(|error| error.to_string())?;
     let rows = stmt

@@ -7,9 +7,12 @@
 use super::{archive, drive, enrich, library, parse, settings};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use tauri::{AppHandle, Emitter, State};
 
 /// The `changes.list` page token lives here between polls.
@@ -17,8 +20,11 @@ pub(crate) const CHANGES_TOKEN_KEY: &str = "drive_changes_token";
 pub(crate) const ARCHIVE_REASON: &str = "Archive indexing arrives in P2";
 const SCAN_LOCKED: &str =
     "A Cloud scan is already running. Wait for it to finish or cancel it.";
-/// Drive quota is the scarce thing here: four files in flight, not four hundred.
-const BATCH: usize = 4;
+/// Adaptive window start: four in flight, growing on success (see
+/// `bounded_map_adaptive`). Drive quota stays protected by the ceiling.
+const INITIAL_WINDOW: usize = 4;
+const MIN_WINDOW: usize = 2;
+const SUCCESS_STREAK_TO_GROW: usize = 8;
 const MAX_DEPTH: usize = 32;
 const MAX_FILES: usize = 100_000;
 const FAILURE_RETRY_LIMIT: i64 = 250;
@@ -181,34 +187,56 @@ struct DriveEntry {
     folders: Vec<String>,
 }
 
+/// Breadth-first walk: each level's folders are listed in parallel via the
+/// adaptive map, results kept in batch order. Cancellation or the file cap
+/// stops with whatever was collected, exactly like the old sequential walk.
 async fn walk(
     state: &AppState,
     folder_id: &str,
-    path: &mut Vec<String>,
     out: &mut Vec<DriveEntry>,
     seen: &mut HashSet<String>,
-    depth: usize,
 ) -> Result<(), String> {
-    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+    if out.len() >= MAX_FILES {
         return Ok(());
     }
-    let children = drive::list_folder(state, folder_id).await?;
-    for child in children {
-        if out.len() >= MAX_FILES || state.cloud.scan.cancelled() {
+    seen.insert(folder_id.to_string());
+    // (folder id, names from the tracked root to this folder, depth)
+    let mut queue: VecDeque<(String, Vec<String>, usize)> = VecDeque::new();
+    queue.push_back((folder_id.to_string(), Vec::new(), 0));
+    while !queue.is_empty() {
+        if state.cloud.scan.cancelled() {
             return Ok(());
         }
-        if !seen.insert(child.id.clone()) {
-            continue;
-        }
-        if child.is_folder() {
-            path.push(child.name.clone());
-            Box::pin(walk(state, &child.id, path, out, seen, depth + 1)).await?;
-            path.pop();
-        } else {
-            out.push(DriveEntry {
-                file: child,
-                folders: path.clone(),
-            });
+        let batch: Vec<(String, Vec<String>, usize)> = queue.drain(..).collect();
+        let (listings, _stats) =
+            bounded_map_adaptive(batch, move |index, (id, path, depth)| async move {
+                let result = drive::list_folder(state, &id).await;
+                let success = result.is_ok();
+                (index, (result, path, depth), success)
+            })
+            .await;
+        for (result, path, depth) in listings {
+            let children = result?;
+            for child in children {
+                if out.len() >= MAX_FILES || state.cloud.scan.cancelled() {
+                    return Ok(());
+                }
+                if !seen.insert(child.id.clone()) {
+                    continue;
+                }
+                if child.is_folder() {
+                    if depth + 1 <= MAX_DEPTH {
+                        let mut sub_path = path.clone();
+                        sub_path.push(child.name.clone());
+                        queue.push_back((child.id.clone(), sub_path, depth + 1));
+                    }
+                } else {
+                    out.push(DriveEntry {
+                        file: child,
+                        folders: path.clone(),
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -340,16 +368,7 @@ async fn scan_folder(
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    let mut path = Vec::new();
-    walk(
-        state,
-        &folder.folder_id,
-        &mut path,
-        &mut entries,
-        &mut seen,
-        0,
-    )
-    .await?;
+    walk(state, &folder.folder_id, &mut entries, &mut seen).await?;
     report.scanned = entries.len() as i64;
 
     let mut fresh_candidates = Vec::new();
@@ -458,37 +477,136 @@ async fn scan_folder(
 // Indexing
 // ---------------------------------------------------------------------------
 
-/// Bounded fan-out that keeps the input order: Drive quota is protected by
-/// running at most `limit` futures at once.
-async fn bounded_map<I, O, F, Fut>(items: Vec<I>, limit: usize, make: F) -> Vec<O>
+/// Ceiling for the AIMD window: twice the CPU count, clamped to 8..=16.
+pub(crate) fn adaptive_ceiling() -> usize {
+    let doubled = std::thread::available_parallelism()
+        .map(|count| count.get().saturating_mul(2))
+        .unwrap_or(8);
+    doubled.clamp(8, 16)
+}
+
+/// AIMD window state, owned by the map's single loop (never by workers).
+#[derive(Debug)]
+pub(crate) struct AdaptiveWindow {
+    pub(crate) window: usize,
+    pub(crate) ceiling: usize,
+    streak: usize,
+    pub(crate) successes: usize,
+    pub(crate) failures: usize,
+    pub(crate) max_window: usize,
+}
+
+impl AdaptiveWindow {
+    pub(crate) fn new() -> Self {
+        let ceiling = adaptive_ceiling();
+        let window = INITIAL_WINDOW.clamp(MIN_WINDOW, ceiling);
+        Self {
+            window,
+            ceiling,
+            streak: 0,
+            successes: 0,
+            failures: 0,
+            max_window: window,
+        }
+    }
+
+    pub(crate) fn on_success(&mut self) {
+        self.successes += 1;
+        self.streak += 1;
+        if self.streak >= SUCCESS_STREAK_TO_GROW {
+            self.window = (self.window + 1).min(self.ceiling);
+            self.max_window = self.max_window.max(self.window);
+            self.streak = 0;
+        }
+    }
+
+    pub(crate) fn on_failure(&mut self) {
+        self.failures += 1;
+        self.window = (self.window / 2).max(MIN_WINDOW).min(self.ceiling);
+        self.streak = 0;
+    }
+
+    pub(crate) fn stats(&self) -> AdaptiveStats {
+        AdaptiveStats {
+            initial_window: INITIAL_WINDOW.clamp(MIN_WINDOW, self.ceiling),
+            final_window: self.window,
+            max_window: self.max_window,
+            ceiling: self.ceiling,
+            successes: self.successes,
+            failures: self.failures,
+        }
+    }
+}
+
+impl Default for AdaptiveWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdaptiveStats {
+    pub(crate) initial_window: usize,
+    pub(crate) final_window: usize,
+    pub(crate) max_window: usize,
+    pub(crate) ceiling: usize,
+    pub(crate) successes: usize,
+    pub(crate) failures: usize,
+}
+
+/// Bounded fan-out that keeps the input order and adapts its own limit:
+/// each future reports `(index, output, success)`; the window starts at
+/// `INITIAL_WINDOW`, grows by one per 8 consecutive successes up to the
+/// ceiling, and halves (floor `MIN_WINDOW`) on any failure. Futures are
+/// polled locally in this one loop, so callers may borrow non-'static state.
+pub(crate) async fn bounded_map_adaptive<I, O, F, Fut>(
+    items: Vec<I>,
+    make: F,
+) -> (Vec<O>, AdaptiveStats)
 where
-    I: Send + 'static,
-    O: Send + 'static,
-    F: Fn(usize, I) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = (usize, O)> + Send + 'static,
+    F: Fn(usize, I) -> Fut,
+    Fut: Future<Output = (usize, O, bool)> + Send,
 {
-    let limit = limit.max(1);
     let mut slots: Vec<Option<O>> = (0..items.len()).map(|_| None).collect();
     let mut pending = items.into_iter().enumerate();
-    let mut set = tokio::task::JoinSet::new();
-    loop {
-        while set.len() < limit {
+    let mut inflight: Vec<Pin<Box<Fut>>> = Vec::new();
+    let mut window = AdaptiveWindow::new();
+    std::future::poll_fn(|cx: &mut Context<'_>| loop {
+        while inflight.len() < window.window {
             let Some((index, item)) = pending.next() else {
                 break;
             };
-            let make = make.clone();
-            set.spawn(async move { make(index, item).await });
+            inflight.push(Box::pin(make(index, item)));
         }
-        let Some(joined) = set.join_next().await else {
-            break;
-        };
-        if let Ok((index, output)) = joined
-            && let Some(slot) = slots.get_mut(index)
-        {
-            *slot = Some(output);
+        if inflight.is_empty() {
+            return Poll::Ready(());
         }
-    }
-    slots.into_iter().flatten().collect()
+        let mut progressed = false;
+        let mut i = 0;
+        while i < inflight.len() {
+            match inflight[i].as_mut().poll(cx) {
+                Poll::Ready((index, output, success)) => {
+                    if let Some(slot) = slots.get_mut(index) {
+                        *slot = Some(output);
+                    }
+                    if success {
+                        window.on_success();
+                    } else {
+                        window.on_failure();
+                    }
+                    inflight.swap_remove(i);
+                    progressed = true;
+                }
+                Poll::Pending => i += 1,
+            }
+        }
+        if !progressed {
+            return Poll::Pending;
+        }
+    })
+    .await;
+    let results = slots.into_iter().flatten().collect();
+    (results, window.stats())
 }
 
 async fn index_candidates(
@@ -566,7 +684,7 @@ async fn index_candidates(
             show_requests.push((key, media.title.clone(), media.year));
         }
     }
-    let resolved = bounded_map(show_requests, BATCH, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -574,7 +692,8 @@ async fn index_candidates(
             let tmdb_key = tmdb_key.clone();
             async move {
                 let metadata = enrich::match_title(&client, &tmdb_key, &title, year, true).await;
-                (index, (show_key, metadata))
+                let success = metadata.is_some();
+                (index, (show_key, metadata), success)
             }
         }
     })
@@ -608,7 +727,7 @@ async fn index_candidates(
         cached
     };
 
-    let enriched = bounded_map(parsed, BATCH, {
+    let (enriched, _stats) = bounded_map_adaptive(parsed, {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
@@ -621,16 +740,17 @@ async fn index_candidates(
             async move {
                 match media.kind {
                     parse::MediaKind::Movie => {
-                        let playable = enrich::match_title(
+                        let matched = enrich::match_title(
                             &client,
                             &tmdb_key,
                             &media.title,
                             media.year,
                             false,
                         )
-                        .await
-                        .unwrap_or_default();
-                        (index, (candidate, media, None, playable))
+                        .await;
+                        let success = matched.is_some();
+                        let playable = matched.unwrap_or_default();
+                        (index, (candidate, media, None, playable), success)
                     }
                     parse::MediaKind::Episode => {
                         let show_key = parse::normalize_title(&media.title);
@@ -646,7 +766,8 @@ async fn index_candidates(
                                 None => enrich::MediaMetadata::default(),
                             },
                         };
-                        (index, (candidate, media, show, playable))
+                        let success = playable != enrich::MediaMetadata::default();
+                        (index, (candidate, media, show, playable), success)
                     }
                 }
             }
@@ -798,7 +919,7 @@ async fn index_archive(
         .map(|settings| settings.tmdb_api_key)
         .unwrap_or_default();
 
-    let resolved = bounded_map(show_requests, BATCH, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -806,7 +927,8 @@ async fn index_archive(
             let tmdb_key = tmdb_key.clone();
             async move {
                 let metadata = enrich::match_title(&client, &tmdb_key, &title, year, true).await;
-                (index, (show_key, metadata))
+                let success = metadata.is_some();
+                (index, (show_key, metadata), success)
             }
         }
     })
@@ -840,7 +962,7 @@ async fn index_archive(
         cached
     };
 
-    let enriched = bounded_map(entries, BATCH, {
+    let (enriched, _stats) = bounded_map_adaptive(entries, {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
@@ -853,16 +975,17 @@ async fn index_archive(
             async move {
                 match entry.parsed.kind {
                     parse::MediaKind::Movie => {
-                        let metadata = enrich::match_title(
+                        let matched = enrich::match_title(
                             &client,
                             &tmdb_key,
                             &entry.parsed.title,
                             entry.parsed.year,
                             false,
                         )
-                        .await
-                        .unwrap_or_default();
-                        (index, (entry, None, metadata))
+                        .await;
+                        let success = matched.is_some();
+                        let metadata = matched.unwrap_or_default();
+                        (index, (entry, None, metadata), success)
                     }
                     parse::MediaKind::Episode => {
                         let show_key = parse::normalize_title(&entry.parsed.title);
@@ -880,7 +1003,8 @@ async fn index_archive(
                                 None => enrich::MediaMetadata::default(),
                             },
                         };
-                        (index, (entry, show, playable))
+                        let success = playable != enrich::MediaMetadata::default();
+                        (index, (entry, show, playable), success)
                     }
                 }
             }
