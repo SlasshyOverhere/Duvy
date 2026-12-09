@@ -19,6 +19,7 @@ import {
   IDLE_SCAN_STATUS,
   type CloudCacheInfo,
   type CloudDriveAccount,
+  type CloudDriveFolder,
   type CloudDriveStatus,
   type CloudFolder,
   type CloudLibraryFilter,
@@ -32,6 +33,7 @@ import {
   type DdlSource,
   type DdlValidation,
   type DownloadJob,
+  WHOLE_DRIVE_FOLDER_ID,
   isDownloadActive,
 } from "./types";
 
@@ -45,6 +47,26 @@ const NO_PREPARE: ReadonlyMap<number, CloudPrepareState> = new Map();
 const PREPARE_LINGER_MS = 900;
 // The Downloads view's folder choice, kept across Cloud mounts.
 const DOWNLOAD_DIR_KEY = "duvy.cloud.downloadDir";
+// Set when the user removes the whole-Drive folder on purpose: the automatic
+// whole-Drive default must not put it straight back.
+const WHOLE_DRIVE_OPT_OUT_KEY = "duvy.cloud.wholeDrive.v1";
+
+function wholeDriveOptedOut(): boolean {
+  try {
+    return localStorage.getItem(WHOLE_DRIVE_OPT_OUT_KEY) === "off";
+  } catch {
+    return false;
+  }
+}
+
+function setWholeDriveOptedOut(off: boolean): void {
+  try {
+    if (off) localStorage.setItem(WHOLE_DRIVE_OPT_OUT_KEY, "off");
+    else localStorage.removeItem(WHOLE_DRIVE_OPT_OUT_KEY);
+  } catch {
+    // Storage unavailable: the default simply re-applies next launch.
+  }
+}
 
 function storedDownloadDir(): string {
   try {
@@ -169,6 +191,24 @@ function normalizeFolders(value: unknown): CloudFolder[] {
   for (const entry of value) {
     const folder = normalizeFolder(entry);
     if (folder) out.push(folder);
+  }
+  return out;
+}
+
+function normalizeDriveFolders(value: unknown): CloudDriveFolder[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: CloudDriveFolder[] = [];
+  for (const entry of value) {
+    const raw = row(entry);
+    const id = readString(raw.id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: readString(raw.name).trim() || "Untitled folder",
+      modifiedTime: readString(raw.modifiedTime).trim() || null,
+    });
   }
   return out;
 }
@@ -439,6 +479,14 @@ export interface CloudStore {
 
   // --- P1 library surface ---
   folders: CloudFolder[];
+  /** Whether the tracked-folder list has loaded at least once. */
+  foldersLoaded: boolean;
+  /** Every folder in the account, for the picker; empty until loaded. */
+  driveFolders: CloudDriveFolder[];
+  driveFoldersLoading: boolean;
+  loadDriveFolders: () => Promise<void>;
+  /** Tracks the whole Drive ("root") if needed, then scans it. */
+  scanWholeDrive: () => Promise<void>;
   library: CloudMedia[];
   stats: CloudStats;
   scanStatus: CloudScanStatus;
@@ -563,6 +611,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(available ? null : DESKTOP_ONLY);
 
   const [folders, setFolders] = useState<CloudFolder[]>([]);
+  const [foldersLoaded, setFoldersLoaded] = useState(false);
+  const [driveFolders, setDriveFolders] = useState<CloudDriveFolder[]>([]);
+  const [driveFoldersLoading, setDriveFoldersLoading] = useState(false);
   const [library, setLibrary] = useState<CloudMedia[]>([]);
   const [stats, setStats] = useState<CloudStats>(EMPTY_CLOUD_STATS);
   const [scanStatus, setScanStatus] = useState<CloudScanStatus>(IDLE_SCAN_STATUS);
@@ -597,6 +648,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const mounted = useRef(true);
   const settingsRef = useRef(settings);
   const driveRef = useRef(drive);
+  const foldersRef = useRef(folders);
+  const wholeDriveTriedRef = useRef(false);
   // Only the newest boot/refresh may land.
   const loadingGen = useRef(0);
   // Only the newest account read may land.
@@ -741,11 +794,35 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     const run = ++folderGen.current;
     try {
       const next = normalizeFolders(await api.cloud.folders());
-      if (mounted.current && run === folderGen.current) setFolders(next);
+      if (mounted.current && run === folderGen.current) {
+        foldersRef.current = next;
+        setFolders(next);
+      }
     } catch (e) {
       if (mounted.current && run === folderGen.current) {
         fail(errorMessage(e, "Could not load Drive folders."));
       }
+    } finally {
+      if (mounted.current && run === folderGen.current) setFoldersLoaded(true);
+    }
+  }, [available, fail]);
+
+  const loadDriveFolders = useCallback(async (): Promise<void> => {
+    if (!available) {
+      fail(DESKTOP_ONLY);
+      return;
+    }
+    setDriveFoldersLoading(true);
+    try {
+      const next = normalizeDriveFolders(await api.cloud.driveFolders());
+      if (mounted.current) {
+        setDriveFolders(next);
+        setError(null);
+      }
+    } catch (e) {
+      fail(errorMessage(e, "Could not list your Drive folders."));
+    } finally {
+      if (mounted.current) setDriveFoldersLoading(false);
     }
   }, [available, fail]);
 
@@ -875,7 +952,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     scanPendingRef.current = false;
     pendingRef.current.clear();
     if (!mounted.current) return;
+    foldersRef.current = [];
+    wholeDriveTriedRef.current = false;
     setFolders([]);
+    setFoldersLoaded(false);
+    setDriveFolders([]);
     setLibrary([]);
     setStats(EMPTY_CLOUD_STATS);
     setScanStatus(IDLE_SCAN_STATUS);
@@ -1052,6 +1133,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         fail(DESKTOP_ONLY);
         return false;
       }
+      // Removing the whole-Drive folder is the user's opt-out of the default.
+      if (foldersRef.current.find((folder) => folder.id === id)?.folderId === WHOLE_DRIVE_FOLDER_ID) {
+        setWholeDriveOptedOut(true);
+      }
       try {
         await api.cloud.removeFolder(id);
         await loadFolders();
@@ -1107,6 +1192,36 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       runScan(() => api.cloud.checkChanges(), "Could not check Drive for changes."),
     [runScan],
   );
+
+  const scanWholeDrive = useCallback(async (): Promise<void> => {
+    setWholeDriveOptedOut(false);
+    wholeDriveTriedRef.current = true;
+    const existing = foldersRef.current.find(
+      (folder) => folder.folderId === WHOLE_DRIVE_FOLDER_ID,
+    );
+    if (existing) {
+      await scanFolder(existing.id);
+      return;
+    }
+    const ok = await addFolder(WHOLE_DRIVE_FOLDER_ID);
+    if (ok) await scanAll();
+  }, [addFolder, scanAll, scanFolder]);
+
+  // Whole Drive is the default scope: once connected with nothing tracked,
+  // track "root" and scan it. Removing that folder opts out for good.
+  useEffect(() => {
+    if (!available || !drive.connected || !foldersLoaded) return;
+    if (wholeDriveTriedRef.current || folders.length > 0) return;
+    if (wholeDriveOptedOut()) {
+      wholeDriveTriedRef.current = true;
+      return;
+    }
+    wholeDriveTriedRef.current = true;
+    void (async () => {
+      const ok = await addFolder(WHOLE_DRIVE_FOLDER_ID);
+      if (ok) await scanAll();
+    })();
+  }, [available, drive.connected, foldersLoaded, folders.length, addFolder, scanAll]);
 
   const cancelScan = useCallback(async (): Promise<void> => {
     if (!available) {
@@ -2031,6 +2146,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       saveSettings,
       refresh,
       folders,
+      foldersLoaded,
+      driveFolders,
+      driveFoldersLoading,
+      loadDriveFolders,
+      scanWholeDrive,
       library,
       stats,
       scanStatus,
@@ -2117,6 +2237,11 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       saveSettings,
       refresh,
       folders,
+      foldersLoaded,
+      driveFolders,
+      driveFoldersLoading,
+      loadDriveFolders,
+      scanWholeDrive,
       library,
       stats,
       scanStatus,

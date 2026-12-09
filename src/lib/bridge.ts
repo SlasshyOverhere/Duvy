@@ -6,6 +6,7 @@ import type {
   CloudCacheInfo,
   CloudDriveAccount,
   CloudDriveStatus,
+  CloudDriveFolder,
   CloudFolder,
   CloudLibraryFilter,
   CloudMedia,
@@ -599,6 +600,8 @@ export const api = {
 
     // --- Folders and scanning (P1) ---
     folders: () => call<CloudFolder[]>("cloud_folders"),
+    /** Every folder in the connected Drive account, for the picker. */
+    driveFolders: () => call<CloudDriveFolder[]>("cloud_drive_folders"),
     /** `input` is a Drive folder URL or a bare folder id. */
     addFolder: (input: string) => call<CloudFolder>("cloud_add_folder", { input }),
     removeFolder: (id: number) => call<CloudFolder[]>("cloud_remove_folder", { id }),

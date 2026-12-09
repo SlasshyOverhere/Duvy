@@ -7,6 +7,7 @@ import type {
   CloudSettings as CloudSettingsData,
   CloudSettingsPatch,
 } from "../../lib/cloud/types";
+import { WHOLE_DRIVE_FOLDER_ID } from "../../lib/cloud/types";
 import { useApp } from "../../lib/store";
 
 interface Draft {
@@ -117,6 +118,8 @@ export function CloudSettings() {
   const [draft, setDraft] = useState<Draft>(() => toDraft(saved));
   const [saving, setSaving] = useState(false);
   const [folderUrl, setFolderUrl] = useState("");
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [folderQuery, setFolderQuery] = useState("");
   const [addingFolder, setAddingFolder] = useState(false);
   const [removingFolder, setRemovingFolder] = useState<number | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
@@ -205,6 +208,23 @@ export function CloudSettings() {
     }
   };
 
+  const addFolderById = async (folderId: string) => {
+    if (addingFolder) return;
+    setAddingFolder(true);
+    const ok = await cloud.addFolder(folderId);
+    setAddingFolder(false);
+    notify(
+      ok ? "Drive folder added" : "Could not add that folder",
+      ok ? "success" : "error",
+    );
+  };
+
+  const toggleBrowse = () => {
+    const next = !browseOpen;
+    setBrowseOpen(next);
+    if (next) void cloud.loadDriveFolders();
+  };
+
   const removeFolder = async (folder: CloudFolder) => {
     if (removingFolder !== null) return;
     const ok = await confirm({
@@ -260,6 +280,20 @@ export function CloudSettings() {
   const used = cloud.account?.storageUsed ?? 0;
   const total = cloud.account?.storageTotal ?? 0;
   const percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : null;
+
+  const wholeDrive = cloud.folders.find((folder) => folder.folderId === WHOLE_DRIVE_FOLDER_ID);
+  const listedFolders = cloud.folders.filter(
+    (folder) => folder.folderId !== WHOLE_DRIVE_FOLDER_ID,
+  );
+  const trackedFolderIds = new Set(cloud.folders.map((folder) => folder.folderId));
+  const folderQueryText = folderQuery.trim().toLowerCase();
+  const visibleDriveFolders = (
+    folderQueryText
+      ? cloud.driveFolders.filter((folder) =>
+          folder.name.toLowerCase().includes(folderQueryText),
+        )
+      : cloud.driveFolders
+  ).slice(0, 200);
 
   return (
     <div className="cloud-settings">
@@ -350,12 +384,99 @@ export function CloudSettings() {
 
       <Group
         title="Drive folders"
-        hint="Cloud indexes the videos and archives inside these Drive folders. Folder changes apply immediately, separate from the saved settings below."
+        hint="By default Cloud scans your whole Drive. Track specific folders below instead, or as well. Folder changes apply immediately, separate from the saved settings below."
       >
         {!cloud.drive.connected ? (
           <p className="cloud-hint">Connect Google Drive above to track folders.</p>
         ) : (
           <>
+            <div className="cloud-folder cloud-whole-drive">
+              <div className="cloud-folder-copy">
+                <h3>Whole Drive</h3>
+                <p className="cloud-folder-id">
+                  {wholeDrive
+                    ? `Scanning everything in My Drive${
+                        wholeDrive.lastScanned
+                          ? ` · last scanned ${new Date(wholeDrive.lastScanned).toLocaleDateString()}`
+                          : ""
+                      }`
+                    : "Not tracked. Cloud scans your whole Drive by default once connected."}
+                </p>
+              </div>
+              <div className="cloud-folder-actions" role="group" aria-label="Whole Drive actions">
+                {wholeDrive ? (
+                  <>
+                    <Button onClick={() => void cloud.scanFolder(wholeDrive.id)} disabled={cloud.scanBusy}>
+                      Scan
+                    </Button>
+                    <Button
+                      variant="danger"
+                      onClick={() => void removeFolder(wholeDrive)}
+                      disabled={removingFolder === wholeDrive.id}
+                    >
+                      {removingFolder === wholeDrive.id ? "Removing…" : "Remove"}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="primary"
+                    icon="cloud"
+                    onClick={() => void cloud.scanWholeDrive()}
+                    disabled={cloud.scanBusy}
+                  >
+                    Scan whole Drive
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="cloud-drive-browse">
+              <Button icon="cloud" onClick={toggleBrowse} aria-expanded={browseOpen}>
+                {browseOpen ? "Hide Drive folders" : "Browse Drive folders"}
+              </Button>
+              {browseOpen ? (
+                <>
+                  <label className="field">
+                    <span>Search folders</span>
+                    <input
+                      value={folderQuery}
+                      onChange={(event) => setFolderQuery(event.target.value)}
+                      placeholder="Folder name"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  {cloud.driveFoldersLoading ? (
+                    <p className="cloud-hint" role="status">Listing your Drive folders…</p>
+                  ) : visibleDriveFolders.length === 0 ? (
+                    <p className="cloud-hint">
+                      {cloud.driveFolders.length === 0
+                        ? "No folders found in Drive yet."
+                        : "No folders match that search."}
+                    </p>
+                  ) : (
+                    <ul className="cloud-drive-folder-list">
+                      {visibleDriveFolders.map((folder) => {
+                        const tracked = trackedFolderIds.has(folder.id);
+                        return (
+                          <li key={folder.id} className="cloud-drive-folder">
+                            <span className="cloud-drive-folder-name">{folder.name}</span>
+                            <Button
+                              variant="text"
+                              disabled={tracked || addingFolder}
+                              onClick={() => void addFolderById(folder.id)}
+                            >
+                              {tracked ? "Tracked" : "Add"}
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </>
+              ) : null}
+            </div>
+
             <form
               className="cloud-folder-add"
               onSubmit={(event) => {
@@ -383,13 +504,15 @@ export function CloudSettings() {
               </Button>
             </form>
 
-            {cloud.folders.length === 0 ? (
+            {listedFolders.length === 0 ? (
               <p className="cloud-folder-empty">
-                No folders tracked yet. Add one above, then scan it.
+                {wholeDrive
+                  ? "Only the whole Drive is tracked. Browse or paste a folder above to also track a specific one."
+                  : "No folders tracked yet. Scan the whole Drive above, browse folders, or paste one."}
               </p>
             ) : (
               <ul className="cloud-folder-list">
-                {cloud.folders.map((folder) => (
+                {listedFolders.map((folder) => (
                   <li className="cloud-folder" key={folder.id}>
                     <div className="cloud-folder-copy">
                       <h3>{folder.folderName}</h3>

@@ -58,6 +58,16 @@ export interface CloudFolder {
   lastScanned?: number | null;
 }
 
+/** One folder that exists in Drive, offered by the folder picker. */
+export interface CloudDriveFolder {
+  id: string;
+  name: string;
+  modifiedTime?: string | null;
+}
+
+/** The tracked-folder id for the whole of My Drive. */
+export const WHOLE_DRIVE_FOLDER_ID = "root";
+
 /** What one scan did. `folderId` is absent for a scan-all or change sync. */
 export interface CloudScanReport {
   folderId?: number | null;
