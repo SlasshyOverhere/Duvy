@@ -10,6 +10,7 @@ import {
   isCloudMediaWatched,
   type CloudMedia,
 } from "../../lib/cloud/types";
+import { CloudDeleteShowModal } from "./CloudDeleteShowModal";
 import { CloudMediaMenu } from "./CloudMediaMenu";
 import { CloudResumeDialog } from "./CloudResumeDialog";
 
@@ -163,6 +164,7 @@ function PosterCard({
   onOpen: (media: CloudMedia) => void;
 }) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [deleteShow, setDeleteShow] = useState<CloudMedia | null>(null);
   const percent = cloudMediaProgress(media);
   const watched = isCloudMediaWatched(media);
   return (
@@ -198,7 +200,11 @@ function PosterCard({
           y={menu.y}
           onClose={() => setMenu(null)}
           onOpen={onOpen}
+          onDeleteShow={setDeleteShow}
         />
+      ) : null}
+      {deleteShow ? (
+        <CloudDeleteShowModal show={deleteShow} onClose={() => setDeleteShow(null)} />
       ) : null}
     </>
   );

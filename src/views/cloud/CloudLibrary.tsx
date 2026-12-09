@@ -22,6 +22,7 @@ import {
   type CloudMedia,
 } from "../../lib/cloud/types";
 import { CloudCollections } from "./CloudCollections";
+import { CloudDeleteShowModal } from "./CloudDeleteShowModal";
 import { CloudMediaMenu } from "./CloudMediaMenu";
 
 type Kind = "all" | "movie" | "tvshow" | "collections";
@@ -55,6 +56,7 @@ function LibraryCard({
 }) {
   const [failed, setFailed] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [deleteShow, setDeleteShow] = useState<CloudMedia | null>(null);
   const percent = cloudMediaProgress(media);
   const watched = isCloudMediaWatched(media);
   const showArt = Boolean(media.posterPath) && !failed;
@@ -123,7 +125,11 @@ function LibraryCard({
           onOpen={onOpen}
           pinned={pinned}
           onTogglePin={onTogglePin}
+          onDeleteShow={setDeleteShow}
         />
+      ) : null}
+      {deleteShow ? (
+        <CloudDeleteShowModal show={deleteShow} onClose={() => setDeleteShow(null)} />
       ) : null}
     </div>
   );

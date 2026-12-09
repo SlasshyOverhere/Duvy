@@ -1867,6 +1867,148 @@
   margin-left: auto;
 }
 
+.cloud-delshow {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.68);
+}
+
+.cloud-delshow-card {
+  display: flex;
+  flex-direction: column;
+  width: min(580px, 100%);
+  max-height: 84vh;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: #161616;
+  color: var(--text);
+}
+
+.cloud-delshow-head {
+  padding: 20px 22px 0;
+}
+
+.cloud-delshow-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.cloud-delshow-trash {
+  flex: none;
+  color: var(--danger);
+}
+
+.cloud-delshow-head p {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.cloud-delshow-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 10px 22px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.cloud-delshow-tools-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.cloud-delshow-list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  padding: 4px 16px 12px;
+}
+
+.cloud-delshow-season h3 {
+  padding: 10px 6px 4px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--faint);
+}
+
+.cloud-delshow-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.cloud-delshow-row:hover {
+  background: var(--surface-2);
+}
+
+.cloud-delshow-row.is-selected {
+  background: var(--surface-2);
+}
+
+.cloud-delshow-row.is-disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cloud-delshow-row input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  accent-color: var(--danger);
+  cursor: pointer;
+}
+
+.cloud-delshow-row input:disabled {
+  cursor: default;
+}
+
+.cloud-delshow-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cloud-delshow-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.cloud-delshow-meta {
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cloud-delshow-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--line);
+}
+
 /* --- Responsive ---------------------------------------------------------- */
 
 @media (max-width: 900px) {

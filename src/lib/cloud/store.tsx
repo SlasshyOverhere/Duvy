@@ -566,6 +566,14 @@ export interface CloudStore {
    * that the whole archive goes. True when the file is gone.
    */
   deleteFromDrive: (media: CloudMedia) => Promise<boolean>;
+  /** Episodes of a show, without opening it (for the delete-selection modal). */
+  fetchEpisodes: (showId: number) => Promise<CloudMedia[]>;
+  /**
+   * Permanently deletes the Drive files behind the selected episodes of a
+   * show, after a summary confirm. Archive siblings share one file, so the
+   * count is distinct files, not episodes.
+   */
+  deleteEpisodesFromDrive: (show: CloudMedia, episodes: CloudMedia[]) => Promise<boolean>;
 
   // --- Playback (P1) ---
   /** The media id whose stream is being prepared, or null. */
@@ -2121,6 +2129,87 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     mediaIdRef.current = mediaId;
   }, [mediaId]);
 
+  const fetchEpisodes = useCallback(
+    async (showId: number): Promise<CloudMedia[]> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return [];
+      }
+      try {
+        return normalizeMediaList(await api.cloud.episodes(showId));
+      } catch (e) {
+        fail(errorMessage(e, "Could not load those episodes."));
+        return [];
+      }
+    },
+    [available, fail],
+  );
+
+  const deleteEpisodesFromDrive = useCallback(
+    async (show: CloudMedia, episodes: CloudMedia[]): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      // One Drive file per target: archive siblings share their archive.
+      const targets = new Map<string, CloudMedia>();
+      for (const episode of episodes) {
+        if (episode.cloudFileId && !targets.has(episode.cloudFileId)) {
+          targets.set(episode.cloudFileId, episode);
+        }
+      }
+      if (targets.size === 0) {
+        fail("None of the selected episodes has a Drive file to delete.");
+        return false;
+      }
+      const archiveCount = [...targets.values()].filter((target) => target.parentZipId).length;
+      const body =
+        `Permanently delete ${targets.size} Drive file${targets.size === 1 ? "" : "s"} for "${show.title}" ` +
+        `(${episodes.length} selected episode${episodes.length === 1 ? "" : "s"})? This cannot be undone.` +
+        (archiveCount > 0
+          ? ` ${archiveCount} of them are archives: deleting one removes the whole archive file from Drive, including episodes you did not select.`
+          : "");
+      const ok = await confirm({
+        title: "Delete from Drive permanently?",
+        body,
+        confirmLabel: "Delete permanently",
+        danger: true,
+      });
+      if (!ok) return false;
+      let deleted = 0;
+      const failed: string[] = [];
+      for (const target of targets.values()) {
+        if (deletingRef.current.has(target.id)) continue;
+        deletingRef.current.add(target.id);
+        try {
+          await api.cloud.deleteFromDrive(target.id, true);
+          deleted += 1;
+          if (mediaIdRef.current === target.id) closeMedia();
+        } catch {
+          failed.push(target.episodeTitle || target.title);
+        } finally {
+          deletingRef.current.delete(target.id);
+        }
+      }
+      await Promise.allSettled([refreshLibrary(), loadFolders()]);
+      void loadNotifications();
+      if (failed.length === 0) {
+        if (mounted.current) setError(null);
+        notify(
+          `Deleted ${deleted} Drive file${deleted === 1 ? "" : "s"} for "${show.title}"`,
+          "success",
+        );
+        return true;
+      }
+      fail(
+        `Could not delete ${failed.length} file${failed.length === 1 ? "" : "s"}: ${failed.join(", ")}`,
+      );
+      notify(`Deleted ${deleted}, ${failed.length} could not be deleted`, "error");
+      return false;
+    },
+    [available, closeMedia, confirm, fail, loadFolders, loadNotifications, notify, refreshLibrary],
+  );
+
   /** Reloads every mounted Cloud view after the backend changed library rows. */
   const reloadLibraryViews = useCallback(async (): Promise<void> => {
     const jobs: Promise<unknown>[] = [refreshLibrary(), loadFolders()];
@@ -2438,6 +2527,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       clearProgress,
       markComplete,
       deleteFromDrive,
+      fetchEpisodes,
+      deleteEpisodesFromDrive,
       playingId,
       prepare,
       resumeChoice,
@@ -2534,6 +2625,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       clearProgress,
       markComplete,
       deleteFromDrive,
+      fetchEpisodes,
+      deleteEpisodesFromDrive,
       playingId,
       prepare,
       resumeChoice,

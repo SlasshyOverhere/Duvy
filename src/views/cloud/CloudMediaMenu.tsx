@@ -4,8 +4,8 @@ import type { CloudMedia } from "../../lib/cloud/types";
 
 /**
  * Right-click menu for one Cloud title, shared by the library grid and the
- * Home rows. Shows are opened, never deleted whole (episodes go one by one);
- * the delete itself always confirms in the store before touching Drive.
+ * Home rows. Shows open the episode-selection delete modal; single titles
+ * confirm inline. Either way the store confirms before touching Drive.
  */
 export function CloudMediaMenu({
   media,
@@ -15,6 +15,7 @@ export function CloudMediaMenu({
   onOpen,
   pinned,
   onTogglePin,
+  onDeleteShow,
 }: {
   media: CloudMedia;
   x: number;
@@ -23,6 +24,7 @@ export function CloudMediaMenu({
   onOpen: (media: CloudMedia) => void;
   pinned?: boolean;
   onTogglePin?: (media: CloudMedia) => void;
+  onDeleteShow?: (media: CloudMedia) => void;
 }) {
   const { startDownload, deleteFromDrive } = useCloud();
 
@@ -47,7 +49,16 @@ export function CloudMediaMenu({
       onSelect: () => onTogglePin(media),
     });
   }
-  if (media.cloudFileId && media.mediaType !== "tvshow") {
+  if (media.mediaType === "tvshow") {
+    if (onDeleteShow) {
+      actions.push({
+        label: "Delete from Drive",
+        icon: "trash",
+        danger: true,
+        onSelect: () => onDeleteShow(media),
+      });
+    }
+  } else if (media.cloudFileId) {
     actions.push({
       label: "Delete from Drive",
       icon: "trash",
