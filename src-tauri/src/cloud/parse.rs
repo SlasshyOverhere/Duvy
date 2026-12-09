@@ -539,22 +539,55 @@ fn clean_title(text: &str) -> String {
             other => other,
         })
         .collect();
-    let mut kept: Vec<&str> = Vec::new();
-    let mut audio = false;
+    // Hyphenated release tags ("WEB-DL", "DTS-HD", "HIN-ENG-TAM") arrive as one
+    // whitespace token: judge each hyphen part, drop all-junk tokens, and cut
+    // the title once a junk run follows real title words (the release tail).
+    let mut kept: Vec<String> = Vec::new();
+    let mut junk_run = 0usize;
+    let mut in_tag_tail = false;
     for token in spaced.split_whitespace() {
-        let core = token.trim_matches(|c: char| !c.is_alphanumeric());
-        let lower = core.to_ascii_lowercase();
-        let audio_tail = audio && core.len() <= 2 && core.bytes().all(|b| b.is_ascii_digit());
-        let junk =
-            is_junk_token(&lower) || audio_tail || is_resolution(core) || is_audio_token(core);
-        if is_audio_token(core) {
-            audio = true;
-        } else if !audio_tail {
-            audio = false;
+        let parts: Vec<&str> = token.split('-').collect();
+        let compound = parts.len() > 1;
+        let mut kept_parts: Vec<&str> = Vec::new();
+        for part in &parts {
+            let core = part.trim_matches(|c: char| !c.is_alphanumeric());
+            if core.is_empty() {
+                continue;
+            }
+            let lower = core.to_ascii_lowercase();
+            let numeric = core.bytes().all(|b| b.is_ascii_digit());
+            let quality = lower.len() >= 3
+                && lower.ends_with('p')
+                && lower[..lower.len() - 1].bytes().all(|b| b.is_ascii_digit());
+            let lang_extra = matches!(
+                lower.as_str(),
+                "dl" | "ma" | "tam" | "tel" | "mal" | "kan" | "ben" | "mar" | "guj" | "pan"
+                    | "nep" | "asm" | "ori"
+            ) && (compound || in_tag_tail);
+            let junk = is_junk_token(&lower)
+                || quality
+                || lang_extra
+                || is_resolution(core)
+                || is_audio_token(core)
+                || (numeric && in_tag_tail)
+                || (core.len() == 1 && in_tag_tail);
+            if junk {
+                in_tag_tail = true;
+            } else {
+                kept_parts.push(part);
+            }
         }
-        if !junk {
-            kept.push(token);
+        if kept_parts.is_empty() {
+            if token.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                junk_run += 1;
+                if !kept.is_empty() && junk_run >= 2 {
+                    break;
+                }
+            }
+            continue;
         }
+        junk_run = 0;
+        kept.push(kept_parts.join("-"));
     }
     let joined = kept.join(" ");
     let trimmed = joined
@@ -670,6 +703,27 @@ mod tests {
         let parsed = parse_file_name("Movie.Name.2021.DDP5.1.x265.mkv").unwrap();
         assert_eq!(parsed.title, "Movie Name");
         assert_eq!(parsed.year, Some(2021));
+    }
+
+    #[test]
+    fn hyphenated_release_tags_leave_the_title() {
+        let parsed = parse_file_name("Ghost.Mansion.2021.WEB-DL.1080p.HIN-ENG.mkv").unwrap();
+        assert_eq!(parsed.title, "Ghost Mansion");
+        assert_eq!(parsed.year, Some(2021));
+
+        let parsed = parse_file_name("Apocalypto.2006.DTS-HD.MA.1080p.BluRay.mkv").unwrap();
+        assert_eq!(parsed.title, "Apocalypto");
+
+        let parsed =
+            parse_file_name("Vishwanath.and.Sons.2026.WEB-DL.DDP5.1.Atmos.H.265.mkv").unwrap();
+        assert_eq!(parsed.title, "Vishwanath and Sons");
+
+        let parsed = parse_file_name("Pati.Patni.Aur.Woh.Do.2026.2160p.WEB-DL.mkv").unwrap();
+        assert_eq!(parsed.title, "Pati Patni Aur Woh Do");
+
+        // A hyphenated title keeps both halves.
+        let parsed = parse_file_name("Spider-Man.No.Way.Home.2021.1080p.WEB-DL.mkv").unwrap();
+        assert_eq!(parsed.title, "Spider-Man No Way Home");
     }
 
     #[test]

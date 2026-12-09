@@ -1052,6 +1052,7 @@ async fn index_archive(
     // Short DB scope: no await while the connection is held.
     let conn = state.db.conn();
     library::upsert_zip_archive(&conn, &record)?;
+    library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
     let mut rows = Vec::new();
     let mut episode_metadata = Vec::new();
     for (entry, show, playable) in enriched {

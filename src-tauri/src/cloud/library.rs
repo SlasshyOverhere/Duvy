@@ -657,11 +657,20 @@ pub(crate) fn archive_id_for_media(
 /// the same rows, so progress is kept.
 /// Whether an archive was already analyzed successfully at this size, so a
 /// rescan can skip re-reading its whole directory and re-enriching entries.
+/// Parser version stamped into `cloud_kv` after every successful archive
+/// indexing. Bump when title parsing changes so old archives re-index once
+/// instead of keeping titles parsed by the old rules forever.
+pub(crate) const PARSE_VERSION_KEY: &str = "parse_version";
+pub(crate) const PARSE_VERSION: &str = "2";
+
 pub(crate) fn archive_indexed_current(
     conn: &Connection,
     archive_id: &str,
     size: Option<u64>,
 ) -> Result<bool, String> {
+    if kv_get(conn, PARSE_VERSION_KEY)?.as_deref() != Some(PARSE_VERSION) {
+        return Ok(false);
+    }
     let row = conn
         .query_row(
             "SELECT file_size_bytes, video_entries FROM cloud_zip_archives
