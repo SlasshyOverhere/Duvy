@@ -77,19 +77,25 @@ pub(crate) fn parse_file_name(name: &str) -> Option<ParsedMedia> {
 
 pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<ParsedMedia> {
     let stem = strip_extension(name);
+    // Provider tags, a leading fansub group and daily airdates are blanked
+    // (length preserving, so bracket-episode offsets still line up).
+    let cleaned_stem = preprocess_stem(stem);
+    let bracket_marker = find_bracket_episode_marker(&cleaned_stem);
     // Dots and underscores are separators in release names, never title text;
     // bracket groups are tags ("[1080p]", "(2019)"), so the year inside one
     // has to become a plain token before anything is read.
-    let text = stem
+    let text = cleaned_stem
         .replace(['.', '_'], " ")
         .replace(['[', ']', '(', ')', '{', '}'], " ");
+    let text = blank_spaced_resolutions(&text);
     let context = folder_context(folders);
-    let folder_is_tv = context.season.is_some() || context.show.is_some();
 
     let marker = find_se_marker(&text)
         .or_else(|| find_x_marker(&text))
         .or_else(|| find_word_marker(&text))
-        .or_else(|| find_loose_marker(&text, folder_is_tv));
+        .or_else(|| bracket_marker)
+        .or_else(|| find_anime_dash_marker(&text))
+        .or_else(|| find_loose_marker(&text));
 
     match marker {
         Some(marker) => {
@@ -166,6 +172,19 @@ fn boundary_before(bytes: &[u8], index: usize) -> bool {
     index == 0 || !bytes[index - 1].is_ascii_alphanumeric()
 }
 
+fn skip_separators(bytes: &[u8], mut index: usize, max: usize) -> usize {
+    let mut skipped = 0;
+    while index < bytes.len() && !bytes[index].is_ascii_alphanumeric() && skipped < max {
+        index += 1;
+        skipped += 1;
+    }
+    index
+}
+
+fn is_resolution_value(value: i64) -> bool {
+    matches!(value, 240 | 360 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 4320)
+}
+
 fn read_digits(bytes: &[u8], mut index: usize, min: usize, max: usize) -> Option<(i64, usize)> {
     let start = index;
     let mut value = 0i64;
@@ -183,7 +202,8 @@ fn find_se_marker(text: &str) -> Option<Marker> {
         if !matches!(bytes[i], b's' | b'S') || !boundary_before(bytes, i) {
             continue;
         }
-        let Some((season, after_season)) = read_digits(bytes, i + 1, 1, 2) else {
+        let season_start = skip_separators(bytes, i + 1, 3);
+        let Some((season, after_season)) = read_digits(bytes, season_start, 1, 2) else {
             continue;
         };
         let mut j = after_season;
@@ -193,14 +213,14 @@ fn find_se_marker(text: &str) -> Option<Marker> {
         if j >= bytes.len() || !matches!(bytes[j], b'e' | b'E') {
             continue;
         }
-        let mut j = j + 1;
+        let mut j = skip_separators(bytes, j + 1, 3);
         if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
-            j += 1;
+            j = skip_separators(bytes, j + 1, 3);
         }
-        let Some((episode, end)) = read_digits(bytes, j, 1, 3) else {
+        let Some((episode, end)) = read_digits(bytes, j, 1, 4) else {
             continue;
         };
-        if !(1..=100).contains(&episode) {
+        if !(1..=9999).contains(&episode) {
             continue;
         }
         let mut marker = Marker {
@@ -212,15 +232,27 @@ fn find_se_marker(text: &str) -> Option<Marker> {
         };
         // A second episode right after: `S01E02E03` or `S01E02-E03`.
         let mut tail = end;
-        while tail < bytes.len() && matches!(bytes[tail], b'-' | b' ' | b'_' | b'.') {
+        while tail < bytes.len() && matches!(bytes[tail], b'-' | b' ' | b'_' | b'.' | b'~') {
             tail += 1;
         }
         if tail < bytes.len()
             && matches!(bytes[tail], b'e' | b'E')
-            && let Some((extra, after)) = read_digits(bytes, tail + 1, 1, 3)
+            && let Some((extra, after)) = read_digits(bytes, tail + 1, 1, 4)
             && extra > episode
-            && extra <= 100
+            && extra <= 9999
         {
+            marker.episode_end = Some(extra);
+            marker.end = after;
+        } else if bytes[end..tail].contains(&b'-')
+            && tail < bytes.len()
+            && bytes[tail].is_ascii_digit()
+            && let Some((extra, after)) = read_digits(bytes, tail, 1, 4)
+            && extra > episode
+            && extra <= 9999
+            && !(after - tail == 4 && looks_like_year(extra))
+            && !bytes.get(after).is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            // Bare range: `S01E02-04`.
             marker.episode_end = Some(extra);
             marker.end = after;
         }
@@ -240,24 +272,38 @@ fn find_x_marker(text: &str) -> Option<Marker> {
         let Some((season, after_season)) = read_digits(bytes, i, 1, 2) else {
             continue;
         };
+        let after_season = skip_separators(bytes, after_season, 2);
         if season < 1 || !bytes.get(after_season).is_some_and(|b| matches!(b, b'x' | b'X')) {
             continue;
         }
-        let Some((episode, end)) = read_digits(bytes, after_season + 1, 1, 3) else {
+        let episode_start = skip_separators(bytes, after_season + 1, 2);
+        let Some((episode, end)) = read_digits(bytes, episode_start, 1, 3) else {
             continue;
         };
-        if !(1..=100).contains(&episode) {
+        if !(1..=999).contains(&episode) {
             continue;
         }
-        if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        // Range forms: `1x02x03` and `1x02-03`.
+        let mut marker_end = end;
+        let mut episode_end = None;
+        let sep = bytes.get(end);
+        if sep.is_some_and(|b| matches!(b, b'x' | b'X' | b'-'))
+            && let Some((extra, after)) = read_digits(bytes, end + 1, 1, 3)
+            && extra > episode
+            && extra <= 999
+            && !bytes.get(after).is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            episode_end = Some(extra);
+            marker_end = after;
+        } else if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
             continue;
         }
         return Some(Marker {
             start: i,
-            end,
+            end: marker_end,
             season: Some(season),
             episode,
-            episode_end: None,
+            episode_end,
         });
     }
     None
@@ -281,6 +327,52 @@ fn words(text: &str) -> Vec<(usize, usize, &str)> {
     out
 }
 
+fn episode_number(digits: &str, max_digits: usize) -> Option<i64> {
+    if digits.is_empty() || digits.len() > max_digits || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    if !(1..=9999).contains(&value) || (digits.len() == 4 && looks_like_year(value)) {
+        return None;
+    }
+    Some(value)
+}
+
+fn strip_ep_prefix(word: &str) -> Option<&str> {
+    let bytes = word.as_bytes();
+    if bytes.len() > 2
+        && matches!(bytes[0], b'e' | b'E')
+        && matches!(bytes[1], b'p' | b'P')
+    {
+        word.get(2..)
+    } else if bytes.len() > 1 && matches!(bytes[0], b'e' | b'E') {
+        word.get(1..)
+    } else {
+        None
+    }
+}
+
+/// Range end after an episode token: `2-3`, `EP01-EP03` (dash in the gap).
+fn range_end_after(
+    text: &str,
+    tokens: &[(usize, usize, &str)],
+    ep_index: usize,
+    episode: i64,
+) -> Option<(i64, usize)> {
+    let (_, ep_end, _) = tokens.get(ep_index)?;
+    let (next_start, next_end, next_word) = tokens.get(ep_index + 1)?;
+    if !text.get(*ep_end..*next_start)?.contains('-') {
+        return None;
+    }
+    let digits = if next_word.bytes().all(|b| b.is_ascii_digit()) {
+        *next_word
+    } else {
+        strip_ep_prefix(next_word)?
+    };
+    let extra = episode_number(digits, 4)?;
+    (extra > episode).then_some((extra, *next_end))
+}
+
 /// `Season 1 Episode 2`, `Season 1 Ep 2`.
 fn find_word_marker(text: &str) -> Option<Marker> {
     let tokens = words(text);
@@ -288,7 +380,10 @@ fn find_word_marker(text: &str) -> Option<Marker> {
         if !word.eq_ignore_ascii_case("season") {
             continue;
         }
-        let Some(season) = tokens.get(index + 1).and_then(|(_, _, digits)| digits.parse().ok())
+        let Some(season) = tokens
+            .get(index + 1)
+            .and_then(|(_, _, digits)| digits.parse::<i64>().ok())
+            .filter(|season| (0..=99).contains(season))
         else {
             continue;
         };
@@ -296,19 +391,23 @@ fn find_word_marker(text: &str) -> Option<Marker> {
         while cursor < tokens.len() && cursor <= index + 4 {
             let (_, _, word) = tokens[cursor];
             if word.eq_ignore_ascii_case("episode")
+                || word.eq_ignore_ascii_case("episodes")
                 || word.eq_ignore_ascii_case("ep")
                 || word.eq_ignore_ascii_case("e")
             {
                 if let Some((_, ep_end, digits)) = tokens.get(cursor + 1)
-                    && let Ok(episode) = digits.parse::<i64>()
-                    && (1..=100).contains(&episode)
+                    && let Some(episode) = episode_number(digits, 4)
                 {
+                    let (episode_end, end) = match range_end_after(text, &tokens, cursor + 1, episode) {
+                        Some((extra, after)) => (Some(extra), after),
+                        None => (None, *ep_end),
+                    };
                     return Some(Marker {
                         start: *start,
-                        end: *ep_end,
+                        end,
                         season: Some(season),
                         episode,
-                        episode_end: None,
+                        episode_end,
                     });
                 }
                 break;
@@ -319,39 +418,48 @@ fn find_word_marker(text: &str) -> Option<Marker> {
     None
 }
 
-/// A bare `E02` only when the folder already says this is TV.
-fn find_loose_marker(text: &str, folder_is_tv: bool) -> Option<Marker> {
-    if !folder_is_tv {
-        return None;
-    }
+/// Season-less episode forms: `EP01`, `E01`, `Ep 01`, `Episode 16`.
+/// The prefix makes these unambiguous enough to accept without a TV folder;
+/// the season defaults to 1 (or the folder season) in the caller.
+fn find_loose_marker(text: &str) -> Option<Marker> {
     let tokens = words(text);
     for (index, (start, end, word)) in tokens.iter().enumerate() {
-        if word.eq_ignore_ascii_case("e") || word.eq_ignore_ascii_case("ep") {
+        if word.eq_ignore_ascii_case("episode")
+            || word.eq_ignore_ascii_case("episodes")
+            || word.eq_ignore_ascii_case("ep")
+            || word.eq_ignore_ascii_case("e")
+        {
             if let Some((_, ep_end, digits)) = tokens.get(index + 1)
-                && let Ok(episode) = digits.parse::<i64>()
-                && (1..=50).contains(&episode)
+                && let Some(episode) = episode_number(digits, 4)
             {
+                let (episode_end, marker_end) =
+                    match range_end_after(text, &tokens, index + 1, episode) {
+                        Some((extra, after)) => (Some(extra), after),
+                        None => (None, *ep_end),
+                    };
                 return Some(Marker {
                     start: *start,
-                    end: *ep_end,
+                    end: marker_end,
                     season: None,
                     episode,
-                    episode_end: None,
+                    episode_end,
                 });
             }
+            continue;
         }
-        if word.len() > 2
-            && (word[..1].eq_ignore_ascii_case("e"))
-            && word[1..].bytes().all(|b| b.is_ascii_digit())
-            && let Ok(episode) = word[1..].parse::<i64>()
-            && (1..=50).contains(&episode)
+        if let Some(digits) = strip_ep_prefix(word)
+            && let Some(episode) = episode_number(digits, 4)
         {
+            let (episode_end, marker_end) = match range_end_after(text, &tokens, index, episode) {
+                Some((extra, after)) => (Some(extra), after),
+                None => (None, *end),
+            };
             return Some(Marker {
                 start: *start,
-                end: *end,
+                end: marker_end,
                 season: None,
                 episode,
-                episode_end: None,
+                episode_end,
             });
         }
     }
@@ -360,17 +468,358 @@ fn find_loose_marker(text: &str, folder_is_tv: bool) -> Option<Marker> {
 
 fn find_standalone_episode(text: &str) -> Option<i64> {
     for (_, _, word) in words(text) {
-        if word.len() > 3 || !word.bytes().all(|b| b.is_ascii_digit()) {
+        if word.len() > 4 || !word.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(number) = word.parse::<i64>() else {
             continue;
         };
-        if (1..=200).contains(&number) && !looks_like_year(number) {
+        if (1..=1899).contains(&number)
+            && !looks_like_year(number)
+            && !is_resolution_value(number)
+        {
             return Some(number);
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Pre-cleaning: provider tags, fansub groups, daily airdates
+// ---------------------------------------------------------------------------
+
+fn blank_range(bytes: &mut [u8], start: usize, end: usize) {
+    let end = end.min(bytes.len());
+    for byte in &mut bytes[start..end] {
+        *byte = b' ';
+    }
+}
+
+/// `[tmdbid-123]`, `[imdbid-tt0133093]`, `[tvdbid-123]`, bare `[tt0133093]`.
+/// There are no provider-id fields on ParsedMedia (outside constructors list
+/// every field), so tags are stripped instead of extracted.
+fn is_provider_content(content: &str) -> bool {
+    let lower = content.trim().to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    if let Some(rest) = compact.strip_prefix("tt")
+        && rest.len() >= 6
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    for prefix in ["tmdbid", "imdbid", "tvdbid", "tmdb", "imdb", "tvdb"] {
+        if let Some(rest) = compact.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches(['-', '=']);
+            if !rest.is_empty()
+                && (rest.bytes().all(|b| b.is_ascii_digit())
+                    || (prefix.contains("imdb")
+                        && rest
+                            .strip_prefix("tt")
+                            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn provider_tag_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'[' | b'(' | b'{') {
+            let close = match bytes[i] {
+                b'[' => b']',
+                b'(' => b')',
+                _ => b'}',
+            };
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == close) {
+                let end = i + 1 + rel;
+                if let Ok(content) = std::str::from_utf8(&bytes[i + 1..end])
+                    && is_provider_content(content)
+                {
+                    spans.push((i, end + 1));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Leading `[Group]` fansub tag. Pure numbers stay (year/episode brackets).
+fn leading_fansub_span(bytes: &[u8]) -> Option<(usize, usize)> {
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    if bytes[start] != b'[' {
+        return None;
+    }
+    let rel = bytes[start + 1..].iter().position(|&b| b == b']')?;
+    let end = start + 1 + rel;
+    let content = std::str::from_utf8(&bytes[start + 1..end]).ok()?.trim();
+    if content.is_empty()
+        || content.len() > 40
+        || content.bytes().all(|b| b.is_ascii_digit())
+        || content.split_whitespace().count() > 3
+        || !bytes[end + 1..]
+            .iter()
+            .any(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((start, end + 1))
+}
+
+/// `yyyy-MM-dd` (separators `-`, `.` or `_`). ParsedMedia has no airdate
+/// field, so the date is blanked rather than misread as year/episode/title.
+fn daily_date_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    fn digit_run(bytes: &[u8], mut i: usize) -> (usize, usize) {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        (i - start, i)
+    }
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && !(i >= 2 && bytes[i - 2].is_ascii_digit() && matches!(bytes[i - 1], b'-' | b'.' | b'_'))
+        {
+            let (year_len, after_year) = digit_run(bytes, i);
+            let sep = |at: usize| {
+                bytes
+                    .get(at)
+                    .is_some_and(|b| matches!(b, b'-' | b'.' | b'_'))
+            };
+            if year_len == 4 && sep(after_year) {
+                let year: i64 = std::str::from_utf8(&bytes[i..after_year])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let (month_len, after_month) = digit_run(bytes, after_year + 1);
+                if (1900..=2099).contains(&year)
+                    && (1..=2).contains(&month_len)
+                    && sep(after_month)
+                {
+                    let month: i64 = std::str::from_utf8(&bytes[after_year + 1..after_month])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let (day_len, after_day) = digit_run(bytes, after_month + 1);
+                    let day: i64 = std::str::from_utf8(&bytes[after_month + 1..after_day])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    // A short extra component (`-02`) is not a plain date; a
+                    // long one (`.1080p` after a dotted date) is a release tag.
+                    let (extra_len, _) = digit_run(bytes, after_day + 1);
+                    let clean_end = !bytes.get(after_day).is_some_and(|b| b.is_ascii_digit())
+                        && !(sep(after_day) && (1..=2).contains(&extra_len));
+                    if (1..=12).contains(&month)
+                        && (1..=2).contains(&day_len)
+                        && (1..=31).contains(&day)
+                        && clean_end
+                    {
+                        spans.push((i, after_day));
+                        i = after_day;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Blanked output keeps the input byte length, so offsets computed on the
+/// stem stay valid in the separator-folded text.
+fn preprocess_stem(stem: &str) -> String {
+    let mut bytes = stem.as_bytes().to_vec();
+    for (start, end) in provider_tag_spans(&bytes) {
+        blank_range(&mut bytes, start, end);
+    }
+    if let Some((start, end)) = leading_fansub_span(&bytes) {
+        blank_range(&mut bytes, start, end);
+    }
+    for (start, end) in daily_date_spans(&bytes) {
+        blank_range(&mut bytes, start, end);
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| stem.to_string())
+}
+
+fn is_release_tail_word(word: &str) -> bool {
+    for part in word.split('-') {
+        let core = part.trim_matches(|c: char| !c.is_alphanumeric());
+        if core.is_empty() {
+            continue;
+        }
+        let lower = core.to_ascii_lowercase();
+        let numeric = core.bytes().all(|b| b.is_ascii_digit());
+        let quality = lower.len() >= 3
+            && lower.ends_with('p')
+            && lower[..lower.len() - 1].bytes().all(|b| b.is_ascii_digit());
+        if numeric && (core.parse().is_ok_and(looks_like_year) || core.len() <= 2)
+            || is_junk_token(&lower)
+            || quality
+            || matches!(
+                lower.as_str(),
+                "dl" | "ma" | "tam" | "tel" | "mal" | "kan" | "ben" | "mar" | "guj" | "pan"
+                    | "nep" | "asm" | "ori"
+            )
+            || is_resolution(core)
+            || is_audio_token(core)
+            || is_provider_content(core)
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Anime absolute number in brackets: `Name [04]` (after a real title, with
+/// only a release tail after the bracket). Guards years and resolutions.
+fn find_bracket_episode_marker(stem: &str) -> Option<Marker> {
+    let bytes = stem.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'[' | b'(' | b'{') {
+            let close = match bytes[i] {
+                b'[' => b']',
+                b'(' => b')',
+                _ => b'}',
+            };
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == close) {
+                let end = i + 1 + rel;
+                let content = stem.get(i + 1..end).unwrap_or("").trim();
+                if !content.is_empty()
+                    && content.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(value) = content.parse::<i64>()
+                {
+                    let ok_value = (content.len() <= 3 && (1..=999).contains(&value))
+                        || (content.len() == 4 && (1000..=1899).contains(&value));
+                    if ok_value && !is_resolution_value(value) {
+                        let fold = |s: &str| {
+                            s.chars()
+                                .map(|c| match c {
+                                    '.' | '_' | '[' | ']' | '(' | ')' | '{' | '}' => ' ',
+                                    other => other,
+                                })
+                                .collect::<String>()
+                        };
+                        let before = fold(&stem[..i]);
+                        let after = fold(&stem[end + 1..]);
+                        if !clean_title(&before).is_empty()
+                            && after.split_whitespace().all(is_release_tail_word)
+                        {
+                            return Some(Marker {
+                                start: i,
+                                end: end + 1,
+                                season: None,
+                                episode: value,
+                                episode_end: None,
+                            });
+                        }
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Anime absolute number after a spaced dash: `Name - 101`.
+/// The space beside the dash (real title hyphens have none) plus the
+/// year/resolution guards keep hyphenated titles and years out.
+fn find_anime_dash_marker(text: &str) -> Option<Marker> {
+    let tokens = words(text);
+    for (index, (_, end, word)) in tokens.iter().enumerate().skip(1) {
+        if !word.bytes().all(|b| b.is_ascii_digit()) || word.len() > 4 {
+            continue;
+        }
+        let gap_start = tokens[index - 1].1;
+        let gap = &text[gap_start..tokens[index].0];
+        if gap.matches('-').count() != 1
+            || !gap.contains(' ')
+            || !gap.chars().all(|c| c == ' ' || c == '-')
+        {
+            continue;
+        }
+        let Ok(value) = word.parse::<i64>() else {
+            continue;
+        };
+        let ok_value = (word.len() <= 3 && (1..=999).contains(&value))
+            || (word.len() == 4 && (1000..=1899).contains(&value));
+        if !ok_value || is_resolution_value(value) || clean_title(&text[..gap_start]).is_empty() {
+            continue;
+        }
+        let (episode_end, marker_end) = match range_end_after(text, &tokens, index, value) {
+            Some((extra, after)) => (Some(extra), after),
+            None => (None, *end),
+        };
+        return Some(Marker {
+            start: gap_start,
+            end: marker_end,
+            season: None,
+            episode: value,
+            episode_end,
+        });
+    }
+    None
+}
+
+/// `1920 x 1080` with spaces: blank it so neither the x-marker nor the
+/// title cleaner sees the parts.
+fn blank_spaced_resolutions(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            if bytes.get(k).is_some_and(|b| matches!(b, b'x' | b'X')) {
+                let mut m = k + 1;
+                while m < bytes.len() && bytes[m] == b' ' {
+                    m += 1;
+                }
+                let mut n = m;
+                while n < bytes.len() && bytes[n].is_ascii_digit() {
+                    n += 1;
+                }
+                let parse = |from: usize, to: usize| -> i64 {
+                    std::str::from_utf8(&bytes[from..to])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0)
+                };
+                if n > m && parse(i, j) >= 240 && parse(m, n) >= 240 {
+                    blank_range(&mut out, i, n);
+                    i = n;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -424,14 +873,25 @@ fn season_of_folder(folder: &str) -> Option<i64> {
                 return Some(number);
             }
         }
-        // `S01`, `S01E01` (a season folder holding episodes is still a season).
         let lower = word.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix('s')
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(number) = rest.parse()
-        {
-            return Some(number);
+        // `Season02`, `Series2` without a space.
+        for prefix in ["season", "series", "staffel", "saison"] {
+            if let Some(rest) = lower.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(number) = rest.parse()
+            {
+                return Some(number);
+            }
+        }
+        // `S01`, `S01E01` (a season folder holding episodes is still a season).
+        if let Some(rest) = lower.strip_prefix('s') {
+            let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=2).contains(&digit_len)
+                && let Ok(number) = rest[..digit_len].parse()
+            {
+                return Some(number);
+            }
         }
     }
     None
@@ -485,14 +945,15 @@ fn is_audio_token(token: &str) -> bool {
 fn is_junk_token(token: &str) -> bool {
     const JUNK: &[&str] = &[
         // quality
-        "480p", "576p", "720p", "1080p", "2160p", "4k", "8k", "uhd", "fhd", "hd", "sd", "hdr",
-        "hdr10", "hdr10plus", "sdr", "dv", "dolby", "vision", "imax", "10bit", "8bit", "hi10p",
+        "480p", "576p", "720p", "1080p", "2160p", "4k", "8k", "uhd", "fhd", "fullhd", "hd", "sd",
+        "hdr", "hdr10", "hdr10plus", "sdr", "dv", "dolby", "vision", "imax", "10bit", "8bit",
+        "hi10p", "3d",
         // source
         "bluray", "bdrip", "brrip", "web", "webdl", "webrip", "hdtv", "hdcam", "cam", "pdtv",
         "dsr", "dvdrip", "dvdscr", "remux", "amzn", "nf", "netflix", "atvp", "dsnp", "hmax",
         "hulu", "hdrip", "rip",
         // codec
-        "avc", "hevc", "x264", "x265", "h264", "h265", "xvid", "divx", "vc1", "av1", "mpeg",
+        "avc", "hevc", "x264", "x265", "h264", "h265", "xvid", "divx", "vc1", "av1", "vp9", "mpeg",
         "mpeg2", "mpeg4", "264", "265",
         // audio
         "dts", "truehd", "atmos", "flac", "aac", "ac3", "eac3", "mp3", "lpcm", "opus", "stereo",
@@ -524,6 +985,23 @@ fn is_resolution(token: &str) -> bool {
     width >= 240 && height >= 240
 }
 
+fn is_provider_part(lower: &str) -> bool {
+    if lower.starts_with("tt")
+        && lower.len() > 7
+        && lower[2..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    for prefix in ["tmdbid", "imdbid", "tvdbid"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.is_empty()
+                || rest.bytes().all(|b| b.is_ascii_digit())
+                || rest.starts_with(['-', '=', '_']);
+        }
+    }
+    false
+}
+
 fn clean_title(text: &str) -> String {
     // A trailing `-GROUP` is a release tag; cut it before the token pass so the
     // audio tail it follows ("7.1-GROUP") is cleaned as one unit.
@@ -553,6 +1031,10 @@ fn clean_title(text: &str) -> String {
     for token in spaced.split_whitespace() {
         let parts: Vec<&str> = token.split('-').collect();
         let compound = parts.len() > 1;
+        // `Blu-Ray` as one tag; gating on the pair keeps "Ray" in titles safe.
+        let blu_ray = parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("blu")
+            && parts[1].eq_ignore_ascii_case("ray");
         let mut kept_parts: Vec<&str> = Vec::new();
         for part in &parts {
             let core = part.trim_matches(|c: char| !c.is_alphanumeric());
@@ -573,7 +1055,17 @@ fn clean_title(text: &str) -> String {
                 && core.bytes().any(|b| b.is_ascii_alphabetic());
             let site_suffix =
                 in_tag_tail && matches!(lower.as_str(), "com" | "net" | "org" | "io" | "ms");
-            let junk = is_junk_token(&lower)
+            // Unbracketed provider tags (`tmdbid-123`, `tt0133093`); bracketed
+            // ones are already blanked in preprocess_stem.
+            let provider_part = is_provider_part(&lower)
+                || (compound && matches!(lower.as_str(), "tmdb" | "imdb" | "tvdb"));
+            // SBS/OU 3D flags: real words elsewhere, junk only in a tag.
+            let tag_extra = matches!(lower.as_str(), "sbs" | "hsbs" | "hou" | "ou")
+                && (compound || in_tag_tail);
+            let junk = blu_ray
+                || provider_part
+                || tag_extra
+                || is_junk_token(&lower)
                 || quality
                 || lang_extra
                 || site_suffix
@@ -581,6 +1073,8 @@ fn clean_title(text: &str) -> String {
                 || is_resolution(core)
                 || is_audio_token(core)
                 || (numeric && in_tag_tail)
+                // Bare resolution numbers (`[720]`); `720p` is quality above.
+                || (numeric && core.parse::<i64>().is_ok_and(is_resolution_value))
                 || (core.len() == 1 && in_tag_tail);
             if junk {
                 in_tag_tail = true;
@@ -788,11 +1282,15 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_episode_marker_needs_the_tv_folder() {
-        assert_eq!(
-            parse_file_name("Movie E02.mkv").unwrap().kind,
-            MediaKind::Movie
-        );
+    fn a_lone_episode_marker_marks_an_episode() {
+        // Intentional change: Jellyfin-style season-less `E02` is an episode
+        // even without a TV folder (season defaults to 1).
+        let parsed = parse_file_name("Show E02.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Episode);
+        assert_eq!(parsed.title, "Show");
+        assert_eq!(parsed.season, Some(1));
+        assert_eq!(parsed.episode, Some(2));
+
         let parsed = parse_with_folders("Show E02.mkv", &folders(&["Show", "Season 1"])).unwrap();
         assert_eq!(parsed.kind, MediaKind::Episode);
         assert_eq!(parsed.episode, Some(2));
@@ -804,5 +1302,145 @@ mod tests {
         assert_eq!(normalize_title("Marvel's Agents of S.H.I.E.L.D."), "marvels agents of s h i e l d");
         assert_eq!(normalize_title("Law & Order: SVU"), "law and order svu");
         assert_eq!(normalize_title("  The   Office "), "office");
+    }
+
+    #[test]
+    fn season_less_episode_spellings() {
+        for (name, episode) in [
+            ("Show EP01.mkv", 1),
+            ("Show.Ep02.1080p.mkv", 2),
+            ("Show Episode 16.mkv", 16),
+            ("Show E01.mkv", 1),
+            ("Show Ep 03.mkv", 3),
+        ] {
+            let parsed = parse_file_name(name).unwrap();
+            assert_eq!(parsed.kind, MediaKind::Episode, "{name}");
+            assert_eq!(parsed.title, "Show", "{name}");
+            assert_eq!(parsed.season, Some(1), "{name}");
+            assert_eq!(parsed.episode, Some(episode), "{name}");
+        }
+    }
+
+    #[test]
+    fn spaced_separators_and_episode_ranges() {
+        let parsed = parse_file_name("Show S 02 E 03.mkv").unwrap();
+        assert_eq!((parsed.season, parsed.episode), (Some(2), Some(3)));
+
+        let parsed = parse_file_name("Show S01E02-04.mkv").unwrap();
+        assert_eq!(parsed.episode, Some(2));
+        assert_eq!(parsed.episode_end, Some(4));
+
+        let parsed = parse_file_name("Show EP01-EP03.mkv").unwrap();
+        assert_eq!(parsed.episode, Some(1));
+        assert_eq!(parsed.episode_end, Some(3));
+        assert_eq!(parsed.episode_label(), "S01E01-E03");
+
+        let parsed = parse_file_name("Show 1 x 02.mkv").unwrap();
+        assert_eq!((parsed.season, parsed.episode), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn anime_absolute_numbers() {
+        let parsed = parse_file_name("[SubsPlease] Naruto Shippuden [04] 720p.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Episode);
+        assert_eq!(parsed.title, "Naruto Shippuden");
+        assert_eq!(parsed.episode, Some(4));
+
+        let parsed = parse_file_name("Naruto [110].mkv").unwrap();
+        assert_eq!(parsed.title, "Naruto");
+        assert_eq!(parsed.episode, Some(110));
+
+        let parsed = parse_file_name("One Piece - 101.mkv").unwrap();
+        assert_eq!(parsed.title, "One Piece");
+        assert_eq!(parsed.episode, Some(101));
+
+        let parsed = parse_file_name("One Piece - 1100.mkv").unwrap();
+        assert_eq!(parsed.episode, Some(1100));
+    }
+
+    #[test]
+    fn years_and_resolutions_are_not_episodes() {
+        let parsed = parse_file_name("Movie - 2020.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "Movie");
+        assert_eq!(parsed.year, Some(2020));
+
+        let parsed = parse_file_name("Movie - 1080p.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "Movie");
+
+        let parsed = parse_file_name("Movie [720].mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "Movie");
+
+        let parsed = parse_file_name("(500) Days of Summer (2009).mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "500 Days of Summer");
+        assert_eq!(parsed.year, Some(2009));
+
+        let parsed = parse_file_name("Some Clip 1920 x 1080 test.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "Some Clip test");
+
+        let parsed = parse_with_folders("Show 2020.mkv", &folders(&["Show", "Season 1"])).unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+    }
+
+    #[test]
+    fn daily_airdates_do_not_pollute_or_misfire() {
+        // No airdate field exists, so the date is dropped, not an episode.
+        let parsed = parse_file_name("Daily Show 2024-01-15.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "Daily Show");
+        assert_eq!(parsed.year, None);
+
+        let parsed = parse_file_name("Daily.Show.2024.01.15.1080p.mkv").unwrap();
+        assert_eq!(parsed.title, "Daily Show");
+        assert_eq!(parsed.year, None);
+    }
+
+    #[test]
+    fn provider_tags_are_stripped_from_titles() {
+        let parsed = parse_file_name("Movie [tmdbid-12345] 2020.mkv").unwrap();
+        assert_eq!(parsed.title, "Movie");
+        assert_eq!(parsed.year, Some(2020));
+
+        let parsed = parse_file_name("[imdbid-tt0133093] Movie 2020.mkv").unwrap();
+        assert_eq!(parsed.title, "Movie");
+        assert_eq!(parsed.year, Some(2020));
+
+        let parsed = parse_file_name("Movie.Name.2020.[tvdbid-123].mkv").unwrap();
+        assert_eq!(parsed.title, "Movie Name");
+        assert_eq!(parsed.year, Some(2020));
+
+        let parsed = parse_file_name("Movie tmdbid-12345 2020.mkv").unwrap();
+        assert_eq!(parsed.title, "Movie");
+    }
+
+    #[test]
+    fn more_release_junk_is_cleaned() {
+        let parsed = parse_file_name("Movie.Name.2020.Blu-Ray.1080p.mkv").unwrap();
+        assert_eq!(parsed.title, "Movie Name");
+
+        let parsed = parse_file_name("Movie.Name.2020.3D.1080p.mkv").unwrap();
+        assert_eq!(parsed.title, "Movie Name");
+
+        // A title word that looks like a gated tag survives on its own.
+        let parsed = parse_file_name("Ray.2020.1080p.mkv").unwrap();
+        assert_eq!(parsed.title, "Ray");
+    }
+
+    #[test]
+    fn compact_season_folders() {
+        let parsed = parse_with_folders("E05.mkv", &folders(&["Show", "S02"])).unwrap();
+        assert_eq!(parsed.title, "Show");
+        assert_eq!(parsed.season, Some(2));
+        assert_eq!(parsed.episode, Some(5));
+
+        let parsed = parse_with_folders("E05.mkv", &folders(&["Show", "S02E01"])).unwrap();
+        assert_eq!(parsed.season, Some(2));
+
+        let parsed = parse_with_folders("E05.mkv", &folders(&["Show", "Season02"])).unwrap();
+        assert_eq!(parsed.season, Some(2));
     }
 }
