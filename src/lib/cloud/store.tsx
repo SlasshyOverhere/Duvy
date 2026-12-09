@@ -707,6 +707,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   // The scan event and the scan commands share these, so no second scan starts.
   const scanRunningRef = useRef(false);
   const scanBackgroundRef = useRef(false);
+  // Last library signature the hot-reload poll saw; null until first check.
+  const librarySigRef = useRef<string | null>(null);
   const showIdRef = useRef<number | null>(null);
   const mediaIdRef = useRef<number | null>(null);
   const scanPendingRef = useRef(false);
@@ -2142,6 +2144,59 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       unlisten?.();
     };
   }, [available, reloadLibraryViews]);
+
+  // Hot-reload reconciliation. Events are the fast path, but a missed or
+  // mistimed event used to leave the mounted Cloud views stale until the
+  // user navigated away and back. While Cloud is mounted, cheap local reads
+  // (stats + the Recently Added ids) run every 2s; any signature change -
+  // background indexing landing is the usual cause - reloads every view in
+  // place. Also checked on window focus / becoming visible again.
+  useEffect(() => {
+    if (!available) return;
+    let ticking = false;
+    const tick = async (): Promise<void> => {
+      if (ticking || !mounted.current || !driveRef.current.connected) return;
+      ticking = true;
+      try {
+        const [statsRaw, recentRaw] = await Promise.all([
+          api.cloud.stats(),
+          api.cloud.recentlyAdded(ROW_LIMIT),
+        ]);
+        if (!mounted.current) return;
+        const counts = normalizeStats(statsRaw);
+        const recent = normalizeMediaList(recentRaw);
+        const sig = [
+          counts.movies,
+          counts.shows,
+          counts.episodes,
+          counts.bytes,
+          recent.map((entry) => `${entry.id}@${entry.indexedAt ?? ""}`).join(","),
+        ].join("|");
+        if (librarySigRef.current === sig) return;
+        const first = librarySigRef.current === null;
+        librarySigRef.current = sig;
+        if (first) return;
+        void reloadLibraryViews();
+        void loadNotifications();
+      } catch {
+        // Advisory: the next tick (or scan event) covers this.
+      } finally {
+        ticking = false;
+      }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void tick();
+    };
+    const interval = window.setInterval(() => void tick(), 2_000);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", onVisible);
+    void tick();
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [available, loadNotifications, reloadLibraryViews]);
 
   // Live scan progress. The event bridge only exists in the desktop app, and
   // the listener is disposed on unmount or a re-subscribe.
