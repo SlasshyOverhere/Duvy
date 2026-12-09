@@ -1879,7 +1879,10 @@ pub async fn cloud_delete_from_drive(
     match drive::delete_file(&state, &cloud_file_id).await {
         Ok(()) => {}
         Err(error) if drive::is_not_found_error(&error) => already_gone = true,
-        Err(error) => return Err(error),
+        Err(error) => {
+            eprintln!("[cloud delete] Drive delete failed for {cloud_file_id}: {error}");
+            return Err(error);
+        }
     }
 
     let removed_rows = {

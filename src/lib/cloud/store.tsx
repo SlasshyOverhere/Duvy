@@ -2185,8 +2185,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           await api.cloud.deleteFromDrive(target.id, true);
           deleted += 1;
           if (mediaIdRef.current === target.id) closeMedia();
-        } catch {
-          failed.push(target.episodeTitle || target.title);
+        } catch (e) {
+          failed.push(
+            `${target.episodeTitle || target.title}: ${errorMessage(e, "delete failed")}`,
+          );
         } finally {
           deletingRef.current.delete(target.id);
         }
