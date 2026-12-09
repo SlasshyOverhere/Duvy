@@ -125,6 +125,9 @@ pub struct CloudMedia {
     pub cloud_file_id: Option<String>,
     pub file_size_bytes: Option<i64>,
     pub indexed_at: i64,
+    pub archive_format: Option<String>,
+    pub parent_zip_id: Option<String>,
+    pub zip_entry_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -354,7 +357,8 @@ pub(crate) fn pending_failures(
 const MEDIA_COLUMNS: &str = "m.id, m.parent_id, m.media_type, m.title, m.year, m.overview,
     m.poster_path, m.season_number, m.episode_number, m.episode_title, m.still_path,
     m.duration_seconds, m.resume_position_seconds, m.last_watched, m.tmdb_id, m.imdb_id,
-    m.is_cloud, m.cloud_file_id, m.file_size_bytes, m.indexed_at";
+    m.is_cloud, m.cloud_file_id, m.file_size_bytes, m.indexed_at,
+    m.archive_format, m.parent_zip_id, m.zip_entry_path";
 
 fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudMedia> {
     Ok(CloudMedia {
@@ -378,6 +382,9 @@ fn media_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudMedia> {
         cloud_file_id: row.get(17)?,
         file_size_bytes: row.get(18)?,
         indexed_at: row.get(19)?,
+        archive_format: row.get(20)?,
+        parent_zip_id: row.get(21)?,
+        zip_entry_path: row.get(22)?,
     })
 }
 
@@ -624,6 +631,43 @@ pub(crate) fn delete_by_cloud_file(conn: &Connection, file_id: &str) -> Result<u
     )
     .map_err(|error| error.to_string())?;
     Ok(removed)
+}
+
+/// The Drive file behind one media row, for the permanent-delete command.
+pub(crate) struct DriveDeleteTarget {
+    pub cloud_file_id: Option<String>,
+    pub parent_zip_id: Option<String>,
+    pub zip_entry_path: Option<String>,
+    pub archive_format: Option<String>,
+}
+
+impl DriveDeleteTarget {
+    pub(crate) fn was_archive(&self) -> bool {
+        [&self.parent_zip_id, &self.zip_entry_path, &self.archive_format]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|text| !text.trim().is_empty()))
+    }
+}
+
+pub(crate) fn drive_delete_target(
+    conn: &Connection,
+    media_id: i64,
+) -> Result<Option<DriveDeleteTarget>, String> {
+    conn.query_row(
+        "SELECT cloud_file_id, parent_zip_id, zip_entry_path, archive_format
+         FROM cloud_media WHERE id = ?1",
+        params![media_id],
+        |row| {
+            Ok(DriveDeleteTarget {
+                cloud_file_id: row.get(0)?,
+                parent_zip_id: row.get(1)?,
+                zip_entry_path: row.get(2)?,
+                archive_format: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| error.to_string())
 }
 
 // ---------------------------------------------------------------------------

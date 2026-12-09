@@ -145,6 +145,19 @@ export interface CloudMedia {
   cloudFileId?: string | null;
   fileSizeBytes?: number | null;
   indexedAt?: number | null;
+  /** Drive archive this row lives in; set only for archive entries. */
+  parentZipId?: string | null;
+  zipEntryPath?: string | null;
+  archiveFormat?: string | null;
+}
+
+/** What the backend permanent-delete command removed. */
+export interface CloudDeleteReport {
+  driveFileId: string;
+  driveFileName: string;
+  wasArchive: boolean;
+  removedRows: number;
+  alreadyGone: boolean;
 }
 
 /** Stable pin key for one title: `<mediaType>:<id>`. */

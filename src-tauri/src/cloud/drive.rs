@@ -675,6 +675,64 @@ pub(crate) async fn file_meta(state: &AppState, file_id: &str) -> Result<DriveFi
         .ok_or_else(|| "Google Drive returned an unreadable file.".to_string())
 }
 
+fn file_delete_url(file_id: &str) -> Result<url::Url, String> {
+    if !valid_drive_id(file_id) {
+        return Err("That is not a Google Drive file id.".into());
+    }
+    let mut url = drive_url(&format!("/files/{file_id}"))?;
+    url.query_pairs_mut()
+        .append_pair("supportsAllDrives", "true");
+    Ok(url)
+}
+
+fn delete_succeeded(status: u16) -> bool {
+    matches!(status, 200 | 204)
+}
+
+fn delete_error(status: u16, body: &str) -> String {
+    if status == 404 {
+        format!(
+            "Google Drive file not found (404): {}",
+            oauth::google_detail(body)
+        )
+    } else {
+        format!(
+            "Google Drive answered {status}: {}",
+            oauth::google_detail(body)
+        )
+    }
+}
+
+pub(crate) fn is_not_found_error(message: &str) -> bool {
+    message.starts_with("Google Drive file not found")
+}
+
+/// Permanently deletes one Drive file by id.
+pub(crate) async fn delete_file(state: &AppState, file_id: &str) -> Result<(), String> {
+    let url = file_delete_url(file_id)?;
+    let token = ensure_access_token(state).await?;
+    crate::note_request(url.as_str());
+    let response = state
+        .http
+        .delete(url.as_str())
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Google Drive request failed: {}",
+                crate::redact::text(&error.without_url().to_string())
+            )
+        })?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if delete_succeeded(status) {
+        Ok(())
+    } else {
+        Err(delete_error(status, &body))
+    }
+}
+
 /// A ranged read of a Drive file. P2's archive reader is the first caller; the
 /// Drive host is fixed, so no redirect can leave it for a private address.
 #[allow(dead_code)]
@@ -1093,5 +1151,37 @@ mod tests {
         for refused in ["", "../config", "a/b", "a?b", "a b", &"x".repeat(257)] {
             assert!(!valid_drive_id(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn delete_url_targets_one_file_on_all_drives() {
+        let url = file_delete_url("1Ab-c_9").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://www.googleapis.com/drive/v3/files/1Ab-c_9?supportsAllDrives=true"
+        );
+        for refused in ["", "../config", "a/b", "a?b"] {
+            assert!(file_delete_url(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn delete_statuses_classify_success_and_not_found() {
+        assert!(delete_succeeded(200));
+        assert!(delete_succeeded(204));
+        assert!(!delete_succeeded(404));
+        assert!(!delete_succeeded(403));
+
+        let missing = delete_error(404, r#"{"error":"notFound"}"#);
+        assert!(missing.contains("not found"), "{missing}");
+        assert!(is_not_found_error(&missing));
+
+        let forbidden = delete_error(
+            403,
+            r#"{"error_description":"The user does not have sufficient permissions"}"#,
+        );
+        assert!(forbidden.contains("403"), "{forbidden}");
+        assert!(forbidden.contains("sufficient permissions"), "{forbidden}");
+        assert!(!is_not_found_error(&forbidden));
     }
 }

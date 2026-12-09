@@ -68,6 +68,16 @@ pub struct CloudScanStatus {
     pub failed: i64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDeleteReport {
+    pub drive_file_id: String,
+    pub drive_file_name: String,
+    pub was_archive: bool,
+    pub removed_rows: i64,
+    pub already_gone: bool,
+}
+
 /// Scan lock, cancellation flag and the status `cloud_scan_status` reads.
 pub struct ScanState {
     running: AtomicBool,
@@ -1785,6 +1795,111 @@ pub async fn cloud_archive_index(
     result
 }
 
+fn validate_delete_target(
+    expected_id: &str,
+    meta: &drive::DriveFile,
+    was_archive: bool,
+    archive_filename: Option<&str>,
+) -> Result<(), String> {
+    if meta.id != expected_id {
+        return Err("That Drive file changed; reload before deleting.".into());
+    }
+    if meta.is_folder() {
+        return Err("That Drive item is a folder; refusing to delete it from Drive.".into());
+    }
+    if meta.trashed {
+        return Err(
+            "That Drive file is already in trash; refusing to delete it permanently.".into(),
+        );
+    }
+    if let Some(filename) = archive_filename
+        && meta.name != filename
+    {
+        return Err("The file changed in Drive; reload before deleting.".into());
+    }
+    let expected = if was_archive {
+        FileKind::Archive
+    } else {
+        FileKind::Video
+    };
+    if classify(meta) != expected {
+        return Err(if was_archive {
+            "That Drive file is no longer an archive; refusing to delete it.".into()
+        } else {
+            "That Drive file is no longer a video; refusing to delete it.".into()
+        });
+    }
+    Ok(())
+}
+
+/// Permanently deletes the one Drive file behind a Cloud media row, then
+/// removes its local rows. For an archive entry the whole archive file (and
+/// every entry row) goes, which the frontend warns about beforehand.
+#[tauri::command]
+pub async fn cloud_delete_from_drive(
+    media_id: i64,
+    confirmed: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CloudDeleteReport, String> {
+    if !confirmed {
+        return Err("Operation cancelled by user".into());
+    }
+    let (cloud_file_id, was_archive, archive_filename) = {
+        let conn = state.db.conn();
+        let target = library::drive_delete_target(&conn, media_id)?
+            .ok_or_else(|| "That Cloud item no longer exists.".to_string())?;
+        let was_archive = target.was_archive();
+        let cloud_file_id = target
+            .cloud_file_id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "That Cloud item has no Drive file to delete.".to_string())?;
+        if !drive::valid_drive_id(&cloud_file_id) {
+            return Err("That is not a Google Drive file id.".into());
+        }
+        let archive_id = target
+            .parent_zip_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| cloud_file_id.clone());
+        let archive_filename =
+            library::zip_archive(&conn, &archive_id)?.map(|record| record.filename);
+        (cloud_file_id, was_archive, archive_filename)
+    };
+
+    let meta = drive::file_meta(&state, &cloud_file_id).await?;
+    validate_delete_target(
+        &cloud_file_id,
+        &meta,
+        was_archive,
+        archive_filename.as_deref(),
+    )?;
+    let drive_file_name = meta.name.clone();
+
+    let mut already_gone = false;
+    match drive::delete_file(&state, &cloud_file_id).await {
+        Ok(()) => {}
+        Err(error) if drive::is_not_found_error(&error) => already_gone = true,
+        Err(error) => return Err(error),
+    }
+
+    let removed_rows = {
+        let conn = state.db.conn();
+        let removed = library::delete_by_cloud_file(&conn, &cloud_file_id)?;
+        let _ = library::clear_failure(&conn, &cloud_file_id);
+        let _ = library::delete_empty_shows(&conn);
+        removed as i64
+    };
+    emit_library(&app);
+
+    Ok(CloudDeleteReport {
+        drive_file_id: cloud_file_id,
+        drive_file_name,
+        was_archive,
+        removed_rows,
+        already_gone,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1864,5 +1979,114 @@ mod tests {
             summary(&report),
             "Scanned 10 files: 6 indexed, 3 skipped, 1 failed."
         );
+    }
+
+    fn delete_meta(name: &str, mime: &str, trashed: bool) -> drive::DriveFile {
+        drive::DriveFile {
+            id: "f1".into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            trashed,
+            ..drive::DriveFile::default()
+        }
+    }
+
+    #[test]
+    fn delete_validation_accepts_matching_video_and_archive() {
+        let video = delete_meta("Movie.mkv", "video/x-matroska", false);
+        assert!(validate_delete_target("f1", &video, false, None).is_ok());
+
+        let archive = delete_meta("Show.zip", "application/zip", false);
+        assert!(validate_delete_target("f1", &archive, true, Some("Show.zip")).is_ok());
+        // No stored archive record means no name to compare against.
+        assert!(validate_delete_target("f1", &archive, true, None).is_ok());
+    }
+
+    #[test]
+    fn delete_validation_refuses_trashed_folders_and_changed_files() {
+        let trashed = delete_meta("Movie.mkv", "video/x-matroska", true);
+        let error = validate_delete_target("f1", &trashed, false, None).unwrap_err();
+        assert!(error.contains("already in trash"), "{error}");
+
+        let folder = delete_meta("Season 1", drive::FOLDER_MIME, false);
+        assert!(validate_delete_target("f1", &folder, false, None).is_err());
+
+        let renamed = delete_meta("Other.zip", "application/zip", false);
+        let error =
+            validate_delete_target("f1", &renamed, true, Some("Show.zip")).unwrap_err();
+        assert!(
+            error.contains("file changed in Drive; reload before deleting"),
+            "{error}"
+        );
+
+        let other = delete_meta("Movie.mkv", "video/x-matroska", false);
+        assert!(validate_delete_target("different-id", &other, false, None).is_err());
+    }
+
+    #[test]
+    fn delete_validation_refuses_kind_mismatches() {
+        let archive = delete_meta("Show.zip", "application/zip", false);
+        assert!(validate_delete_target("f1", &archive, false, None).is_err());
+
+        let video = delete_meta("Movie.mkv", "video/x-matroska", false);
+        assert!(validate_delete_target("f1", &video, true, None).is_err());
+
+        let other = delete_meta("notes.txt", "text/plain", false);
+        assert!(validate_delete_target("f1", &other, false, None).is_err());
+    }
+
+    #[test]
+    fn archive_children_are_detected_from_any_archive_field() {
+        let plain = library::DriveDeleteTarget {
+            cloud_file_id: Some("f1".into()),
+            parent_zip_id: None,
+            zip_entry_path: None,
+            archive_format: None,
+        };
+        assert!(!plain.was_archive());
+
+        let by_parent = library::DriveDeleteTarget {
+            parent_zip_id: Some("f1".into()),
+            ..library::DriveDeleteTarget {
+                cloud_file_id: Some("f1".into()),
+                parent_zip_id: None,
+                zip_entry_path: None,
+                archive_format: None,
+            }
+        };
+        assert!(by_parent.was_archive());
+
+        let by_entry = library::DriveDeleteTarget {
+            cloud_file_id: Some("f1".into()),
+            parent_zip_id: None,
+            zip_entry_path: Some("Show/E01.mkv".into()),
+            archive_format: None,
+        };
+        assert!(by_entry.was_archive());
+
+        let by_format = library::DriveDeleteTarget {
+            cloud_file_id: Some("f1".into()),
+            parent_zip_id: None,
+            zip_entry_path: None,
+            archive_format: Some("zip".into()),
+        };
+        assert!(by_format.was_archive());
+    }
+
+    #[test]
+    fn delete_report_serializes_as_camel_case() {
+        let report = CloudDeleteReport {
+            drive_file_id: "f1".into(),
+            drive_file_name: "Movie.mkv".into(),
+            was_archive: false,
+            removed_rows: 1,
+            already_gone: true,
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["driveFileId"], "f1");
+        assert_eq!(value["driveFileName"], "Movie.mkv");
+        assert_eq!(value["wasArchive"], false);
+        assert_eq!(value["removedRows"], 1);
+        assert_eq!(value["alreadyGone"], true);
     }
 }

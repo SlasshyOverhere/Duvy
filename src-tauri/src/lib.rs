@@ -891,6 +891,7 @@ pub fn run() {
             cloud::scan::cloud_scan_status,
             cloud::scan::cloud_cancel_scan,
             cloud::scan::cloud_archive_index,
+            cloud::scan::cloud_delete_from_drive,
             cloud::playback::cloud_stream_url,
             cloud::playback::cloud_streams_for,
             cloud::playback::cloud_stop_stream,

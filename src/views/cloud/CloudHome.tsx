@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Button, EmptyState, Icon, Loading } from "../../components/ui";
-import { Row } from "../../components/media";
+import { Row, menuFromKey } from "../../components/media";
 import { useCloud } from "../../lib/cloud/store";
 import {
   cloudEpisodeCode,
@@ -10,6 +10,7 @@ import {
   isCloudMediaWatched,
   type CloudMedia,
 } from "../../lib/cloud/types";
+import { CloudMediaMenu } from "./CloudMediaMenu";
 import { CloudResumeDialog } from "./CloudResumeDialog";
 
 function initials(name: string): string {
@@ -161,15 +162,25 @@ function PosterCard({
   media: CloudMedia;
   onOpen: (media: CloudMedia) => void;
 }) {
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const percent = cloudMediaProgress(media);
   const watched = isCloudMediaWatched(media);
   return (
-    <button
-      type="button"
-      className="cloud-poster"
-      aria-label={`Open ${media.title}`}
-      onClick={() => onOpen(media)}
-    >
+    <>
+      <button
+        type="button"
+        className="cloud-poster"
+        aria-label={`Open ${media.title}`}
+        onClick={() => onOpen(media)}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setMenu({ x: event.clientX, y: event.clientY });
+        }}
+        onKeyDown={(event) => {
+          const at = menuFromKey(event);
+          if (at) setMenu(at);
+        }}
+      >
       <Artwork src={media.posterPath} label={media.title} className="cloud-poster-art">
         {percent > 0 && !watched ? (
           <span className="cloud-poster-bar" aria-hidden="true">
@@ -179,7 +190,17 @@ function PosterCard({
       </Artwork>
       <span className="cloud-poster-name">{media.title}</span>
       <span className="cloud-poster-meta">{cloudMediaSubtitle(media)}</span>
-    </button>
+      </button>
+      {menu ? (
+        <CloudMediaMenu
+          media={media}
+          x={menu.x}
+          y={menu.y}
+          onClose={() => setMenu(null)}
+          onOpen={onOpen}
+        />
+      ) : null}
+    </>
   );
 }
 

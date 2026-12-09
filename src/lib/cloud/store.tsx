@@ -265,6 +265,9 @@ function normalizeMedia(value: unknown): CloudMedia | null {
     cloudFileId: readString(raw.cloudFileId).trim() || null,
     fileSizeBytes: readOptionalNumber(raw.fileSizeBytes),
     indexedAt: readTimestamp(raw.indexedAt),
+    parentZipId: readString(raw.parentZipId).trim() || null,
+    zipEntryPath: readString(raw.zipEntryPath).trim() || null,
+    archiveFormat: readString(raw.archiveFormat).trim() || null,
   };
 }
 
@@ -557,6 +560,12 @@ export interface CloudStore {
   updateProgress: (id: number, position: number, duration: number) => Promise<void>;
   clearProgress: (id: number) => Promise<void>;
   markComplete: (id: number, watched: boolean) => Promise<void>;
+  /**
+   * Permanently deletes the Drive file behind one row, after a safeguard
+   * confirm. Shows are refused (delete per episode); archive entries warn
+   * that the whole archive goes. True when the file is gone.
+   */
+  deleteFromDrive: (media: CloudMedia) => Promise<boolean>;
 
   // --- Playback (P1) ---
   /** The media id whose stream is being prepared, or null. */
@@ -627,7 +636,7 @@ export function useCloud(): CloudStore {
 
 export function CloudProvider({ children }: { children: ReactNode }) {
   const available = isTauri();
-  const { navigate, playRequest, notify } = useApp();
+  const { confirm, navigate, playRequest, notify } = useApp();
   const [settings, setSettings] = useState<CloudSettings>(DEFAULT_CLOUD_SETTINGS);
   const [drive, setDrive] = useState<CloudDriveStatus>(DISCONNECTED);
   const [account, setAccount] = useState<CloudDriveAccount | null>(null);
@@ -712,6 +721,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const mediaIdRef = useRef<number | null>(null);
   const scanPendingRef = useRef(false);
   const pendingRef = useRef<Set<number>>(new Set());
+  // Media ids with a Drive deletion in flight.
+  const deletingRef = useRef<Set<number>>(new Set());
   const mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
   // One Cloud stream at a time, and one generation so a stale start stands down.
   const playBusy = useRef(false);
@@ -2122,6 +2133,57 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     await Promise.allSettled(jobs);
   }, [loadFolders, loadMedia, loadShowEpisodes, refreshLibrary]);
 
+  const deleteFromDrive = useCallback(
+    async (media: CloudMedia): Promise<boolean> => {
+      if (!available) {
+        fail(DESKTOP_ONLY);
+        return false;
+      }
+      // A show row spans many files; episodes are deleted one by one.
+      if (media.mediaType === "tvshow") {
+        fail("Delete individual episodes from the series page.");
+        return false;
+      }
+      if (!media.cloudFileId) {
+        fail("This title has no Drive file to delete.");
+        return false;
+      }
+      if (deletingRef.current.has(media.id)) return false;
+      const body = media.parentZipId
+        ? `"${media.title}" comes from an archive. Deleting it permanently deletes the entire archive file from Google Drive, including every episode indexed from that archive. This cannot be undone.`
+        : `"${media.title}" will be permanently deleted from Google Drive and removed from Cloud. This cannot be undone.`;
+      const ok = await confirm({
+        title: "Delete from Drive permanently?",
+        body,
+        confirmLabel: "Delete permanently",
+        danger: true,
+      });
+      if (!ok) return false;
+      deletingRef.current.add(media.id);
+      try {
+        const report = await api.cloud.deleteFromDrive(media.id, true);
+        deletingRef.current.delete(media.id);
+        if (mounted.current) setError(null);
+        if (mediaIdRef.current === media.id) closeMedia();
+        await reloadLibraryViews();
+        void loadNotifications();
+        notify(
+          report.alreadyGone
+            ? `"${report.driveFileName}" was already gone from Drive; removed from Cloud`
+            : `Deleted ${report.driveFileName} from Google Drive`,
+          "success",
+        );
+        return true;
+      } catch (e) {
+        deletingRef.current.delete(media.id);
+        fail(errorMessage(e, "Could not delete that file from Drive."));
+        notify("Could not delete from Drive", "error");
+        return false;
+      }
+    },
+    [available, closeMedia, confirm, fail, loadNotifications, notify, reloadLibraryViews],
+  );
+
   // Phase-1 rows landing mid-scan (SlasshyVault's library-updated): refresh
   // in place right away instead of waiting for enrichment to finish.
   useEffect(() => {
@@ -2375,6 +2437,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       updateProgress,
       clearProgress,
       markComplete,
+      deleteFromDrive,
       playingId,
       prepare,
       resumeChoice,
@@ -2470,6 +2533,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       updateProgress,
       clearProgress,
       markComplete,
+      deleteFromDrive,
       playingId,
       prepare,
       resumeChoice,

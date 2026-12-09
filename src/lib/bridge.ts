@@ -4,6 +4,7 @@ import { rememberLogos } from "./art";
 import { sentry } from "./sentry";
 import type {
   CloudCacheInfo,
+  CloudDeleteReport,
   CloudDriveAccount,
   CloudDriveStatus,
   CloudDriveFolder,
@@ -663,6 +664,9 @@ export const api = {
       call<null>("cloud_mark_complete", { id, watched }),
     fixMatch: (id: number, tmdbId: number, mediaType: string) =>
       call<CloudMedia>("cloud_fix_match", { id, tmdbId, mediaType }),
+    /** Permanently deletes the Drive file behind one Cloud row (backend re-validates). */
+    deleteFromDrive: (id: number, confirmed: boolean) =>
+      call<CloudDeleteReport>("cloud_delete_from_drive", { mediaId: id, confirmed }),
     /** Re-enriches every episode of a show; the result is best read back. */
     refreshSeries: async (showId: number) => {
       await call<unknown>("cloud_refresh_series", { showId });

@@ -5999,6 +5999,10 @@ input[type="range"]::-webkit-slider-thumb {
   color: var(--accent);
 }
 
+.ctx-item.is-danger {
+  color: var(--danger);
+}
+
 .ctx-item:disabled {
   color: #8c8c8c;
   cursor: default;

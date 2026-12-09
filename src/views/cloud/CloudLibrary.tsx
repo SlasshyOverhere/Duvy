@@ -12,6 +12,7 @@ import {
   writePins,
   type CloudCollection,
 } from "../../lib/cloud/collections";
+import { menuFromKey } from "../../components/media";
 import { useCloud } from "../../lib/cloud/store";
 import {
   cloudMediaKey,
@@ -21,6 +22,7 @@ import {
   type CloudMedia,
 } from "../../lib/cloud/types";
 import { CloudCollections } from "./CloudCollections";
+import { CloudMediaMenu } from "./CloudMediaMenu";
 
 type Kind = "all" | "movie" | "tvshow" | "collections";
 
@@ -52,17 +54,28 @@ function LibraryCard({
   onTogglePin: (media: CloudMedia) => void;
 }) {
   const [failed, setFailed] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const percent = cloudMediaProgress(media);
   const watched = isCloudMediaWatched(media);
   const showArt = Boolean(media.posterPath) && !failed;
 
   return (
-    <div className="cloud-poster-wrap">
+    <div
+      className="cloud-poster-wrap"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        setMenu({ x: event.clientX, y: event.clientY });
+      }}
+    >
       <button
         type="button"
         className="cloud-poster"
         aria-label={`Open ${media.title}`}
         onClick={() => onOpen(media)}
+        onKeyDown={(event) => {
+          const at = menuFromKey(event);
+          if (at) setMenu(at);
+        }}
       >
         <span className="cloud-poster-art">
           {showArt ? (
@@ -100,6 +113,18 @@ function LibraryCard({
       >
         <Icon name="star" size={16} />
       </button>
+
+      {menu ? (
+        <CloudMediaMenu
+          media={media}
+          x={menu.x}
+          y={menu.y}
+          onClose={() => setMenu(null)}
+          onOpen={onOpen}
+          pinned={pinned}
+          onTogglePin={onTogglePin}
+        />
+      ) : null}
     </div>
   );
 }

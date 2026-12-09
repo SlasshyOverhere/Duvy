@@ -8,6 +8,7 @@ import {
   Loading,
   type ContextAction,
 } from "../../components/ui";
+import { menuFromKey } from "../../components/media";
 import { openExternal } from "../../lib/bridge";
 import { useCloud } from "../../lib/cloud/store";
 import {
@@ -53,6 +54,7 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
     playingId,
     prepare,
     cancelPrepare,
+    deleteFromDrive,
   } = useCloud();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [failed, setFailed] = useState(false);
@@ -105,14 +107,33 @@ function EpisodeRow({ episode }: { episode: CloudMedia }) {
       },
     );
   }
+  if (episode.cloudFileId) {
+    actions.push({
+      label: "Delete from Drive",
+      icon: "trash",
+      danger: true,
+      disabled: pending,
+      onSelect: () => void deleteFromDrive(episode),
+    });
+  }
 
   return (
-    <article className="cloud-ep">
+    <article
+      className="cloud-ep"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        setMenu({ x: event.clientX, y: event.clientY });
+      }}
+    >
       <button
         type="button"
         className="cloud-ep-main"
         aria-label={`Open ${code} ${title}`}
         onClick={() => void loadMedia(episode.id, episode)}
+        onKeyDown={(event) => {
+          const at = menuFromKey(event);
+          if (at) setMenu(at);
+        }}
       >
         <span className="cloud-ep-still">
           {still && !failed ? (

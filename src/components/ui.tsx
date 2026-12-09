@@ -478,6 +478,7 @@ export interface ContextAction {
   label: string;
   icon?: IconName;
   disabled?: boolean;
+  danger?: boolean;
   onSelect: () => void;
 }
 
@@ -589,7 +590,7 @@ export function ContextMenu({
           key={`${index}-${action.label}`}
           type="button"
           role="menuitem"
-          className={`ctx-item${action.icon === "play" ? " is-primary" : ""}`}
+          className={`ctx-item${action.icon === "play" ? " is-primary" : ""}${action.danger ? " is-danger" : ""}`}
           disabled={action.disabled}
           onClick={() => {
             onClose();
