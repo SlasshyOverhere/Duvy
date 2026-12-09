@@ -55,6 +55,7 @@ pub(crate) struct PendingFlow {
     pub(crate) verifier: String,
     pub(crate) state: String,
     pub(crate) client_id: String,
+    pub(crate) client_secret: String,
     pub(crate) redirect_uri: String,
     pub(crate) listener: tokio::net::TcpListener,
     pub(crate) cancel: tokio::sync::oneshot::Receiver<()>,

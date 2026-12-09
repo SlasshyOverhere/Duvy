@@ -173,7 +173,7 @@ pub(crate) async fn ensure_access_token(state: &AppState) -> Result<String, Stri
 
 async fn refresh(state: &AppState) -> Result<String, String> {
     let now = now_secs();
-    let (client_id, token) = {
+    let (client_id, client_secret, token) = {
         let conn = state.db.conn();
         let Some(token) = read_token(&conn)? else {
             return Err(NOT_CONNECTED.into());
@@ -181,8 +181,10 @@ async fn refresh(state: &AppState) -> Result<String, String> {
         if !token.access_token.is_empty() && !needs_refresh(token.expires_at, now) {
             return Ok(token.access_token);
         }
+        let loaded = settings::read(&conn)?;
         (
-            settings::read(&conn)?.drive_client_id.trim().to_string(),
+            loaded.drive_client_id.trim().to_string(),
+            loaded.drive_client_secret.trim().to_string(),
             token,
         )
     };
@@ -193,16 +195,15 @@ async fn refresh(state: &AppState) -> Result<String, String> {
         return Err("Google Drive needs its OAuth client id in Cloud settings.".into());
     }
 
-    let response = state
-        .http
-        .post(TOKEN_URL)
-        .form(&[
-            ("client_id", client_id.as_str()),
-            ("refresh_token", token.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", client_id.as_str()),
+        ("refresh_token", token.refresh_token.as_str()),
+        ("grant_type", "refresh_token"),
+    ];
+    if !client_secret.is_empty() {
+        form.push(("client_secret", client_secret.as_str()));
+    }
+    let response = state.http.post(TOKEN_URL).form(&form).send().await
         .map_err(|error| format!("Google Drive token refresh failed: {error}"))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();

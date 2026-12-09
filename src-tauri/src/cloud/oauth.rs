@@ -196,19 +196,24 @@ async fn wait_for_callback(
 async fn exchange_code(
     http: &reqwest::Client,
     client_id: &str,
+    client_secret: &str,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
 ) -> Result<TokenResponse, String> {
+    let mut form: Vec<(&str, &str)> = vec![
+        ("client_id", client_id),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect_uri),
+    ];
+    if !client_secret.is_empty() {
+        form.push(("client_secret", client_secret));
+    }
     let response = http
         .post(TOKEN_URL)
-        .form(&[
-            ("client_id", client_id),
-            ("code", code),
-            ("code_verifier", verifier),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", redirect_uri),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|error| format!("Google sign-in request failed: {error}"))?;
@@ -239,7 +244,9 @@ pub async fn cloud_drive_connect_start(
 ) -> Result<String, String> {
     use tauri_plugin_opener::OpenerExt;
 
-    let client_id = settings::load(&state)?.drive_client_id.trim().to_string();
+    let loaded = settings::load(&state)?;
+    let client_id = loaded.drive_client_id.trim().to_string();
+    let client_secret = loaded.drive_client_secret.trim().to_string();
     if client_id.is_empty() {
         return Err("Paste your Google OAuth client id in Cloud settings first.".into());
     }
@@ -281,6 +288,7 @@ pub async fn cloud_drive_connect_start(
             verifier,
             state: state_param,
             client_id,
+            client_secret,
             redirect_uri,
             listener,
             cancel: cancel_rx,
@@ -333,6 +341,7 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
     let tokens = exchange_code(
         &state.http,
         &flow.client_id,
+        &flow.client_secret,
         &flow.redirect_uri,
         &callback.code,
         &flow.verifier,
