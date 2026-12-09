@@ -122,7 +122,16 @@ pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<Parse
             })
         }
         None => {
-            if let Some(season) = context.season
+            // A filename that already carries a full title and a year is a
+            // movie, even inside a Season folder: its remaining numbers are
+            // release tags (codecs, audio), not an episode index.
+            let (movie_title, movie_year) = take_year(&text);
+            let movie_title = clean_title(&movie_title);
+            let movie_shaped = movie_year.is_some()
+                && !movie_title.is_empty()
+                && movie_title.split_whitespace().count() >= 2;
+            if !movie_shaped
+                && let Some(season) = context.season
                 && let Some(episode) = find_standalone_episode(&text)
             {
                 let title = context
@@ -432,6 +441,13 @@ fn find_loose_marker(text: &str) -> Option<Marker> {
             if let Some((_, ep_end, digits)) = tokens.get(index + 1)
                 && let Some(episode) = episode_number(digits, 4)
             {
+                // `E265 HEVC`: codec numbering after a stray "e", not an episode.
+                if matches!(
+                    tokens.get(index + 2).map(|(_, _, word)| word.to_ascii_lowercase()),
+                    Some(ref next) if matches!(next.as_str(), "hevc" | "x265" | "h265" | "avc" | "x264" | "h264")
+                ) {
+                    continue;
+                }
                 let (episode_end, marker_end) =
                     match range_end_after(text, &tokens, index + 1, episode) {
                         Some((extra, after)) => (Some(extra), after),
@@ -450,6 +466,12 @@ fn find_loose_marker(text: &str) -> Option<Marker> {
         if let Some(digits) = strip_ep_prefix(word)
             && let Some(episode) = episode_number(digits, 4)
         {
+            if matches!(
+                tokens.get(index + 1).map(|(_, _, word)| word.to_ascii_lowercase()),
+                Some(ref next) if matches!(next.as_str(), "hevc" | "x265" | "h265" | "avc" | "x264" | "h264")
+            ) {
+                continue;
+            }
             let (episode_end, marker_end) = match range_end_after(text, &tokens, index, episode) {
                 Some((extra, after)) => (Some(extra), after),
                 None => (None, *end),
@@ -467,8 +489,18 @@ fn find_loose_marker(text: &str) -> Option<Marker> {
 }
 
 fn find_standalone_episode(text: &str) -> Option<i64> {
-    for (_, _, word) in words(text) {
+    let tokens = words(text);
+    for (index, (_, _, word)) in tokens.iter().enumerate() {
         if word.len() > 4 || !word.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // `H.265` / `x 265`: a codec number, never an episode index.
+        if let Some((_, _, prev)) = index.checked_sub(1).and_then(|i| tokens.get(i))
+            && matches!(
+                prev.to_ascii_lowercase().as_str(),
+                "h" | "x" | "hevc" | "avc"
+            )
+        {
             continue;
         }
         let Ok(number) = word.parse::<i64>() else {
@@ -1279,6 +1311,39 @@ mod tests {
         assert_eq!(parsed.title, "Show");
         assert_eq!(parsed.season, Some(2));
         assert_eq!(parsed.episode, Some(5));
+    }
+
+    #[test]
+    fn a_movie_in_a_season_folder_stays_a_movie() {
+        // Regression: the standalone-number fallback grabbed the `265` from
+        // `H.265` and filed the film as S01E265 under its folder's name.
+        let parsed = parse_with_folders(
+            "A.Call.to.Spy.2020.1080p.WEB-DL.H.265.mkv",
+            &folders(&["A Call to Spy (2020)", "Season 01"]),
+        )
+        .unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "A Call to Spy");
+        assert_eq!(parsed.year, Some(2020));
+
+        // Without a year, the codec number still must not become an episode.
+        let parsed = parse_with_folders(
+            "Some.Film.H.265.1080p.mkv",
+            &folders(&["Some Film", "Season 01"]),
+        )
+        .unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+
+        // A bare number file in a season folder is still an episode.
+        let parsed = parse_with_folders("07.mkv", &folders(&["Some Show", "Season 02"])).unwrap();
+        assert_eq!(parsed.kind, MediaKind::Episode);
+        assert_eq!(parsed.title, "Some Show");
+        assert_eq!(parsed.season, Some(2));
+        assert_eq!(parsed.episode, Some(7));
+
+        // `E265` followed by a codec token is tag soup, not an episode.
+        let parsed = parse_file_name("Some Film 2020 E265 HEVC.mkv").unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
     }
 
     #[test]
