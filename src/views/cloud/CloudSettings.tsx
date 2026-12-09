@@ -410,15 +410,20 @@ export function CloudSettings() {
                   <Icon
                     name={note.kind === "scan_failed" ? "alert" : "check"}
                     size={15}
-                    className="cloud-notif-icon"
+                    className={`cloud-notif-icon${note.kind === "scan_failed" ? " is-failed" : ""}`}
                   />
                   <div className="cloud-notif-copy">
                     <p className="cloud-notif-title">{note.title}</p>
                     <p className="cloud-notif-body">{note.body}</p>
+                    <p className="cloud-notif-time">
+                      {new Date(note.createdAt).toLocaleString(undefined, {
+                        month: "short",
+                        day: "numeric",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </p>
                   </div>
-                  <span className="cloud-notif-time">
-                    {new Date(note.createdAt).toLocaleString()}
-                  </span>
                   {!note.isRead ? <span className="cloud-notif-dot" aria-label="Unread" /> : null}
                 </li>
               ))}

@@ -2109,6 +2109,40 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     mediaIdRef.current = mediaId;
   }, [mediaId]);
 
+  /** Reloads every mounted Cloud view after the backend changed library rows. */
+  const reloadLibraryViews = useCallback(async (): Promise<void> => {
+    const jobs: Promise<unknown>[] = [refreshLibrary(), loadFolders()];
+    if (showIdRef.current !== null) {
+      jobs.push(loadShowEpisodes(showIdRef.current, false));
+    }
+    if (mediaIdRef.current !== null) {
+      jobs.push(loadMedia(mediaIdRef.current));
+    }
+    await Promise.allSettled(jobs);
+  }, [loadFolders, loadMedia, loadShowEpisodes, refreshLibrary]);
+
+  // Phase-1 rows landing mid-scan (SlasshyVault's library-updated): refresh
+  // in place right away instead of waiting for enrichment to finish.
+  useEffect(() => {
+    if (!available) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("cloud:library", () => {
+      if (driveRef.current.connected) void reloadLibraryViews();
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        // No event bridge: the scan-finish refresh still covers this.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [available, reloadLibraryViews]);
+
   // Live scan progress. The event bridge only exists in the desktop app, and
   // the listener is disposed on unmount or a re-subscribe.
   useEffect(() => {
@@ -2127,18 +2161,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         const changed =
           next.indexed > 0 || next.failed > 0 || next.scanned > 0 || next.skipped > 0;
         if (!next.background || changed) {
-          const jobs: Promise<unknown>[] = [
-            refreshLibrary(),
-            loadFolders(),
-            loadNotifications(),
-          ];
-          if (showIdRef.current !== null) {
-            jobs.push(loadShowEpisodes(showIdRef.current, false));
-          }
-          if (mediaIdRef.current !== null) {
-            jobs.push(loadMedia(mediaIdRef.current));
-          }
-          void Promise.allSettled(jobs);
+          void reloadLibraryViews();
+          void loadNotifications();
         }
         if (!next.background && next.indexed > 0) {
           notify(
@@ -2161,16 +2185,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unlisten?.();
     };
-  }, [
-    applyScanStatus,
-    available,
-    loadFolders,
-    loadMedia,
-    loadNotifications,
-    loadShowEpisodes,
-    notify,
-    refreshLibrary,
-  ]);
+  }, [applyScanStatus, available, loadNotifications, notify, reloadLibraryViews]);
 
   // Live archive preparation. Same guard and dispose pattern as the scan feed.
   useEffect(() => {

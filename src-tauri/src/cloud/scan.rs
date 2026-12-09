@@ -29,6 +29,10 @@ const MAX_DEPTH: usize = 32;
 const MAX_FILES: usize = 100_000;
 const FAILURE_RETRY_LIMIT: i64 = 250;
 const EVENT: &str = "cloud:scan";
+/// Fired the moment freshly parsed rows land in the library (before
+/// enrichment), so the UI updates at detection time, like SlasshyVault's
+/// `library-updated` after its phase 1.
+const LIBRARY_EVENT: &str = "cloud:library";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -44,6 +48,10 @@ pub struct CloudScanReport {
     pub skipped: i64,
     pub failed: i64,
     pub message: String,
+    /// Titles indexed this run, for the completion notification. Never sent
+    /// to the frontend.
+    #[serde(skip)]
+    pub names: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -289,18 +297,76 @@ fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message:
     let _ = app.emit(EVENT, status);
 }
 
+fn emit_library(app: &AppHandle) {
+    let _ = app.emit(LIBRARY_EVENT, ());
+}
+
+/// Unique names in first-seen order, joined and capped for a notification body.
+fn join_names(names: &[String], cap: usize) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if !name.is_empty() && !seen.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+            seen.push(name);
+        }
+    }
+    let extra = seen.len().saturating_sub(3);
+    let mut text = seen.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    if extra > 0 {
+        text.push_str(&format!(", and {extra} more"));
+    }
+    if text.chars().count() > cap {
+        text = format!("{}...", text.chars().take(cap).collect::<String>());
+    }
+    text
+}
+
+/// The completion-notification body: names what was indexed whenever known.
+fn indexed_body(count: i64, names: &[String]) -> String {
+    let joined = join_names(names, 140);
+    if joined.is_empty() {
+        format!(
+            "Indexed {count} new item{} from Google Drive",
+            if count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("Indexed {joined} from Google Drive")
+    }
+}
+
 /// SlasshyVault parity: a background poll that found new Drive files says so
-/// (system notification only, no bell row) before indexing starts.
-fn notify_detected(app: &AppHandle, count: i64) {
+/// (system notification only, no bell row) the moment the change batch
+/// arrives - naming the file, zip first - before any indexing work.
+fn notify_detected(app: &AppHandle, detected: &[(String, bool)]) {
     use tauri_plugin_notification::NotificationExt;
-    let body = format!(
-        "Detected {count} new Drive item{} - indexing them now.",
-        if count == 1 { "" } else { "s" }
-    );
+    let archive = detected.iter().find(|(_, is_archive)| *is_archive);
+    let (title, body) = match archive {
+        Some((name, _)) => {
+            let title = if name.to_ascii_lowercase().ends_with(".zip") {
+                "Zip detected in Google Drive"
+            } else {
+                "Archive detected in Google Drive"
+            };
+            let more = detected.len().saturating_sub(1);
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            (title, format!("{name}{suffix} - indexing it now."))
+        }
+        None => {
+            let names: Vec<String> = detected.iter().map(|(name, _)| name.clone()).collect();
+            (
+                "New files detected in Google Drive",
+                format!("{} - indexing now.", join_names(&names, 140)),
+            )
+        }
+    };
     let _ = app
         .notification()
         .builder()
-        .title("New files in Google Drive")
+        .title(title)
         .body(&body)
         .show();
 }
@@ -775,6 +841,29 @@ async fn index_candidates(
         return Ok(());
     }
 
+    // Phase 1 (SlasshyVault): land the parsed rows now so the library shows
+    // the new files at detection time; enrichment below overwrites them.
+    let mut landed = 0;
+    for (candidate, media) in &parsed {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        if write_candidate(
+            state,
+            candidate,
+            media,
+            None,
+            &enrich::MediaMetadata::default(),
+        )
+        .is_ok()
+        {
+            landed += 1;
+        }
+    }
+    if landed > 0 {
+        emit_library(app);
+    }
+
     let client = state.http.clone();
     let tmdb_key = settings::load(state)
         .map(|settings| settings.tmdb_api_key)
@@ -892,6 +981,11 @@ async fn index_candidates(
         match write_candidate(state, &candidate, &media, show.as_ref(), &playable) {
             Ok(()) => {
                 report.indexed += 1;
+                report.names.push(if playable.title.trim().is_empty() {
+                    media.title.clone()
+                } else {
+                    playable.title.clone()
+                });
                 let conn = state.db.conn();
                 let _ = library::clear_failure(&conn, &candidate.file.id);
             }
@@ -1033,6 +1127,77 @@ fn write_candidate(
 // Archive indexing
 // ---------------------------------------------------------------------------
 
+/// One archive entry as a library row; shared by the phase-1 (parsed only)
+/// and phase-2 (enriched) writes.
+fn archive_row(
+    conn: &rusqlite::Connection,
+    file: &drive::DriveFile,
+    root: Option<&str>,
+    entry: &archive::IndexedEntry,
+    show: Option<&enrich::MediaMetadata>,
+    playable: &enrich::MediaMetadata,
+) -> Result<library::MediaRow, String> {
+    let season = entry.parsed.season.unwrap_or(1);
+    let episode = entry.parsed.episode.unwrap_or(0);
+    let parent_id = if entry.parsed.kind == parse::MediaKind::Episode {
+        Some(library::find_or_create_show(
+            conn,
+            root,
+            &entry.parsed,
+            show,
+        )?)
+    } else {
+        None
+    };
+    let (media_type, title) = match entry.parsed.kind {
+        parse::MediaKind::Episode => ("tvepisode".to_string(), entry.parsed.episode_label()),
+        parse::MediaKind::Movie => (
+            "movie".to_string(),
+            if playable.title.trim().is_empty() {
+                entry.parsed.title.clone()
+            } else {
+                playable.title.clone()
+            },
+        ),
+    };
+    Ok(library::MediaRow {
+        parent_id,
+        file_path: Some(format!("zip://{}/{}", file.id, entry.path)),
+        media_type,
+        title,
+        year: show
+            .and_then(|show| show.year)
+            .or(playable.year)
+            .or(entry.parsed.year),
+        overview: playable.overview.clone(),
+        cast_names: playable.cast_names.clone(),
+        director: playable.director.clone(),
+        poster_path: playable.poster.clone(),
+        season_number: (entry.parsed.kind == parse::MediaKind::Episode).then_some(season),
+        episode_number: (entry.parsed.kind == parse::MediaKind::Episode).then_some(episode),
+        episode_title: playable.episode_title.clone(),
+        still_path: playable.still.clone(),
+        duration_seconds: playable.runtime_seconds,
+        tmdb_id: show.and_then(|show| show.tmdb_id).or(playable.tmdb_id),
+        imdb_id: show
+            .and_then(|show| show.imdb_id.clone())
+            .or_else(|| playable.imdb_id.clone()),
+        cloud_file_id: Some(file.id.clone()),
+        cloud_folder_id: root.map(str::to_string),
+        file_size_bytes: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
+        archive_format: Some("zip".into()),
+        parent_zip_id: Some(file.id.clone()),
+        zip_entry_path: Some(entry.path.clone()),
+        zip_local_header_offset: Some(entry.local_header_offset.min(i64::MAX as u64) as i64),
+        zip_data_start_offset: Some(entry.data_start_offset.min(i64::MAX as u64) as i64),
+        zip_compressed_size: Some(entry.compressed_size.min(i64::MAX as u64) as i64),
+        zip_uncompressed_size: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
+        zip_crc32: Some(entry.crc32 as i64),
+        zip_compression_method: Some(entry.compression_method as i64),
+        ..library::MediaRow::default()
+    })
+}
+
 /// Indexes one ZIP archive without downloading it: analyze by ranges, parse
 /// the entries, enrich each show once, then upsert the child rows.
 async fn index_archive(
@@ -1059,6 +1224,34 @@ async fn index_archive(
         entries,
         skipped: _,
     } = analysis;
+
+    // Phase 1 (SlasshyVault): land the parsed entries now so a whole series
+    // zip is browsable the moment it is detected; enrichment overwrites them.
+    {
+        let conn = state.db.conn();
+        library::upsert_zip_archive(&conn, &record)?;
+        library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
+        let mut rows = Vec::new();
+        for entry in &entries {
+            if state.cloud.scan.cancelled() {
+                break;
+            }
+            rows.push(archive_row(
+                &conn,
+                &file,
+                root.as_deref(),
+                entry,
+                None,
+                &enrich::MediaMetadata::default(),
+            )?);
+        }
+        if !rows.is_empty() {
+            library::index_archive_entries(&conn, &file.id, &rows)?;
+        }
+    }
+    if !state.cloud.scan.cancelled() {
+        emit_library(app);
+    }
 
     // One show lookup per distinct show, exactly like the plain-video path.
     let mut show_requests: Vec<(String, String, Option<i64>)> = Vec::new();
@@ -1182,67 +1375,24 @@ async fn index_archive(
         }
         let season = entry.parsed.season.unwrap_or(1);
         let episode = entry.parsed.episode.unwrap_or(0);
-        let parent_id = if entry.parsed.kind == parse::MediaKind::Episode {
-            Some(library::find_or_create_show(
-                &conn,
-                root.as_deref(),
-                &entry.parsed,
-                show.as_ref(),
-            )?)
-        } else {
-            None
-        };
-        let (media_type, title) = match entry.parsed.kind {
-            parse::MediaKind::Episode => ("tvepisode".to_string(), entry.parsed.episode_label()),
-            parse::MediaKind::Movie => (
-                "movie".to_string(),
+        report.names.push(match entry.parsed.kind {
+            parse::MediaKind::Episode => entry.parsed.title.clone(),
+            parse::MediaKind::Movie => {
                 if playable.title.trim().is_empty() {
                     entry.parsed.title.clone()
                 } else {
                     playable.title.clone()
-                },
-            ),
-        };
-        rows.push(library::MediaRow {
-            parent_id,
-            file_path: Some(format!("zip://{}/{}", file.id, entry.path)),
-            media_type,
-            title,
-            year: show
-                .as_ref()
-                .and_then(|show| show.year)
-                .or(playable.year)
-                .or(entry.parsed.year),
-            overview: playable.overview.clone(),
-            cast_names: playable.cast_names.clone(),
-            director: playable.director.clone(),
-            poster_path: playable.poster.clone(),
-            season_number: (entry.parsed.kind == parse::MediaKind::Episode)
-                .then_some(season),
-            episode_number: (entry.parsed.kind == parse::MediaKind::Episode)
-                .then_some(episode),
-            episode_title: playable.episode_title.clone(),
-            still_path: playable.still.clone(),
-            duration_seconds: playable.runtime_seconds,
-            tmdb_id: show.as_ref().and_then(|show| show.tmdb_id).or(playable.tmdb_id),
-            imdb_id: show
-                .as_ref()
-                .and_then(|show| show.imdb_id.clone())
-                .or_else(|| playable.imdb_id.clone()),
-            cloud_file_id: Some(file.id.clone()),
-            cloud_folder_id: root.clone(),
-            file_size_bytes: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
-            archive_format: Some("zip".into()),
-            parent_zip_id: Some(file.id.clone()),
-            zip_entry_path: Some(entry.path.clone()),
-            zip_local_header_offset: Some(entry.local_header_offset.min(i64::MAX as u64) as i64),
-            zip_data_start_offset: Some(entry.data_start_offset.min(i64::MAX as u64) as i64),
-            zip_compressed_size: Some(entry.compressed_size.min(i64::MAX as u64) as i64),
-            zip_uncompressed_size: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
-            zip_crc32: Some(entry.crc32 as i64),
-            zip_compression_method: Some(entry.compression_method as i64),
-            ..library::MediaRow::default()
+                }
+            }
         });
+        rows.push(archive_row(
+            &conn,
+            &file,
+            root.as_deref(),
+            &entry,
+            show.as_ref(),
+            &playable,
+        )?);
         if entry.parsed.kind == parse::MediaKind::Episode
             && let Some(tmdb_id) = show.as_ref().and_then(|show| show.tmdb_id)
         {
@@ -1370,9 +1520,31 @@ async fn sync_changes(
         .collect();
     match drive::changes(state, &token).await {
         Ok((changes, new_token)) => {
+            // Say so immediately, with names, before the per-file folder
+            // resolution below spends seconds on Drive metadata calls.
+            if state.cloud.scan.is_background() {
+                let detected: Vec<(String, bool)> = changes
+                    .iter()
+                    .filter_map(|change| {
+                        let file = change.file.as_ref()?;
+                        if change.removed || file.trashed || file.is_folder() {
+                            return None;
+                        }
+                        match classify(file) {
+                            FileKind::Archive => Some((file.name.clone(), true)),
+                            FileKind::Video => Some((file.name.clone(), false)),
+                            FileKind::Other => None,
+                        }
+                    })
+                    .collect();
+                if !detected.is_empty() && !state.cloud.scan.cancelled() {
+                    notify_detected(app, &detected);
+                }
+            }
             let mut cache = HashMap::new();
             let mut candidates = Vec::new();
             let mut pending_archives: Vec<(drive::DriveFile, String)> = Vec::new();
+            let mut deleted_any = false;
             for change in changes {
                 if state.cloud.scan.cancelled() {
                     break;
@@ -1383,6 +1555,7 @@ async fn sync_changes(
                     let _ = library::clear_failure(&conn, &change.file_id);
                     if removed > 0 {
                         report.skipped += 1;
+                        deleted_any = true;
                     }
                     continue;
                 }
@@ -1431,9 +1604,8 @@ async fn sync_changes(
                     root,
                 });
             }
-            let detected = candidates.len() as i64 + pending_archives.len() as i64;
-            if state.cloud.scan.is_background() && detected > 0 && !state.cloud.scan.cancelled() {
-                notify_detected(app, detected);
+            if deleted_any {
+                emit_library(app);
             }
             for (file, root) in pending_archives {
                 if state.cloud.scan.cancelled() {
@@ -1543,11 +1715,13 @@ pub(crate) async fn background_poll(app: AppHandle) {
                         eprintln!("[cloud bg] indexed {indexed} new items");
                     }
                     if indexed > 0 || failed > 0 {
+                        let names: Vec<String> =
+                            reports.iter().flat_map(|report| report.names.iter().cloned()).collect();
                         let (kind, title, body) = if indexed > 0 {
                             (
                                 "scan",
                                 "New media indexed",
-                                format!("Indexed {indexed} new items from Google Drive"),
+                                indexed_body(indexed, &names),
                             )
                         } else {
                             (
@@ -1655,6 +1829,28 @@ mod tests {
         assert!(!scan.is_background());
         let again = scan.begin("again", false).unwrap();
         drop(again);
+    }
+
+    #[test]
+    fn indexed_body_names_what_landed() {
+        assert_eq!(
+            indexed_body(1, &["Devils Hour.zip".into()]),
+            "Indexed Devils Hour.zip from Google Drive"
+        );
+        // Repeated episode rows collapse to the show name.
+        assert_eq!(
+            indexed_body(8, &["The Devil's Hour".into(), "the devil's hour".into()]),
+            "Indexed The Devil's Hour from Google Drive"
+        );
+        assert_eq!(
+            indexed_body(5, &[]),
+            "Indexed 5 new items from Google Drive"
+        );
+        let many: Vec<String> = (1..=6).map(|i| format!("Title {i}")).collect();
+        assert_eq!(
+            indexed_body(6, &many),
+            "Indexed Title 1, Title 2, Title 3, and 3 more from Google Drive"
+        );
     }
 
     #[test]
