@@ -228,8 +228,45 @@
   outline-offset: 2px;
 }
 
-.cloud-top-scan {
+.cloud-scan.cloud-top-scan {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: 100%;
   margin: 0 0 20px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--pill);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.cloud-scan.cloud-top-scan .cloud-scan-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-scan.cloud-top-scan .cloud-scan-copy p:first-child {
+  max-width: 440px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.cloud-scan.cloud-top-scan .cloud-scan-counts {
+  white-space: nowrap;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-scan.cloud-top-scan .spinner {
+  flex: 0 0 auto;
 }
 
 .cloud-head h1 {

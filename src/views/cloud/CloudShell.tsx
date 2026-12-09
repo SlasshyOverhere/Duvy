@@ -248,7 +248,9 @@ export function CloudShell({
             <div className="cloud-scan cloud-top-scan" role="status" aria-live="polite">
               <span className="spinner" aria-hidden="true" />
               <div className="cloud-scan-copy">
-                <p>{scanStatus.message || "Scanning Google Drive…"}</p>
+                <p title={scanStatus.message || undefined}>
+                  {scanStatus.message || "Scanning Google Drive…"}
+                </p>
                 <p className="cloud-scan-counts">
                   {scanStatus.scanned.toLocaleString()} seen ·{" "}
                   {scanStatus.indexed.toLocaleString()} indexed ·{" "}
