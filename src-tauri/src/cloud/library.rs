@@ -735,8 +735,6 @@ pub(crate) struct StoredIdentity {
 /// One top-level row a scan should repair: missing metadata or a title that
 /// still carries release tags, plus a Drive file to re-check it against.
 pub(crate) struct RepairRow {
-    pub id: i64,
-    pub media_type: String,
     pub file_id: Option<String>,
     pub folder_id: Option<String>,
 }
@@ -746,8 +744,7 @@ pub(crate) struct RepairRow {
 pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.media_type,
-                    COALESCE(m.cloud_file_id,
+            "SELECT COALESCE(m.cloud_file_id,
                         (SELECT c.cloud_file_id FROM cloud_media c
                          WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL
                          ORDER BY c.id LIMIT 1)),
@@ -778,10 +775,8 @@ pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, 
     let rows = stmt
         .query_map([], |row| {
             Ok(RepairRow {
-                id: row.get(0)?,
-                media_type: row.get(1)?,
-                file_id: row.get(2)?,
-                folder_id: row.get(3)?,
+                file_id: row.get(0)?,
+                folder_id: row.get(1)?,
             })
         })
         .map_err(|error| error.to_string())?
