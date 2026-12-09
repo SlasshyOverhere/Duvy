@@ -91,6 +91,7 @@ function LibraryCard({
 
       <button
         type="button"
+        style={{ position: "absolute", top: 8, right: 8, zIndex: 2 }}
         className={`cloud-pin${pinned ? " is-pinned" : ""}`}
         aria-pressed={pinned}
         aria-label={pinned ? `Unpin ${media.title}` : `Pin ${media.title}`}
