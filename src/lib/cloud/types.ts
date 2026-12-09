@@ -91,6 +91,8 @@ export interface CloudScanReport {
 /** Live scan state, mirrored from the `cloud:scan` event. */
 export interface CloudScanStatus {
   running: boolean;
+  /** A silent background poll: no scanning banner, no toast. */
+  background: boolean;
   message: string;
   scanned: number;
   indexed: number;
@@ -100,6 +102,7 @@ export interface CloudScanStatus {
 
 export const IDLE_SCAN_STATUS: CloudScanStatus = {
   running: false,
+  background: false,
   message: "",
   scanned: 0,
   indexed: 0,

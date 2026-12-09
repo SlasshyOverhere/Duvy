@@ -50,6 +50,9 @@ pub struct CloudScanReport {
 #[serde(rename_all = "camelCase")]
 pub struct CloudScanStatus {
     pub running: bool,
+    /// A silent background poll: the UI shows no scanning banner or toast.
+    #[serde(default)]
+    pub background: bool,
     pub message: String,
     pub scanned: i64,
     pub indexed: i64,
@@ -60,6 +63,7 @@ pub struct CloudScanStatus {
 /// Scan lock, cancellation flag and the status `cloud_scan_status` reads.
 pub struct ScanState {
     running: AtomicBool,
+    background: AtomicBool,
     cancel: AtomicBool,
     status: Mutex<CloudScanStatus>,
 }
@@ -68,6 +72,7 @@ impl ScanState {
     pub fn new() -> Self {
         Self {
             running: AtomicBool::new(false),
+            background: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             status: Mutex::new(CloudScanStatus {
                 running: false,
@@ -89,11 +94,15 @@ impl ScanState {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    pub fn is_background(&self) -> bool {
+        self.background.load(Ordering::SeqCst)
+    }
+
     fn set(&self, status: CloudScanStatus) {
         *super::lock(&self.status) = status;
     }
 
-    fn begin(&self, message: &str) -> Result<ScanGuard<'_>, String> {
+    fn begin(&self, message: &str, background: bool) -> Result<ScanGuard<'_>, String> {
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -101,9 +110,11 @@ impl ScanState {
         {
             return Err(SCAN_LOCKED.into());
         }
+        self.background.store(background, Ordering::SeqCst);
         self.cancel.store(false, Ordering::SeqCst);
         self.set(CloudScanStatus {
             running: true,
+            background,
             message: message.to_string(),
             ..CloudScanStatus::default()
         });
@@ -124,8 +135,11 @@ struct ScanGuard<'a> {
 impl Drop for ScanGuard<'_> {
     fn drop(&mut self) {
         self.state.running.store(false, Ordering::Release);
+        self.state.background.store(false, Ordering::SeqCst);
         self.state.cancel.store(false, Ordering::SeqCst);
-        super::lock(&self.state.status).running = false;
+        let mut status = super::lock(&self.state.status);
+        status.running = false;
+        status.background = false;
     }
 }
 
@@ -264,6 +278,7 @@ fn summary(report: &CloudScanReport) -> String {
 fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message: &str) {
     let status = CloudScanStatus {
         running: true,
+        background: scan.is_background(),
         message: message.to_string(),
         scanned: report.scanned,
         indexed: report.indexed,
@@ -274,9 +289,26 @@ fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message:
     let _ = app.emit(EVENT, status);
 }
 
+/// SlasshyVault parity: a background poll that found new Drive files says so
+/// (system notification only, no bell row) before indexing starts.
+fn notify_detected(app: &AppHandle, count: i64) {
+    use tauri_plugin_notification::NotificationExt;
+    let body = format!(
+        "Detected {count} new Drive item{} - indexing them now.",
+        if count == 1 { "" } else { "s" }
+    );
+    let _ = app
+        .notification()
+        .builder()
+        .title("New files in Google Drive")
+        .body(&body)
+        .show();
+}
+
 fn publish_done(app: &AppHandle, scan: &ScanState, report: &CloudScanReport) {
     let status = CloudScanStatus {
         running: false,
+        background: scan.is_background(),
         message: report.message.clone(),
         scanned: report.scanned,
         indexed: report.indexed,
@@ -301,6 +333,7 @@ async fn run_scan(
     app: &AppHandle,
     state: &AppState,
     scope: ScanScope,
+    background: bool,
 ) -> Result<Vec<CloudScanReport>, String> {
     library::require_drive(state).await?;
     let folders = {
@@ -316,7 +349,7 @@ async fn run_scan(
         ScanScope::All => "Scanning every Cloud folder".into(),
         ScanScope::Changes => "Checking Drive changes".into(),
     };
-    let _guard = state.cloud.scan.begin(&start)?;
+    let _guard = state.cloud.scan.begin(&start, background)?;
     publish(app, &state.cloud.scan, &CloudScanReport::default(), &start);
 
     match scope {
@@ -413,6 +446,10 @@ async fn scan_folder(
                 }
             }
             FileKind::Video => {
+                // Already-indexed files still go through the candidate
+                // pipeline: index_candidates skips them only when name, size
+                // and enrichment are unchanged, so a rename or edit in Drive
+                // is picked up by a scan instead of being skipped forever.
                 let existing = {
                     let conn = state.db.conn();
                     library::media_by_cloud_file(&conn, &entry.file.id)?
@@ -420,8 +457,6 @@ async fn scan_folder(
                 if existing.is_some() {
                     let conn = state.db.conn();
                     let _ = library::clear_failure(&conn, &entry.file.id);
-                    report.skipped += 1;
-                    continue;
                 }
                 fresh_candidates.push(Candidate {
                     file: entry.file,
@@ -1255,49 +1290,51 @@ async fn under_tracked(
         .cloned()
         .map(|id| (id, 0))
         .collect();
-    let mut visited = HashSet::new();
+    // Nodes this call crossed. They are cached only once the walk resolves,
+    // with the final answer for every one of them; caching "no root" midway
+    // (before ancestors are checked) silently dropped every later file that
+    // shared a folder in the same poll.
+    let mut visited: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut found: Option<String> = None;
     while let Some((id, depth)) = queue.pop() {
         if depth > MAX_DEPTH {
             continue;
         }
         if tracked.contains(&id) {
-            return Ok(Some(id));
+            found = Some(id);
+            break;
         }
-        if !visited.insert(id.clone()) {
+        if !seen.insert(id.clone()) {
             continue;
         }
         if let Some(cached) = cache.get(&id) {
             if let Some(root) = cached {
-                return Ok(Some(root.clone()));
+                found = Some(root.clone());
+                break;
             }
             continue;
         }
+        visited.push(id.clone());
         match drive::file_meta(state, &id).await {
             Ok(parent) => {
-                let mut found = None;
                 // The whole-drive folder is tracked as "root"; a folder chain
                 // that ends with no parents lives directly under My Drive.
                 if parent.parents.is_empty() && tracked.contains("root") {
                     found = Some("root".to_string());
+                    break;
                 }
                 for next in &parent.parents {
-                    if tracked.contains(next) {
-                        found = Some(next.clone());
-                        break;
-                    }
                     queue.push((next.clone(), depth + 1));
                 }
-                cache.insert(id, found.clone());
-                if found.is_some() {
-                    return Ok(found);
-                }
             }
-            Err(_) => {
-                cache.insert(id, None);
-            }
+            Err(_) => {}
         }
     }
-    Ok(None)
+    for id in visited {
+        cache.insert(id, found.clone());
+    }
+    Ok(found)
 }
 
 async fn sync_changes(
@@ -1335,6 +1372,7 @@ async fn sync_changes(
         Ok((changes, new_token)) => {
             let mut cache = HashMap::new();
             let mut candidates = Vec::new();
+            let mut pending_archives: Vec<(drive::DriveFile, String)> = Vec::new();
             for change in changes {
                 if state.cloud.scan.cancelled() {
                     break;
@@ -1379,18 +1417,7 @@ async fn sync_changes(
                     if already_current {
                         report.skipped += 1;
                     } else if archive::is_archive_file(&file) {
-                        if let Err(error) =
-                            index_archive(app, state, &file, Some(root), &mut report).await
-                        {
-                            report.failed += 1;
-                            let conn = state.db.conn();
-                            let _ = library::record_failure(
-                                &conn,
-                                &file.id,
-                                &file.name,
-                                &error,
-                            );
-                        }
+                        pending_archives.push((file, root));
                     } else {
                         let conn = state.db.conn();
                         library::record_failure(&conn, &file.id, &file.name, ARCHIVE_REASON)?;
@@ -1403,6 +1430,22 @@ async fn sync_changes(
                     folders: Vec::new(),
                     root,
                 });
+            }
+            let detected = candidates.len() as i64 + pending_archives.len() as i64;
+            if state.cloud.scan.is_background() && detected > 0 && !state.cloud.scan.cancelled() {
+                notify_detected(app, detected);
+            }
+            for (file, root) in pending_archives {
+                if state.cloud.scan.cancelled() {
+                    break;
+                }
+                if let Err(error) =
+                    index_archive(app, state, &file, Some(root), &mut report).await
+                {
+                    report.failed += 1;
+                    let conn = state.db.conn();
+                    let _ = library::record_failure(&conn, &file.id, &file.name, &error);
+                }
             }
             index_candidates(app, state, candidates, &mut report).await?;
             repair_pass(app, state, &mut report).await?;
@@ -1449,7 +1492,7 @@ pub async fn cloud_scan_folder(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CloudScanReport, String> {
-    let reports = run_scan(&app, &state, ScanScope::Folder(id)).await?;
+    let reports = run_scan(&app, &state, ScanScope::Folder(id), false).await?;
     reports
         .into_iter()
         .next()
@@ -1461,7 +1504,7 @@ pub async fn cloud_scan_all(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<CloudScanReport>, String> {
-    run_scan(&app, &state, ScanScope::All).await
+    run_scan(&app, &state, ScanScope::All, false).await
 }
 
 #[tauri::command]
@@ -1469,7 +1512,7 @@ pub async fn cloud_check_changes(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CloudScanReport, String> {
-    let reports = run_scan(&app, &state, ScanScope::Changes).await?;
+    let reports = run_scan(&app, &state, ScanScope::Changes, false).await?;
     Ok(reports.into_iter().next().unwrap_or_default())
 }
 
@@ -1491,7 +1534,7 @@ pub(crate) async fn background_poll(app: AppHandle) {
         };
         let connected = drive::load_token(&state).map(|token| token.is_some()).unwrap_or(false);
         if tracked && connected {
-            match run_scan(&app, &state, ScanScope::Changes).await {
+            match run_scan(&app, &state, ScanScope::Changes, true).await {
                 Ok(reports) => {
                     last_error = None;
                     let indexed: i64 = reports.iter().map(|report| report.indexed).sum();
@@ -1555,7 +1598,7 @@ pub async fn cloud_archive_index(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<archive::CloudArchiveReport, String> {
-    let _guard = state.cloud.scan.begin("Indexing archive")?;
+    let _guard = state.cloud.scan.begin("Indexing archive", false)?;
     let (file_id, root) = {
         let conn = state.db.conn();
         let file_id = library::archive_id_for_media(&conn, media_id)?
@@ -1601,14 +1644,16 @@ mod tests {
     fn the_scan_lock_is_one_at_a_time() {
         let scan = ScanState::new();
         assert_eq!(scan.status().message, "Idle");
-        let first = scan.begin("first").unwrap();
-        assert!(scan.begin("second").is_err());
+        let first = scan.begin("first", true).unwrap();
+        assert!(scan.is_background());
+        assert!(scan.begin("second", false).is_err());
         scan.cancel();
         assert!(scan.cancelled());
         drop(first);
         assert!(!scan.cancelled(), "a finished scan clears its cancel flag");
         assert!(!scan.status().running);
-        let again = scan.begin("again").unwrap();
+        assert!(!scan.is_background());
+        let again = scan.begin("again", false).unwrap();
         drop(again);
     }
 

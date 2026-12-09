@@ -617,7 +617,7 @@ export function CloudSettings() {
               </Button>
             </div>
 
-            {cloud.scanStatus.running || cloud.scanBusy ? (
+            {cloud.scanBusy ? (
               <div className="cloud-scan" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
                 <div className="cloud-scan-copy">

@@ -124,7 +124,8 @@ export function CloudShell({
 
   const acctEmail = account?.email ?? drive.email ?? "Google Drive";
   const acctInitial = (acctEmail.trim()[0] ?? "G").toUpperCase();
-  const scanning = scanStatus.running || scanBusy;
+  // scanBusy already excludes silent background polls.
+  const scanning = scanBusy;
   const plural = (value: number, word: string) =>
     `${value.toLocaleString()} ${word}${value === 1 ? "" : "s"}`;
   const statsLine = [

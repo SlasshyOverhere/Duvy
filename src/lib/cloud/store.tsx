@@ -296,6 +296,7 @@ function normalizeScanStatus(value: unknown): CloudScanStatus {
   const raw = row(value);
   return {
     running: raw.running === true,
+    background: raw.background === true,
     message: readString(raw.message).trim(),
     scanned: readNumber(raw.scanned, 0),
     indexed: readNumber(raw.indexed, 0),
@@ -705,6 +706,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const downloadBusyRef = useRef(false);
   // The scan event and the scan commands share these, so no second scan starts.
   const scanRunningRef = useRef(false);
+  const scanBackgroundRef = useRef(false);
+  const showIdRef = useRef<number | null>(null);
+  const mediaIdRef = useRef<number | null>(null);
   const scanPendingRef = useRef(false);
   const pendingRef = useRef<Set<number>>(new Set());
   const mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -734,6 +738,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const applyScanStatus = useCallback((next: CloudScanStatus) => {
     scanRunningRef.current = next.running;
+    scanBackgroundRef.current = next.background;
     if (mounted.current) setScanStatus(next);
   }, []);
 
@@ -1207,6 +1212,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       if (!available) {
         fail(DESKTOP_ONLY);
         return;
+      }
+      if (scanPendingRef.current) return;
+      // A silent background poll may be mid-flight (every few seconds); let
+      // it finish instead of silently swallowing the user's Scan click.
+      if (scanRunningRef.current && scanBackgroundRef.current) {
+        const deadline = Date.now() + 30_000;
+        while (scanRunningRef.current && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          await loadScanStatus();
+        }
       }
       if (scanPendingRef.current || scanRunningRef.current) return;
       scanPendingRef.current = true;
@@ -2086,6 +2101,14 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  useEffect(() => {
+    showIdRef.current = showId;
+  }, [showId]);
+
+  useEffect(() => {
+    mediaIdRef.current = mediaId;
+  }, [mediaId]);
+
   // Live scan progress. The event bridge only exists in the desktop app, and
   // the listener is disposed on unmount or a re-subscribe.
   useEffect(() => {
@@ -2098,13 +2121,31 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       applyScanStatus(next);
       if (wasRunning && !next.running && driveRef.current.connected) {
         // A finished scan changed rows and the folders' last-scanned stamps.
-        void Promise.allSettled([refreshLibrary(), loadFolders(), loadNotifications()]);
-        if (next.indexed > 0) {
+        // Background polls refresh silently in place (SlasshyVault's
+        // library-updated): no toast, the native notification already fired.
+        // Idle polls that touched nothing skip the reload entirely.
+        const changed =
+          next.indexed > 0 || next.failed > 0 || next.scanned > 0 || next.skipped > 0;
+        if (!next.background || changed) {
+          const jobs: Promise<unknown>[] = [
+            refreshLibrary(),
+            loadFolders(),
+            loadNotifications(),
+          ];
+          if (showIdRef.current !== null) {
+            jobs.push(loadShowEpisodes(showIdRef.current, false));
+          }
+          if (mediaIdRef.current !== null) {
+            jobs.push(loadMedia(mediaIdRef.current));
+          }
+          void Promise.allSettled(jobs);
+        }
+        if (!next.background && next.indexed > 0) {
           notify(
             `Indexed ${next.indexed.toLocaleString()} new item${next.indexed === 1 ? "" : "s"} from Google Drive`,
             "success",
           );
-        } else if (next.failed > 0) {
+        } else if (!next.background && next.failed > 0) {
           notify(`${next.failed.toLocaleString()} Drive items couldn't be indexed`, "error");
         }
       }
@@ -2120,7 +2161,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unlisten?.();
     };
-  }, [applyScanStatus, available, loadFolders, loadNotifications, notify, refreshLibrary]);
+  }, [
+    applyScanStatus,
+    available,
+    loadFolders,
+    loadMedia,
+    loadNotifications,
+    loadShowEpisodes,
+    notify,
+    refreshLibrary,
+  ]);
 
   // Live archive preparation. Same guard and dispose pattern as the scan feed.
   useEffect(() => {
@@ -2223,7 +2273,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       library,
       stats,
       scanStatus,
-      scanBusy: scanStatus.running || scanPending,
+      // Background polls never count as busy: no spinner, no disabled Scan.
+      scanBusy: (scanStatus.running && !scanStatus.background) || scanPending,
       recentlyAdded,
       continueWatching,
       searchResults,
