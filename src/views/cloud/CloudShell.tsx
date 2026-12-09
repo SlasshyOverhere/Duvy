@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Tabs, TabsIndicator, TabsList, TabsTab, TabsTabIcon } from "@ui-sdk/react/tabs";
 import { Button, Icon, type IconName } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
 import type { CloudSection } from "../../lib/cloud/types";
@@ -168,20 +169,24 @@ export function CloudShell({
             </header>
           ) : null}
 
-          <nav className="cloud-pills" aria-label="Cloud sections">
-            {SECTIONS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`cloud-pill${active === item.id ? " is-on" : ""}`}
-                aria-current={active === item.id ? "page" : undefined}
-                onClick={() => select(item.id)}
-              >
-                <Icon name={item.icon} size={14} />
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </nav>
+          <Tabs
+            value={active}
+            onValueChange={(next) => {
+              if (next) select(next as CloudSection);
+            }}
+          >
+            <TabsList aria-label="Cloud sections" className="cloud-pills">
+              {SECTIONS.map((item) => (
+                <TabsTab key={item.id} value={item.id} className="cloud-pill">
+                  <TabsTabIcon>
+                    <Icon name={item.icon} size={14} />
+                  </TabsTabIcon>
+                  <span>{item.label}</span>
+                </TabsTab>
+              ))}
+              <TabsIndicator className="cloud-pill-indicator" />
+            </TabsList>
+          </Tabs>
 
           {scanning ? (
             <div className="cloud-scan cloud-top-scan" role="status" aria-live="polite">

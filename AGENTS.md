@@ -36,3 +36,5 @@ These rules apply to every agent and every task in this repository.
 - Keep commit subjects and bodies short and concise. Do not add long explanations.
 - Never add `Co-Authored-By`, `Generated with`, or any other attribution or trailer.
 - Commit locally only. Never push. Pushing is off-limits unless the user explicitly asks for it.
+
+- UI primitives from @ui-sdk/react (Vercel UI SDK) are used where they fit (e.g. Cloud tabs). Before using ui-sdk, read node_modules/@ui-sdk/react/docs/llms.txt.
