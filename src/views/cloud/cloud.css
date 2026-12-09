@@ -2352,12 +2352,13 @@
 
 .cloud-pin {
   position: absolute;
-  top: 7px;
-  left: 7px;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--bg) 45%, transparent);
   border-radius: 50%;
@@ -2385,47 +2386,27 @@
   outline-offset: 2px;
 }
 
-.cloud-pin-filter {
+.cloud-seg-divider {
+  align-self: center;
+  width: 1px;
+  height: 18px;
+  margin: 0 5px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.cloud-pin-segment {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--pill);
-  background: var(--surface);
-  color: var(--muted);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  transition:
-    color 0.14s var(--ease),
-    background-color 0.14s var(--ease),
-    border-color 0.14s var(--ease);
-}
-
-.cloud-pin-filter:hover {
-  border-color: var(--line-strong);
-  color: var(--text);
-}
-
-.cloud-pin-filter.is-active {
-  border-color: var(--line-strong);
-  background: var(--glass-fill-hover);
-  color: var(--text);
-}
-
-.cloud-pin-filter:focus-visible {
-  outline: 2px solid var(--text);
-  outline-offset: 2px;
 }
 
 .cloud-pin-filter-count {
   color: var(--faint);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
-.cloud-pin-filter.is-active .cloud-pin-filter-count {
+.cloud-pin-segment.is-active .cloud-pin-filter-count {
   color: var(--muted);
 }
 
@@ -2714,7 +2695,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .cloud-pin,
-  .cloud-pin-filter,
+  .cloud-pin-segment,
   .cloud-collection,
   .cloud-collection-preview-item {
     transition: none;

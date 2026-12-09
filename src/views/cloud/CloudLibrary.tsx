@@ -269,6 +269,19 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
               {label}
             </button>
           ))}
+          <span className="cloud-seg-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className={`cloud-pin-segment${pinnedOnly ? " is-active" : ""}`}
+            aria-pressed={pinnedOnly}
+            onClick={() => setPinnedOnly((value) => !value)}
+          >
+            <Icon name="star" size={13} />
+            <span>Pinned</span>
+            {pins.length > 0 ? (
+              <span className="cloud-pin-filter-count">{pins.length}</span>
+            ) : null}
+          </button>
         </div>
 
         <div className="cloud-search">
@@ -292,17 +305,6 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
             </button>
           ) : null}
         </div>
-
-        <button
-          type="button"
-          className={`cloud-pin-filter${pinnedOnly ? " is-active" : ""}`}
-          aria-pressed={pinnedOnly}
-          onClick={() => setPinnedOnly((value) => !value)}
-        >
-          <Icon name="star" size={14} />
-          <span>Pinned</span>
-          {pins.length > 0 ? <span className="cloud-pin-filter-count">{pins.length}</span> : null}
-        </button>
 
         <p className="cloud-toolbar-status" role="status" aria-live="polite">
           {isSearching ? "Searching…" : ""}
