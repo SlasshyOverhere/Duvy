@@ -48,7 +48,7 @@ const SECTIONS: ReadonlyArray<{
   },
   {
     id: "settings",
-    label: "Settings",
+    label: "Configure",
     icon: "settings",
     blurb: "Drive, scanning, cache, playback and metadata.",
   },
@@ -196,7 +196,7 @@ export function CloudShell({
                         <MenuItemIcon>
                           <Icon name="settings" size={14} />
                         </MenuItemIcon>
-                        Manage folders &amp; settings
+                        Configure folders &amp; settings
                       </MenuItem>
                       <MenuSeparator className="cloud-acct-menu-sep" />
                       <MenuItem value="disconnect" destructive className="cloud-acct-menu-item">
