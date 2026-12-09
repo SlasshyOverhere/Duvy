@@ -471,9 +471,14 @@ fn is_audio_token(token: &str) -> bool {
     ["ddp", "dd", "dts", "aac", "ac3", "eac3", "truehd", "atmos", "flac", "mp3", "lpcm"]
         .iter()
         .any(|prefix| {
-            token
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            token.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    // Typo'd tags like "DDPA5": short alphanumeric tail with a digit.
+                    || (rest.len() <= 2
+                        && rest.bytes().any(|b| b.is_ascii_digit())
+                        && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+            })
         })
 }
 
@@ -564,9 +569,15 @@ fn clean_title(text: &str) -> String {
                 "dl" | "ma" | "tam" | "tel" | "mal" | "kan" | "ben" | "mar" | "guj" | "pan"
                     | "nep" | "asm" | "ori"
             ) && (compound || in_tag_tail);
+            let mixed_alnum = core.bytes().any(|b| b.is_ascii_digit())
+                && core.bytes().any(|b| b.is_ascii_alphabetic());
+            let site_suffix =
+                in_tag_tail && matches!(lower.as_str(), "com" | "net" | "org" | "io" | "ms");
             let junk = is_junk_token(&lower)
                 || quality
                 || lang_extra
+                || site_suffix
+                || (mixed_alnum && in_tag_tail)
                 || is_resolution(core)
                 || is_audio_token(core)
                 || (numeric && in_tag_tail)
@@ -724,6 +735,30 @@ mod tests {
         // A hyphenated title keeps both halves.
         let parsed = parse_file_name("Spider-Man.No.Way.Home.2021.1080p.WEB-DL.mkv").unwrap();
         assert_eq!(parsed.title, "Spider-Man No Way Home");
+    }
+
+    #[test]
+    fn real_world_release_names_clean_up() {
+        let parsed = parse_file_name("Ghost.Mansion.WEB-DL.0-Korean.H.264-4kHdHub.Com.2021.mkv")
+            .unwrap();
+        assert_eq!(parsed.title, "Ghost Mansion");
+
+        let parsed = parse_file_name("Apocalypto.DTS-HD.MA.5.1.HYBRID.REMUX-FraMeSToR.2006.mkv")
+            .unwrap();
+        assert_eq!(parsed.title, "Apocalypto");
+
+        let parsed =
+            parse_file_name("Vishwanath.and.Sons.WEB-DL.Hindi-Multi.x264-HDHub4u.Ms.2026.mkv")
+                .unwrap();
+        assert_eq!(parsed.title, "Vishwanath and Sons");
+
+        let parsed =
+            parse_file_name("Ghost.in.the.Cell.WEB-DL.H.265-4kHdHub.Com.2026.mkv").unwrap();
+        assert_eq!(parsed.title, "Ghost in the Cell");
+
+        let parsed = parse_file_name("Pati.Patni.Aur.Woh.Do.4K-2160p.WEB-DL.x265-HDHub4u.Ms.2026.mkv")
+            .unwrap();
+        assert_eq!(parsed.title, "Pati Patni Aur Woh Do");
     }
 
     #[test]
