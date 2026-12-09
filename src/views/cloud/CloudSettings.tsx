@@ -358,8 +358,9 @@ export function CloudSettings() {
               />
             </label>
             <p className="cloud-field-note">
-              Create a desktop OAuth client in the Google Cloud console and paste its id here. The
-              redirect runs on a loopback port, so nothing is exposed to the network.
+              Duvy ships with its own desktop OAuth client, so you can connect straight away. Paste
+              a different id only to use your own Google project. The redirect runs on a loopback
+              port, so nothing is exposed to the network.
             </p>
             <div className="cloud-account-actions">
               <Button

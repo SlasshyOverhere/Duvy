@@ -13,7 +13,7 @@ export interface CloudDriveAccount {
 
 /** Cloud-owned settings, stored by the backend, never in Duvy's settings. */
 export interface CloudSettings {
-  /** Google OAuth desktop client id, supplied by the user in Cloud settings. */
+  /** Google OAuth desktop client id; built-in default, user-overridable. */
   driveClientId: string;
   /** Seconds between Drive change polls. */
   scanIntervalSeconds: number;
@@ -31,7 +31,8 @@ export interface CloudSettings {
 
 /** The backend's defaults, also used when a payload is missing a field. */
 export const DEFAULT_CLOUD_SETTINGS: CloudSettings = {
-  driveClientId: "",
+  driveClientId:
+    "857685953420-m7r1thueekha6vhm0ff85k82n8stuv5k.apps.googleusercontent.com",
   scanIntervalSeconds: 60,
   archiveCacheDir: "",
   archiveCacheMaxGb: 20,
