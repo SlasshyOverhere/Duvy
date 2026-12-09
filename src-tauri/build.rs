@@ -105,6 +105,7 @@ const COMMANDS: &[&str] = &[
     "cloud_scan_status",
     "cloud_cancel_scan",
     "cloud_archive_index",
+    "cloud_delete_from_drive",
     "cloud_stream_url",
     "cloud_streams_for",
     "cloud_stop_stream",

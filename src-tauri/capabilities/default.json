@@ -120,6 +120,7 @@
     "allow-cloud-scan-status",
     "allow-cloud-cancel-scan",
     "allow-cloud-archive-index",
+    "allow-cloud-delete-from-drive",
     "allow-cloud-stream-url",
     "allow-cloud-streams-for",
     "allow-cloud-stop-stream",
