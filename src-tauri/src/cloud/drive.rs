@@ -29,6 +29,10 @@ pub(crate) struct DriveToken {
     /// Epoch seconds.
     pub expires_at: i64,
     pub email: Option<String>,
+    #[serde(default)]
+    pub via_server: bool,
+    #[serde(default)]
+    pub server_url: String,
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -87,11 +91,18 @@ pub(crate) fn load_token(state: &AppState) -> Result<Option<DriveToken>, String>
     read_token(&conn)
 }
 
+/// Whether this token refreshes through the hosted broker instead of Google.
+pub(crate) fn refresh_via_server(token: &DriveToken) -> bool {
+    token.via_server && !token.server_url.trim().is_empty()
+}
+
 /// Keeps the old refresh token and email when Google does not resend them.
 pub(crate) fn store_session(
     state: &AppState,
     tokens: &oauth::TokenResponse,
     email: Option<String>,
+    via_server: bool,
+    server_url: &str,
 ) -> Result<CloudDriveStatus, String> {
     let conn = state.db.conn();
     let previous = read_token(&conn)?;
@@ -106,11 +117,19 @@ pub(crate) fn store_session(
                 .filter(|refresh| !refresh.is_empty())
         })
         .unwrap_or_default();
+    let cleaned_url = server_url.trim().trim_end_matches('/');
+    let via_server = via_server && !cleaned_url.is_empty();
     let token = DriveToken {
         access_token: tokens.access_token.clone(),
         refresh_token,
         expires_at: expiry_from(now_secs(), tokens.expires_in),
         email: email.or_else(|| previous.and_then(|token| token.email)),
+        via_server,
+        server_url: if via_server {
+            cleaned_url.to_string()
+        } else {
+            String::new()
+        },
     };
     write_token(&conn, &token)?;
     Ok(status_of(Some(&token)))
@@ -171,6 +190,50 @@ pub(crate) async fn ensure_access_token(state: &AppState) -> Result<String, Stri
     refresh(state).await
 }
 
+async fn refresh_via_broker(
+    state: &AppState,
+    token: DriveToken,
+    now: i64,
+) -> Result<String, String> {
+    if token.refresh_token.is_empty() {
+        return Err(RECONNECT.into());
+    }
+    let url = oauth::broker_refresh_url(&token.server_url);
+    let response = state
+        .http
+        .post(&url)
+        .json(&serde_json::json!({ "refresh_token": token.refresh_token }))
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Google Drive token refresh failed: {}",
+                crate::redact::text(&error.to_string())
+            )
+        })?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let conn = state.db.conn();
+        return Err(handle_refresh_failure(&conn, status, &body));
+    }
+    let tokens: oauth::TokenResponse = serde_json::from_str(&body)
+        .map_err(|_| "Google returned an unreadable token response.".to_string())?;
+    if tokens.access_token.is_empty() {
+        return Err("Google returned no access token. Try again.".into());
+    }
+    let mut updated = token;
+    if let Some(rotated) = tokens.refresh_token.filter(|refresh| !refresh.is_empty()) {
+        updated.refresh_token = rotated;
+    }
+    updated.access_token = tokens.access_token;
+    updated.expires_at = expiry_from(now, tokens.expires_in);
+    let access = updated.access_token.clone();
+    let conn = state.db.conn();
+    write_token(&conn, &updated)?;
+    Ok(access)
+}
+
 async fn refresh(state: &AppState) -> Result<String, String> {
     let now = now_secs();
     let (client_id, client_secret, token) = {
@@ -190,6 +253,9 @@ async fn refresh(state: &AppState) -> Result<String, String> {
     };
     if token.refresh_token.is_empty() {
         return Err(RECONNECT.into());
+    }
+    if refresh_via_server(&token) {
+        return refresh_via_broker(state, token, now).await;
     }
     if client_id.is_empty() {
         return Err("Google Drive needs its OAuth client id in Cloud settings.".into());
@@ -773,6 +839,8 @@ mod tests {
             refresh_token: "refresh".into(),
             expires_at: 1_000,
             email: Some("me@example.com".into()),
+            via_server: false,
+            server_url: String::new(),
         }
     }
 
@@ -786,6 +854,37 @@ mod tests {
         assert_eq!(stored.email.as_deref(), Some("me@example.com"));
         remove_token(&conn).unwrap();
         assert!(read_token(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_token_json_defaults_to_direct_refresh() {
+        let token: DriveToken = serde_json::from_str(
+            r#"{"access_token":"a","refresh_token":"r","expires_at":1000,"email":"me@example.com"}"#,
+        )
+        .unwrap();
+        assert!(!token.via_server);
+        assert_eq!(token.server_url, "");
+        assert!(!refresh_via_server(&token));
+    }
+
+    #[test]
+    fn broker_token_round_trips_via_server_fields() {
+        let token = DriveToken {
+            via_server: true,
+            server_url: "https://broker.example.com".into(),
+            ..sample_token()
+        };
+        let json = serde_json::to_string(&token).unwrap();
+        let parsed: DriveToken = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, token);
+        assert!(refresh_via_server(&parsed));
+
+        let no_url = DriveToken {
+            via_server: true,
+            server_url: String::new(),
+            ..sample_token()
+        };
+        assert!(!refresh_via_server(&no_url));
     }
 
     #[test]

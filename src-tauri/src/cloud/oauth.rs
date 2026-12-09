@@ -1,7 +1,8 @@
 //! Google installed-app OAuth: PKCE, loopback redirect and the callback wait.
 
 use super::{
-    AUTH_URL, CancelSlot, CloudDriveStatus, PendingFlow, TOKEN_URL, drive, lock, settings,
+    AUTH_URL, CancelSlot, CloudDriveStatus, FlowKind, PendingFlow, TOKEN_URL, drive, lock,
+    settings,
 };
 use crate::AppState;
 use base64::Engine as _;
@@ -15,6 +16,7 @@ use tauri::State;
 const SCOPES: &str =
     "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+const BROKER_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const CALLBACK_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>Duvy</title>\
 <body style=\"font-family:system-ui;padding:3rem;max-width:32rem\">\
 <h2>Google Drive</h2><p>You can close this tab and return to Duvy.</p>";
@@ -89,6 +91,105 @@ pub(crate) fn google_detail(body: &str) -> String {
                 .collect::<String>()
         })
         .unwrap_or_else(|| "no detail".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Hosted broker URLs and session polling
+// ---------------------------------------------------------------------------
+
+pub(crate) fn broker_auth_url(server_url: &str, nonce: &str) -> String {
+    format!(
+        "{}/auth/google?nonce={}",
+        server_url.trim_end_matches('/'),
+        nonce
+    )
+}
+
+pub(crate) fn broker_session_url(server_url: &str, nonce: &str) -> String {
+    format!(
+        "{}/auth/session/{}",
+        server_url.trim_end_matches('/'),
+        nonce
+    )
+}
+
+pub(crate) fn broker_refresh_url(server_url: &str) -> String {
+    format!("{}/auth/refresh", server_url.trim_end_matches('/'))
+}
+
+#[derive(Debug)]
+pub(crate) enum BrokerSessionResult {
+    Pending,
+    Ready {
+        tokens: TokenResponse,
+        email: Option<String>,
+    },
+    Error(String),
+}
+
+/// Maps one broker session response; anything but a token payload waits.
+pub(crate) fn broker_session_from_response(status: u16, body: &str) -> BrokerSessionResult {
+    match status {
+        200 => {
+            let email = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("email")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|email| !email.is_empty())
+                        .map(str::to_string)
+                });
+            match serde_json::from_str::<TokenResponse>(body) {
+                Ok(tokens) if !tokens.access_token.is_empty() => {
+                    BrokerSessionResult::Ready { tokens, email }
+                }
+                _ => BrokerSessionResult::Error(
+                    "The sign-in server returned an unreadable token response.".into(),
+                ),
+            }
+        }
+        400 => BrokerSessionResult::Error(format!(
+            "Google sign-in failed: {}",
+            google_detail(body)
+        )),
+        _ => BrokerSessionResult::Pending,
+    }
+}
+
+async fn poll_broker_session(
+    state: &AppState,
+    server_url: &str,
+    nonce: &str,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(TokenResponse, Option<String>), String> {
+    let url = broker_session_url(server_url, nonce);
+    let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
+    loop {
+        let response = tokio::select! {
+            _ = &mut cancel => return Err("Drive connection cancelled.".into()),
+            result = state.http.get(&url).send() => result,
+        };
+        if let Ok(response) = response {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            match broker_session_from_response(status, &body) {
+                BrokerSessionResult::Ready { tokens, email } => return Ok((tokens, email)),
+                BrokerSessionResult::Error(message) => return Err(message),
+                BrokerSessionResult::Pending => {}
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Drive connection timed out. Try again.".into());
+        }
+        tokio::select! {
+            _ = &mut cancel => return Err("Drive connection cancelled.".into()),
+            _ = tokio::time::sleep(BROKER_POLL_INTERVAL) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Drive connection timed out. Try again.".into());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,33 +346,55 @@ pub async fn cloud_drive_connect_start(
     use tauri_plugin_opener::OpenerExt;
 
     let loaded = settings::load(&state)?;
-    let client_id = loaded.drive_client_id.trim().to_string();
-    let client_secret = loaded.drive_client_secret.trim().to_string();
-    if client_id.is_empty() {
-        return Err("Paste your Google OAuth client id in Cloud settings first.".into());
-    }
+    let server_url = loaded
+        .auth_server_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|error| format!("could not open a local callback port: {error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| format!("could not read the local callback port: {error}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/");
-    let verifier = code_verifier();
-    let state_param = random_state();
-    let url = auth_url(
-        &client_id,
-        &redirect_uri,
-        &code_challenge(&verifier),
-        &state_param,
-    );
+    let (kind_url, kind) = if !server_url.is_empty() {
+        let nonce = random_urlsafe();
+        let url = broker_auth_url(&server_url, &nonce);
+        (url.clone(), FlowKind::Broker { nonce, server_url })
+    } else {
+        let client_id = loaded.drive_client_id.trim().to_string();
+        let client_secret = loaded.drive_client_secret.trim().to_string();
+        if client_id.is_empty() {
+            return Err("Paste your Google OAuth client id in Cloud settings first.".into());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|error| format!("could not open a local callback port: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("could not read the local callback port: {error}"))?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/");
+        let verifier = code_verifier();
+        let state_param = random_state();
+        let url = auth_url(
+            &client_id,
+            &redirect_uri,
+            &code_challenge(&verifier),
+            &state_param,
+        );
+        (
+            url,
+            FlowKind::Loopback {
+                listener,
+                verifier,
+                state: state_param,
+                client_id,
+                client_secret,
+                redirect_uri,
+            },
+        )
+    };
 
     // Open first: a browser that somehow finishes before the flow is stored
     // still queues on the listener, and a failed open leaves nothing behind.
     app.opener()
-        .open_url(&url, None::<&str>)
+        .open_url(&kind_url, None::<&str>)
         .map_err(|error| format!("could not open the browser: {error}"))?;
 
     let generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -285,12 +408,7 @@ pub async fn cloud_drive_connect_start(
         }
         slot.pending = Some(PendingFlow {
             generation,
-            verifier,
-            state: state_param,
-            client_id,
-            client_secret,
-            redirect_uri,
-            listener,
+            kind,
             cancel: cancel_rx,
         });
         slot.cancel = Some(CancelSlot {
@@ -298,7 +416,7 @@ pub async fn cloud_drive_connect_start(
             sender: cancel_tx,
         });
     }
-    Ok(url)
+    Ok(kind_url)
 }
 
 #[tauri::command]
@@ -327,31 +445,57 @@ pub async fn cloud_drive_connect_finish(
 }
 
 async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveStatus, String> {
-    let line = wait_for_callback(flow.listener, flow.cancel).await?;
-    let callback = parse_callback(&line).ok_or("Google returned an unreadable Drive callback.")?;
-    if !callback.error.is_empty() {
-        return Err(oauth_failure(&callback));
+    match flow.kind {
+        FlowKind::Broker {
+            nonce,
+            server_url,
+        } => {
+            let (tokens, session_email) =
+                poll_broker_session(state, &server_url, &nonce, flow.cancel).await?;
+            let email = match session_email.filter(|email| !email.is_empty()) {
+                Some(email) => Some(email),
+                None => drive::fetch_email(&state.http, &tokens.access_token)
+                    .await
+                    .ok(),
+            };
+            drive::store_session(state, &tokens, email, true, &server_url)
+        }
+        FlowKind::Loopback {
+            listener,
+            verifier,
+            state: expected_state,
+            client_id,
+            client_secret,
+            redirect_uri,
+        } => {
+            let line = wait_for_callback(listener, flow.cancel).await?;
+            let callback =
+                parse_callback(&line).ok_or("Google returned an unreadable Drive callback.")?;
+            if !callback.error.is_empty() {
+                return Err(oauth_failure(&callback));
+            }
+            if callback.state != expected_state {
+                return Err("The Drive callback did not match this sign-in. Try again.".into());
+            }
+            if callback.code.is_empty() {
+                return Err("Google did not return an authorization code.".into());
+            }
+            let tokens = exchange_code(
+                &state.http,
+                &client_id,
+                &client_secret,
+                &redirect_uri,
+                &callback.code,
+                &verifier,
+            )
+            .await?;
+            // The connection stands even when the email lookup transiently fails.
+            let email = drive::fetch_email(&state.http, &tokens.access_token)
+                .await
+                .ok();
+            drive::store_session(state, &tokens, email, false, "")
+        }
     }
-    if callback.state != flow.state {
-        return Err("The Drive callback did not match this sign-in. Try again.".into());
-    }
-    if callback.code.is_empty() {
-        return Err("Google did not return an authorization code.".into());
-    }
-    let tokens = exchange_code(
-        &state.http,
-        &flow.client_id,
-        &flow.client_secret,
-        &flow.redirect_uri,
-        &callback.code,
-        &flow.verifier,
-    )
-    .await?;
-    // The connection stands even when the email lookup transiently fails.
-    let email = drive::fetch_email(&state.http, &tokens.access_token)
-        .await
-        .ok();
-    drive::store_session(state, &tokens, email)
 }
 
 #[tauri::command]
@@ -459,6 +603,94 @@ mod tests {
         assert!(parse_callback("").is_none());
         let empty = parse_callback("GET / HTTP/1.1").unwrap();
         assert_eq!(empty, Callback::default());
+    }
+
+    #[test]
+    fn broker_urls_trim_a_trailing_slash() {
+        assert_eq!(
+            broker_auth_url("https://broker.example.com/", "nonce-1"),
+            "https://broker.example.com/auth/google?nonce=nonce-1"
+        );
+        assert_eq!(
+            broker_auth_url("https://broker.example.com", "nonce-1"),
+            "https://broker.example.com/auth/google?nonce=nonce-1"
+        );
+        assert_eq!(
+            broker_session_url("https://broker.example.com/", "nonce-1"),
+            "https://broker.example.com/auth/session/nonce-1"
+        );
+        assert_eq!(
+            broker_refresh_url("https://broker.example.com///"),
+            "https://broker.example.com/auth/refresh"
+        );
+    }
+
+    #[test]
+    fn generated_nonces_are_32_bytes_urlsafe() {
+        let nonce = random_urlsafe();
+        assert_eq!(nonce.len(), 43);
+        assert!(nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')));
+        assert_ne!(nonce, random_urlsafe());
+    }
+
+    #[test]
+    fn broker_session_success_reads_tokens_and_email() {
+        let result = broker_session_from_response(
+            200,
+            r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"token_type":"Bearer","email":"me@example.com"}"#,
+        );
+        match result {
+            BrokerSessionResult::Ready { tokens, email } => {
+                assert_eq!(tokens.access_token, "a");
+                assert_eq!(tokens.refresh_token.as_deref(), Some("r"));
+                assert_eq!(tokens.expires_in, 3600);
+                assert_eq!(email.as_deref(), Some("me@example.com"));
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broker_session_success_without_email_is_ready() {
+        let result = broker_session_from_response(
+            200,
+            r#"{"access_token":"a","expires_in":3600}"#,
+        );
+        match result {
+            BrokerSessionResult::Ready { tokens, email } => {
+                assert_eq!(tokens.access_token, "a");
+                assert_eq!(email, None);
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broker_session_pending_and_error_responses() {
+        assert!(matches!(
+            broker_session_from_response(404, ""),
+            BrokerSessionResult::Pending
+        ));
+        assert!(matches!(
+            broker_session_from_response(503, "warming up"),
+            BrokerSessionResult::Pending
+        ));
+        match broker_session_from_response(
+            400,
+            r#"{"error":"invalid_grant","error_description":"see https://secret.example/x"}"#,
+        ) {
+            BrokerSessionResult::Error(message) => {
+                assert!(message.contains("see https://secret.example"), "{message}");
+                assert!(!message.contains("/x"), "{message}");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        assert!(matches!(
+            broker_session_from_response(200, "not json"),
+            BrokerSessionResult::Error(_)
+        ));
     }
 
     #[test]

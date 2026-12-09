@@ -49,15 +49,26 @@ pub struct CloudDriveAccount {
     pub storage_total: u64,
 }
 
-/// A Drive sign-in waiting for its loopback callback.
+/// Which sign-in is waiting: a loopback callback or a hosted broker nonce.
+pub(crate) enum FlowKind {
+    Loopback {
+        listener: tokio::net::TcpListener,
+        verifier: String,
+        state: String,
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+    },
+    Broker {
+        nonce: String,
+        server_url: String,
+    },
+}
+
+/// A Drive sign-in waiting for its loopback callback or broker session.
 pub(crate) struct PendingFlow {
     pub(crate) generation: u64,
-    pub(crate) verifier: String,
-    pub(crate) state: String,
-    pub(crate) client_id: String,
-    pub(crate) client_secret: String,
-    pub(crate) redirect_uri: String,
-    pub(crate) listener: tokio::net::TcpListener,
+    pub(crate) kind: FlowKind,
     pub(crate) cancel: tokio::sync::oneshot::Receiver<()>,
 }
 
