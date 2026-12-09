@@ -816,12 +816,20 @@ pub(crate) fn archive_indexed_current(
             return Ok(false);
         }
         // A movie entry that never matched metadata (no poster, no TMDB id)
-        // gets another chance on the next scan instead of being skipped.
+        // gets another chance on the next scan instead of being skipped, as
+        // does an episode whose show never matched (bare parent row).
         let incomplete: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM cloud_media
-                 WHERE cloud_file_id = ?1 AND media_type = 'movie'
-                   AND poster_path IS NULL AND tmdb_id IS NULL",
+                "SELECT COUNT(*) FROM cloud_media m
+                 LEFT JOIN cloud_media p ON p.id = m.parent_id
+                 WHERE m.cloud_file_id = ?1
+                   AND (
+                     (m.media_type = 'movie'
+                      AND m.poster_path IS NULL AND m.tmdb_id IS NULL)
+                     OR (m.media_type = 'tvepisode'
+                      AND (p.id IS NULL
+                           OR (p.poster_path IS NULL AND p.tmdb_id IS NULL)))
+                   )",
                 params![archive_id],
                 |row| row.get(0),
             )
@@ -1642,7 +1650,7 @@ pub async fn cloud_fix_match(
         return Err("That Cloud item is not a movie.".into());
     }
 
-    let key = settings::load(&state)?.tmdb_api_key;
+    let key = settings::tmdb_key_for(&state);
     let metadata = enrich::title_by_tmdb(&state.http, &key, tmdb_id, series)
         .await
         .ok_or_else(|| "TMDB has no record for that id.".to_string())?;
@@ -1681,7 +1689,7 @@ pub async fn cloud_refresh_series(
         return Err("This show has no metadata match yet. Use Fix Match first.".into());
     }
 
-    let key = settings::load(&state)?.tmdb_api_key;
+    let key = settings::tmdb_key_for(&state);
     let mut metadata = enrich::MediaMetadata {
         title: show.title.clone(),
         year: show.year,

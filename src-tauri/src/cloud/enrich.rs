@@ -156,7 +156,11 @@ fn pick_best<'a>(
         .map(|(_, item)| item)
 }
 
-/// Best TMDB/Cinemeta match for a parsed title. `series` picks the TV half.
+/// Best match for a parsed title. `series` picks the TV half. TMDB answers
+/// first (Jellyfin's order): a Cinemeta hit for the other media type (the
+/// 1990 movie "The Grifters" vs a series of the same name) must not shadow
+/// an exact TMDB series match. Cinemeta is the fallback when TMDB has no
+/// passable candidate.
 pub(crate) async fn match_title(
     client: &reqwest::Client,
     key: &str,
@@ -168,7 +172,24 @@ pub(crate) async fn match_title(
     if query.chars().count() < 2 {
         return None;
     }
+    let tmdb_items = crate::tmdb::search_tmdb(client, key, query)
+        .await
+        .unwrap_or_default();
+    if let Some(metadata) = resolve_best(&tmdb_items, client, key, query, year, series).await {
+        return Some(metadata);
+    }
     let items = crate::tmdb::search(client, key, query).await.ok()?;
+    resolve_best(&items, client, key, query, year, series).await
+}
+
+async fn resolve_best(
+    items: &[MetaPreview],
+    client: &reqwest::Client,
+    key: &str,
+    query: &str,
+    year: Option<i64>,
+    series: bool,
+) -> Option<MediaMetadata> {
     let candidates: Vec<&MetaPreview> = items
         .iter()
         .filter(|item| {

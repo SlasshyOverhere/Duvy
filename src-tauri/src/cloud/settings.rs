@@ -116,6 +116,19 @@ pub(crate) fn load(state: &AppState) -> Result<CloudSettings, String> {
     read(&conn)
 }
 
+/// The key enrichment should use: the user's own Cloud key when set, else
+/// the built-in fallback baked into the app.
+pub(crate) fn tmdb_key_for(state: &AppState) -> String {
+    let user = load(state)
+        .map(|settings| settings.tmdb_api_key.trim().to_string())
+        .unwrap_or_default();
+    if user.is_empty() {
+        super::builtin_key::builtin_tmdb_key()
+    } else {
+        user
+    }
+}
+
 #[tauri::command]
 pub async fn cloud_settings_get(state: State<'_, AppState>) -> Result<CloudSettings, String> {
     load(&state)

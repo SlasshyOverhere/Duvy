@@ -427,6 +427,13 @@ async fn run_scan(
     };
     let _guard = state.cloud.scan.begin(&start, background)?;
     publish(app, &state.cloud.scan, &CloudScanReport::default(), &start);
+    // A scan the user asked for retries metadata for rows that never matched,
+    // even if background polls already burned their repair budget. The
+    // silent 5s poll keeps the budget so quota is not spent on hopeless rows.
+    let force_repair = match &scope {
+        ScanScope::Changes => !background,
+        _ => true,
+    };
 
     match scope {
         ScanScope::Folder(id) => {
@@ -435,7 +442,7 @@ async fn run_scan(
                 library::folder_by_id(&conn, id).map_err(|error| error.to_string())?
             }
             .ok_or_else(|| "That Cloud folder is not tracked.".to_string())?;
-            Ok(vec![scan_folder(app, state, &folder).await?])
+            Ok(vec![scan_folder(app, state, &folder, force_repair).await?])
         }
         ScanScope::All => {
             if folders.is_empty() {
@@ -451,11 +458,11 @@ async fn run_scan(
                 if state.cloud.scan.cancelled() {
                     break;
                 }
-                reports.push(scan_folder(app, state, folder).await?);
+                reports.push(scan_folder(app, state, folder, force_repair).await?);
             }
             Ok(reports)
         }
-        ScanScope::Changes => Ok(vec![sync_changes(app, state, &folders).await?]),
+        ScanScope::Changes => Ok(vec![sync_changes(app, state, &folders, force_repair).await?]),
     }
 }
 
@@ -463,6 +470,7 @@ async fn scan_folder(
     app: &AppHandle,
     state: &AppState,
     folder: &library::CloudFolder,
+    force_repair: bool,
 ) -> Result<CloudScanReport, String> {
     let mut report = CloudScanReport {
         folder_id: Some(folder.id),
@@ -576,8 +584,8 @@ async fn scan_folder(
     retry_candidates.append(&mut fresh_candidates);
     let candidates = retry_candidates;
 
-    index_candidates(app, state, candidates, &mut report).await?;
-    repair_pass(app, state, &mut report).await?;
+    index_candidates(app, state, candidates, &mut report, force_repair).await?;
+    repair_pass(app, state, &mut report, force_repair).await?;
 
     if !state.cloud.scan.cancelled() {
         let conn = state.db.conn();
@@ -733,6 +741,7 @@ async fn index_candidates(
     state: &AppState,
     candidates: Vec<Candidate>,
     report: &mut CloudScanReport,
+    force_repair: bool,
 ) -> Result<(), String> {
     if candidates.is_empty() {
         return Ok(());
@@ -830,8 +839,11 @@ async fn index_candidates(
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0)
             };
-            let unchanged =
-                size_same && identity_match && (complete || retries >= MAX_REPAIR_ATTEMPTS);
+            // A user-pressed scan forces one more enrichment attempt even
+            // after the background repair budget (3) is spent.
+            let unchanged = size_same
+                && identity_match
+                && (complete || (!force_repair && retries >= MAX_REPAIR_ATTEMPTS));
             if unchanged {
                 report.skipped += 1;
                 continue;
@@ -875,9 +887,7 @@ async fn index_candidates(
     }
 
     let client = state.http.clone();
-    let tmdb_key = settings::load(state)
-        .map(|settings| settings.tmdb_api_key)
-        .unwrap_or_default();
+    let tmdb_key = settings::tmdb_key_for(state);
 
     // One show lookup per distinct show, not one per episode.
     let mut show_requests: Vec<(String, String, Option<i64>)> = Vec::new();
@@ -1018,11 +1028,14 @@ async fn index_candidates(
 /// carries release tags, or that never matched metadata (no poster, no TMDB
 /// id), are re-parsed and re-enriched from their Drive file. This is what
 /// makes Scan / Check-for-changes heal libraries indexed by older parsers.
-/// Archive entries repair through the archive gate instead (re-analysis).
+/// Suspicious rows backed by an archive re-run archive indexing (bounded
+/// by a per-archive repair budget on background polls, forced on scans the
+/// user pressed).
 async fn repair_pass(
     app: &AppHandle,
     state: &AppState,
     report: &mut CloudScanReport,
+    force_repair: bool,
 ) -> Result<(), String> {
     if state.cloud.scan.cancelled() {
         return Ok(());
@@ -1041,6 +1054,8 @@ async fn repair_pass(
         &format!("Repairing {} titles", rows.len()),
     );
     let mut candidates = Vec::new();
+    let mut archives: Vec<(drive::DriveFile, String)> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
     for row in rows {
         if state.cloud.scan.cancelled() {
             break;
@@ -1048,17 +1063,52 @@ async fn repair_pass(
         let Some(file_id) = row.file_id else {
             continue;
         };
-        if let Ok(file) = drive::file_meta(state, &file_id).await
-            && classify(&file) == FileKind::Video
-        {
-            candidates.push(Candidate {
-                file,
-                folders: Vec::new(),
-                root: row.folder_id.unwrap_or_else(|| "root".to_string()),
-            });
+        if !seen_files.insert(file_id.clone()) {
+            continue;
+        }
+        if let Ok(file) = drive::file_meta(state, &file_id).await {
+            let root = row.folder_id.unwrap_or_else(|| "root".to_string());
+            match classify(&file) {
+                FileKind::Video => candidates.push(Candidate {
+                    file,
+                    folders: Vec::new(),
+                    root,
+                }),
+                FileKind::Archive => archives.push((file, root)),
+                FileKind::Other => {}
+            }
         }
     }
-    index_candidates(app, state, candidates, report).await?;
+    for (file, root) in archives {
+        if state.cloud.scan.cancelled() {
+            break;
+        }
+        if !force_repair {
+            // Same budget as plain-file repair: three background attempts
+            // per unchanged archive, then leave it to the next manual scan.
+            const MAX_ARCHIVE_REPAIRS: i64 = 3;
+            let key = format!("repair-archive:{}", file.id);
+            let attempts: i64 = {
+                let conn = state.db.conn();
+                library::kv_get(&conn, &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            };
+            if attempts >= MAX_ARCHIVE_REPAIRS {
+                continue;
+            }
+            let conn = state.db.conn();
+            let _ = library::kv_set(&conn, &key, &(attempts + 1).to_string());
+        }
+        if let Err(error) = index_archive(app, state, &file, Some(root), report).await {
+            report.failed += 1;
+            let conn = state.db.conn();
+            let _ = library::record_failure(&conn, &file.id, &file.name, &error);
+        }
+    }
+    index_candidates(app, state, candidates, report, force_repair).await?;
     let conn = state.db.conn();
     let _ = library::delete_empty_shows(&conn);
     Ok(())
@@ -1276,9 +1326,7 @@ async fn index_archive(
         }
     }
     let client = state.http.clone();
-    let tmdb_key = settings::load(state)
-        .map(|settings| settings.tmdb_api_key)
-        .unwrap_or_default();
+    let tmdb_key = settings::tmdb_key_for(state);
 
     let (resolved, _stats) = bounded_map_adaptive(show_requests, {
         let client = client.clone();
@@ -1501,6 +1549,7 @@ async fn sync_changes(
     app: &AppHandle,
     state: &AppState,
     folders: &[library::CloudFolder],
+    force_repair: bool,
 ) -> Result<CloudScanReport, String> {
     let mut report = CloudScanReport::default();
     if folders.is_empty() {
@@ -1629,8 +1678,8 @@ async fn sync_changes(
                     let _ = library::record_failure(&conn, &file.id, &file.name, &error);
                 }
             }
-            index_candidates(app, state, candidates, &mut report).await?;
-            repair_pass(app, state, &mut report).await?;
+            index_candidates(app, state, candidates, &mut report, force_repair).await?;
+            repair_pass(app, state, &mut report, force_repair).await?;
             if let Some(token) = new_token {
                 let conn = state.db.conn();
                 library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
@@ -1650,7 +1699,7 @@ async fn sync_changes(
                 if state.cloud.scan.cancelled() {
                     break;
                 }
-                let one = scan_folder(app, state, folder).await?;
+                let one = scan_folder(app, state, folder, force_repair).await?;
                 report.scanned += one.scanned;
                 report.indexed += one.indexed;
                 report.skipped += one.skipped;

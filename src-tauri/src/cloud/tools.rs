@@ -515,9 +515,7 @@ async fn enrich_missing(state: &AppState, limit: i64) -> Result<u32, String> {
         return Ok(0);
     }
     let client = state.http.clone();
-    let tmdb_key = settings::load(state)
-        .map(|settings| settings.tmdb_api_key)
-        .unwrap_or_default();
+    let tmdb_key = settings::tmdb_key_for(state);
 
     let mut updates = Vec::new();
     for row in &rows {

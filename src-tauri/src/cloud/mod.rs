@@ -5,6 +5,7 @@
 //! so Duvy's library, settings and secrets are untouched.
 
 pub mod archive;
+pub mod builtin_key;
 pub mod cache;
 pub mod ddl;
 pub mod downloads;
