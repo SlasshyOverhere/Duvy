@@ -1,0 +1,15 @@
+{
+  "name": "duvy-auth-server",
+  "version": "1.0.0",
+  "description": "OAuth broker for Duvy desktop Google Drive sign-in",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

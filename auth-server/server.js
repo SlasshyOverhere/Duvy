@@ -1,0 +1,256 @@
+const express = require('express');
+const crypto = require('crypto');
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '16kb' }));
+
+const PORT = process.env.PORT || 3001;
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+const TTL = 300000; // 5 minutes
+
+const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/userinfo.email',
+].join(' ');
+
+// No Origin is allowed: the desktop client sends none, and no CORS is granted.
+app.use((req, res, next) => {
+  if (req.headers.origin) return res.status(403).json({ error: 'forbidden_origin' });
+  next();
+});
+
+// 60 requests per minute per IP on /auth/*.
+const rateStore = new Map();
+app.use('/auth', (req, res, next) => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = (forwarded ? String(forwarded).split(',')[0].trim() : '') || req.ip || 'unknown';
+  const now = Date.now();
+  let entry = rateStore.get(ip);
+  if (!entry || now - entry.windowStart >= 60000) {
+    entry = { count: 0, windowStart: now };
+    rateStore.set(ip, entry);
+  }
+  entry.count += 1;
+  if (entry.count > 60) return res.status(429).json({ error: 'rate_limited' });
+  next();
+});
+
+function getRedirectUri(req) {
+  if (process.env.OAUTH_REDIRECT_URL) return process.env.OAUTH_REDIRECT_URL;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return `${proto}://${host}/auth/callback`;
+}
+
+// In-memory stores, all with a 5-minute TTL. Sessions are keyed by the desktop's nonce.
+const pendingStore = new Map(); // nonce -> { nonce, createdAt }
+const stateStore = new Map(); // state -> { nonce, createdAt }
+const sessionStore = new Map(); // nonce -> tokens | { error, error_description }, createdAt
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of pendingStore) if (now - entry.createdAt > TTL) pendingStore.delete(key);
+  for (const [key, entry] of stateStore) if (now - entry.createdAt > TTL) stateStore.delete(key);
+  for (const [key, entry] of sessionStore) if (now - entry.createdAt > TTL) sessionStore.delete(key);
+  for (const [key, entry] of rateStore) if (now - entry.windowStart >= 60000) rateStore.delete(key);
+}, 30000);
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function renderPage(res, title, message) {
+  return res.status(200).type('html').send(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+    `<title>${escapeHtml(title)}</title>` +
+    `<style>body{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#101210;color:#eceee9}` +
+    `main{max-width:32rem;padding:2rem;text-align:center}p{line-height:1.5;color:#c6cbc3}</style></head>` +
+    `<body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></main></body></html>`
+  );
+}
+
+app.get('/', (req, res) => {
+  res.json({ service: 'Duvy Auth', version: '1.0.0' });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', configured: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) });
+});
+
+app.get('/auth/google', (req, res) => {
+  const nonce = req.query.nonce;
+  if (!nonce || typeof nonce !== 'string' || nonce.length < 16 || nonce.length > 128) {
+    return res.status(400).json({ error: 'A valid nonce parameter is required (16-128 chars)' });
+  }
+  if (!GOOGLE_CLIENT_ID) {
+    return res.status(500).json({ error: 'GOOGLE_CLIENT_ID not configured' });
+  }
+
+  pendingStore.set(nonce, { nonce, createdAt: Date.now() });
+  const state = crypto.randomUUID();
+  stateStore.set(state, { nonce, createdAt: Date.now() });
+
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', GOOGLE_CLIENT_ID);
+  authUrl.searchParams.set('redirect_uri', getRedirectUri(req));
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', DRIVE_SCOPES);
+  authUrl.searchParams.set('access_type', 'offline');
+  authUrl.searchParams.set('prompt', 'consent');
+  authUrl.searchParams.set('state', state);
+  return res.redirect(authUrl.toString());
+});
+
+app.get('/auth/callback', async (req, res) => {
+  const { code, error, error_description: errorDescription, state } = req.query;
+
+  let nonce = null;
+  if (state && typeof state === 'string') {
+    const stateData = stateStore.get(state);
+    stateStore.delete(state);
+    if (stateData) nonce = stateData.nonce;
+  }
+
+  const fail = (errCode, errDescription) => {
+    if (nonce) {
+      sessionStore.set(nonce, {
+        error: String(errCode),
+        error_description: errDescription ? String(errDescription) : undefined,
+        createdAt: Date.now(),
+      });
+      pendingStore.delete(nonce);
+    }
+    return renderPage(res, 'Sign-in did not complete', `${errCode}${errDescription ? `: ${errDescription}` : ''}. You can close this tab and return to Duvy.`);
+  };
+
+  if (error) return fail(error, errorDescription);
+  if (!state) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
+  if (!nonce) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
+  if (!code) return fail('no_code', undefined);
+
+  try {
+    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        code: String(code),
+        grant_type: 'authorization_code',
+        redirect_uri: getRedirectUri(req),
+      }),
+    });
+    const tokens = await tokenResponse.json().catch(() => ({}));
+
+    if (!tokenResponse.ok || tokens.error) {
+      console.error(`[auth] token exchange failed: ${tokens.error || tokenResponse.status}`);
+      return fail(tokens.error || 'token_exchange_failed', tokens.error_description);
+    }
+
+    let email = null;
+    try {
+      const userResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      if (userResponse.ok) {
+        const user = await userResponse.json().catch(() => ({}));
+        email = user.email || null;
+      }
+    } catch {
+      email = null;
+    }
+
+    sessionStore.set(nonce, {
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token,
+      expires_in: tokens.expires_in,
+      token_type: tokens.token_type,
+      email,
+      createdAt: Date.now(),
+    });
+    pendingStore.delete(nonce);
+    return renderPage(res, 'Duvy', 'You can close this tab and return to Duvy.');
+  } catch {
+    console.error('[auth] token exchange network failure');
+    return fail('token_exchange_failed', undefined);
+  }
+});
+
+app.get('/auth/session/:nonce', (req, res) => {
+  const { nonce } = req.params;
+  const entry = sessionStore.get(nonce);
+  if (!entry || Date.now() - entry.createdAt > TTL) {
+    if (entry) sessionStore.delete(nonce);
+    return res.status(404).json({ error: 'pending' });
+  }
+  sessionStore.delete(nonce);
+
+  if (entry.error) {
+    return res.status(400).json({ error: entry.error, error_description: entry.error_description });
+  }
+  return res.json({
+    access_token: entry.access_token,
+    refresh_token: entry.refresh_token,
+    expires_in: entry.expires_in,
+    token_type: entry.token_type,
+    email: entry.email,
+  });
+});
+
+app.post('/auth/refresh', async (req, res) => {
+  const refresh_token = req.body ? req.body.refresh_token : undefined;
+  if (!refresh_token || typeof refresh_token !== 'string') {
+    return res.status(400).json({ error: 'refresh_token required' });
+  }
+
+  try {
+    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        refresh_token,
+        grant_type: 'refresh_token',
+      }),
+    });
+    const tokens = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || tokens.error) {
+      return res.status(400).json({ error: tokens.error || 'refresh_failed' });
+    }
+    const body = {
+      access_token: tokens.access_token,
+      expires_in: tokens.expires_in,
+      token_type: tokens.token_type,
+    };
+    if (tokens.refresh_token) body.refresh_token = tokens.refresh_token;
+    return res.json(body);
+  } catch {
+    console.error('[auth] refresh network failure');
+    return res.status(500).json({ error: 'refresh_failed' });
+  }
+});
+
+app.use((req, res) => {
+  res.status(404).json({ error: 'not_found' });
+});
+
+// Malformed JSON bodies get JSON, not Express's default HTML error.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err && err.type === 'entity.too.large' ? 413 : 400;
+  return res.status(status).json({ error: status === 413 ? 'payload_too_large' : 'invalid_json' });
+});
+
+app.listen(PORT, () => {
+  console.log(`[auth] Duvy Auth listening on port ${PORT} (configured: ${!!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET)})`);
+});
