@@ -664,20 +664,36 @@ pub(crate) fn archive_indexed_current(
 ) -> Result<bool, String> {
     let row = conn
         .query_row(
-            "SELECT file_size_bytes FROM cloud_zip_archives
+            "SELECT file_size_bytes, video_entries FROM cloud_zip_archives
              WHERE zip_file_id = ?1 AND last_error IS NULL",
             params![archive_id],
-            |row| row.get::<_, Option<i64>>(0),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    let Some(stored_size) = row else {
+    let Some((stored_size, video_entries)) = row else {
         return Ok(false);
     };
-    Ok(match (stored_size, size) {
+    let size_matches = match (stored_size, size) {
         (Some(stored), Some(now)) => stored == now.min(i64::MAX as u64) as i64,
         _ => true,
-    })
+    };
+    if !size_matches {
+        return Ok(false);
+    }
+    // An archive that had video entries but whose rows are gone (an earlier
+    // empty re-analysis) must be indexed again, not skipped forever.
+    if video_entries > 0 {
+        let children: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_media WHERE cloud_file_id = ?1",
+                params![archive_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(children > 0);
+    }
+    Ok(true)
 }
 
 /// What is stored for one Drive file, for unchanged-file detection.

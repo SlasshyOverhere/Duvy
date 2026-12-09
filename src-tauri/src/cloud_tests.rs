@@ -625,6 +625,15 @@ fn archive_indexed_current_skips_unchanged_archives_only() {
     assert!(library::archive_indexed_current(&conn, "archive-9", None).unwrap());
     assert!(!library::archive_indexed_current(&conn, "archive-9", Some(8192)).unwrap());
 
+    // A record claiming video entries but with no rows left is not current:
+    // the next scan must index it again instead of skipping forever.
+    let wiped = archive::ZipArchiveRecord {
+        video_entries: 3,
+        ..record.clone()
+    };
+    library::upsert_zip_archive(&conn, &wiped).unwrap();
+    assert!(!library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
+
     let failed = archive::ZipArchiveRecord {
         last_error: Some("nope".into()),
         ..record
