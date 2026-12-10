@@ -9,7 +9,6 @@
 use super::settings::CloudSettings;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -249,11 +248,6 @@ impl ArchiveCache {
     /// Keeps an already-cached path from being evicted while it plays.
     pub(crate) fn pin(&self, path: &Path) {
         bump_pin(&mut super::lock(&self.active), path, true);
-    }
-
-    /// Drops one pin; the file becomes evictable when the last one goes.
-    pub(crate) fn release(&self, path: &Path) {
-        bump_pin(&mut super::lock(&self.active), path, false);
     }
 
     /// Releases every pin: called when playback stops.

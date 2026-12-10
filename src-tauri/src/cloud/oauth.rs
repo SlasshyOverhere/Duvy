@@ -153,6 +153,10 @@ pub(crate) fn broker_session_from_response(status: u16, body: &str) -> BrokerSes
             "Google sign-in failed: {}",
             google_detail(body)
         )),
+        // A misconfigured broker URL must fail now, not after three minutes.
+        401 | 403 | 410 => BrokerSessionResult::Error(format!(
+            "The sign-in server rejected this sign-in ({status}). Check the broker URL in Cloud settings."
+        )),
         _ => BrokerSessionResult::Pending,
     }
 }
@@ -277,19 +281,36 @@ async fn read_request_line(socket: &mut tokio::net::TcpStream) -> Result<String,
 
 async fn wait_for_callback(
     listener: tokio::net::TcpListener,
-    cancel: tokio::sync::oneshot::Receiver<()>,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    expected_state: &str,
 ) -> Result<String, String> {
-    tokio::select! {
-        accepted = listener.accept() => {
-            let (mut socket, _) = accepted
-                .map_err(|error| format!("the local Drive callback failed: {error}"))?;
-            tokio::time::timeout(Duration::from_secs(10), read_request_line(&mut socket))
-                .await
-                .map_err(|_| "the browser callback timed out.".to_string())?
-        }
-        _ = async move { let _ = cancel.await; } => Err("Drive connection cancelled.".into()),
-        _ = tokio::time::sleep(CALLBACK_TIMEOUT) => {
-            Err("Drive connection timed out. Try again.".into())
+    // Accept until a state-matching callback arrives: any local process or
+    // browser preconnect that reaches the port first must not kill sign-in.
+    let deadline = tokio::time::sleep(CALLBACK_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        let mut socket = tokio::select! {
+            accepted = listener.accept() => {
+                accepted
+                    .map_err(|error| format!("the local Drive callback failed: {error}"))?
+                    .0
+            }
+            _ = &mut cancel => return Err("Drive connection cancelled.".into()),
+            _ = &mut deadline => return Err("Drive connection timed out. Try again.".into()),
+        };
+        let Ok(Ok(line)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_request_line(&mut socket),
+        )
+        .await
+        else {
+            continue;
+        };
+        let Some(callback) = parse_callback(&line) else {
+            continue;
+        };
+        if callback.state == expected_state {
+            return Ok(line);
         }
     }
 }
@@ -355,7 +376,14 @@ pub async fn cloud_drive_connect_start(
     let (kind_url, kind) = if !server_url.is_empty() {
         let nonce = random_urlsafe();
         let url = broker_auth_url(&server_url, &nonce);
-        (url.clone(), FlowKind::Broker { nonce, server_url })
+        (
+            url.clone(),
+            FlowKind::Broker {
+                nonce,
+                server_url,
+                client_id: loaded.drive_client_id.trim().to_string(),
+            },
+        )
     } else {
         let client_id = loaded.drive_client_id.trim().to_string();
         let client_secret = loaded.drive_client_secret.trim().to_string();
@@ -391,13 +419,10 @@ pub async fn cloud_drive_connect_start(
         )
     };
 
-    // Open first: a browser that somehow finishes before the flow is stored
-    // still queues on the listener, and a failed open leaves nothing behind.
-    app.opener()
-        .open_url(&kind_url, None::<&str>)
-        .map_err(|error| format!("could not open the browser: {error}"))?;
-
+    // Store first, then open: a cancel issued during the open must find
+    // the flow, and the listener already queues a fast browser callback.
     let generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let epoch = state.cloud.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     {
         let mut slot = lock(&state.cloud.connect);
@@ -408,6 +433,7 @@ pub async fn cloud_drive_connect_start(
         }
         slot.pending = Some(PendingFlow {
             generation,
+            epoch,
             kind,
             cancel: cancel_rx,
         });
@@ -415,6 +441,19 @@ pub async fn cloud_drive_connect_start(
             generation,
             sender: cancel_tx,
         });
+    }
+    if let Err(error) = app.opener().open_url(&kind_url, None::<&str>) {
+        // Clear only this flow: a newer start may already own the slot.
+        let mut slot = lock(&state.cloud.connect);
+        if slot
+            .cancel
+            .as_ref()
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            slot.pending.take();
+            slot.cancel.take();
+        }
+        return Err(format!("could not open the browser: {error}"));
     }
     Ok(kind_url)
 }
@@ -445,10 +484,13 @@ pub async fn cloud_drive_connect_finish(
 }
 
 async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveStatus, String> {
+    let epoch = flow.epoch;
+    let superseded = || state.cloud.session_epoch.load(Ordering::SeqCst) != epoch;
     match flow.kind {
         FlowKind::Broker {
             nonce,
             server_url,
+            client_id,
         } => {
             let (tokens, session_email) =
                 poll_broker_session(state, &server_url, &nonce, flow.cancel).await?;
@@ -458,7 +500,10 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
                     .await
                     .ok(),
             };
-            drive::store_session(state, &tokens, email, true, &server_url)
+            if superseded() {
+                return Err("This sign-in was superseded. Start it again.".into());
+            }
+            drive::store_session(state, &tokens, email, true, &server_url, &client_id)
         }
         FlowKind::Loopback {
             listener,
@@ -468,14 +513,14 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
             client_secret,
             redirect_uri,
         } => {
-            let line = wait_for_callback(listener, flow.cancel).await?;
+            let line = wait_for_callback(listener, flow.cancel, &expected_state).await?;
             let callback =
                 parse_callback(&line).ok_or("Google returned an unreadable Drive callback.")?;
-            if !callback.error.is_empty() {
-                return Err(oauth_failure(&callback));
-            }
             if callback.state != expected_state {
                 return Err("The Drive callback did not match this sign-in. Try again.".into());
+            }
+            if !callback.error.is_empty() {
+                return Err(oauth_failure(&callback));
             }
             if callback.code.is_empty() {
                 return Err("Google did not return an authorization code.".into());
@@ -493,7 +538,10 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
             let email = drive::fetch_email(&state.http, &tokens.access_token)
                 .await
                 .ok();
-            drive::store_session(state, &tokens, email, false, "")
+            if superseded() {
+                return Err("This sign-in was superseded. Start it again.".into());
+            }
+            drive::store_session(state, &tokens, email, false, "", &client_id)
         }
     }
 }

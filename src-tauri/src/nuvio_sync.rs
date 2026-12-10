@@ -248,7 +248,7 @@ fn error_from(status: u16, body: &str) -> String {
 /// Generic request. A transient host failure is retried against the mirror, but
 /// only for reads: writes are never replayed.
 async fn request(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     settings: &Settings,
     method: reqwest::Method,
     path: &str,

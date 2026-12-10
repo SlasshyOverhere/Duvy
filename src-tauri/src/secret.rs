@@ -50,10 +50,6 @@ impl From<rusqlite::Error> for SecretError {
     }
 }
 
-pub fn marker() -> &'static str {
-    MARKER
-}
-
 pub fn is_protected(stored: &str) -> bool {
     stored == MARKER || chunk_count(stored).is_some()
 }

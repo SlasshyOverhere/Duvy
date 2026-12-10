@@ -187,6 +187,15 @@ fn iso_now() -> String {
 // cloud_kv
 // ---------------------------------------------------------------------------
 
+pub(crate) fn kv_delete_prefix(conn: &Connection, prefix: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM cloud_kv WHERE key LIKE ?1",
+        params![format!("{prefix}%")],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row(
         "SELECT value FROM cloud_kv WHERE key = ?1",

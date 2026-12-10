@@ -158,7 +158,7 @@ fn http_error(status: u16, value: &Value) -> String {
 }
 
 async fn send(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     method: Method,
     path: &str,
     client_id: &str,
