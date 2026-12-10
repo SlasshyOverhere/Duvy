@@ -102,6 +102,21 @@ pub(crate) fn refresh_via_server(token: &DriveToken) -> bool {
     token.via_server && !token.server_url.trim().is_empty()
 }
 
+static TOKEN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Epoch-checked token write under the session lock: the check and the write
+/// are one atomic step against disconnect/connect, so a session change
+/// landing between them cannot resurrect the old token or clobber the new
+/// account's session.
+fn write_token_if_epoch(state: &AppState, token: &DriveToken, epoch: u64) -> Result<(), String> {
+    let _guard = super::lock(&TOKEN_WRITE_LOCK);
+    if state.cloud.session_epoch.load(Ordering::SeqCst) != epoch {
+        return Err("The Drive session changed while refreshing. Try again.".into());
+    }
+    let conn = state.db.conn();
+    write_token(&conn, token)
+}
+
 /// Keeps the old refresh token and email when Google does not resend them.
 pub(crate) fn store_session(
     state: &AppState,
@@ -110,7 +125,17 @@ pub(crate) fn store_session(
     via_server: bool,
     server_url: &str,
     client_id: &str,
+    client_secret: Option<&str>,
+    expected_epoch: Option<u64>,
 ) -> Result<CloudDriveStatus, String> {
+    // Epoch check and token write under one lock (see write_token_if_epoch);
+    // expected_epoch is the epoch captured when the flow started.
+    let _guard = super::lock(&TOKEN_WRITE_LOCK);
+    if let Some(epoch) = expected_epoch
+        && state.cloud.session_epoch.load(Ordering::SeqCst) != epoch
+    {
+        return Err("This sign-in was superseded. Start it again.".into());
+    }
     let conn = state.db.conn();
     let previous = read_token(&conn)?;
     // Inherit the previous refresh token/email only for the SAME account:
@@ -157,7 +182,11 @@ pub(crate) fn store_session(
             String::new()
         },
         client_id: client_id.trim().to_string(),
-        client_secret: settings.drive_client_secret.trim().to_string(),
+        // The pair the flow actually used, captured at flow start: a settings
+        // edit during sign-in must not store a mismatched secret.
+        client_secret: client_secret
+            .map(|secret| secret.trim().to_string())
+            .unwrap_or_else(|| settings.drive_client_secret.trim().to_string()),
     };
     write_token(&conn, &token)?;
     Ok(status_of(Some(&token)))
@@ -235,6 +264,17 @@ pub(crate) async fn ensure_access_token(state: &AppState) -> Result<String, Stri
         }
     }
     let _flight = Flight(&state.cloud.refreshing);
+    // Re-check the shared failure under the flight: waiters queued behind a
+    // failed leader must share its cooldown instead of each becoming the
+    // next leader and re-hitting the token endpoint in turn.
+    {
+        let slot = super::lock(&state.cloud.refresh_error);
+        if let Some((at, message)) = slot.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(10)
+        {
+            return Err(message.clone());
+        }
+    }
     let epoch = state.cloud.session_epoch.load(Ordering::SeqCst);
     let result = refresh(state, epoch).await;
     let mut slot = super::lock(&state.cloud.refresh_error);
@@ -285,11 +325,7 @@ async fn refresh_via_broker(
     updated.access_token = tokens.access_token;
     updated.expires_at = expiry_from(now, tokens.expires_in);
     let access = updated.access_token.clone();
-    if state.cloud.session_epoch.load(Ordering::SeqCst) != epoch {
-        return Err("The Drive session changed while refreshing. Try again.".into());
-    }
-    let conn = state.db.conn();
-    write_token(&conn, &updated)?;
+    write_token_if_epoch(state, &updated, epoch)?;
     Ok(access)
 }
 
@@ -359,11 +395,7 @@ async fn refresh(state: &AppState, epoch: u64) -> Result<String, String> {
     updated.access_token = tokens.access_token;
     updated.expires_at = expiry_from(now, tokens.expires_in);
     let access = updated.access_token.clone();
-    if state.cloud.session_epoch.load(Ordering::SeqCst) != epoch {
-        return Err("The Drive session changed while refreshing. Try again.".into());
-    }
-    let conn = state.db.conn();
-    write_token(&conn, &updated)?;
+    write_token_if_epoch(state, &updated, epoch)?;
     Ok(access)
 }
 
@@ -436,8 +468,13 @@ async fn get_json_authed(
     match get_json_status(&state.http, url, &token).await {
         Err((401, _)) => {
             {
+                // Only zero the expiry of the very token that just 401'd; a
+                // concurrent refresh may already have stored a fresh one.
+                let _guard = super::lock(&TOKEN_WRITE_LOCK);
                 let conn = state.db.conn();
-                if let Ok(Some(mut stored)) = read_token(&conn) {
+                if let Ok(Some(mut stored)) = read_token(&conn)
+                    && stored.access_token == token
+                {
                     stored.expires_at = 0;
                     let _ = write_token(&conn, &stored);
                 }
@@ -1011,35 +1048,39 @@ pub async fn cloud_drive_account(state: State<'_, AppState>) -> Result<CloudDriv
 pub async fn cloud_drive_disconnect(
     state: State<'_, AppState>,
 ) -> Result<CloudDriveStatus, String> {
-    if let Some(token) = load_token(&state)? {
-        let revoke = if token.refresh_token.is_empty() {
+    // Snapshot the token to revoke, then invalidate locally FIRST: a sign-in
+    // completing during the revoke round-trip must not be cancelled by this
+    // disconnect or have its fresh token deleted underneath it.
+    let revoke = load_token(&state)?.map(|token| {
+        if token.refresh_token.is_empty() {
             token.access_token
         } else {
             token.refresh_token
-        };
-        if !revoke.is_empty() {
-            // Best effort: forgetting the token locally still disconnects.
-            let _ = state
-                .http
-                .post(REVOKE_URL)
-                .timeout(Duration::from_secs(5))
-                .form(&[("token", revoke.as_str())])
-                .send()
-                .await;
         }
-    }
-    // Invalidate any in-flight sign-in/refresh before forgetting the token,
-    // and forget the scan bookkeeping that belonged to this account.
+    });
     state
         .cloud
         .session_epoch
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     oauth::cancel_pending(&state);
-    let conn = state.db.conn();
-    remove_token(&conn)?;
-    let _ = super::library::kv_delete(&conn, super::scan::CHANGES_TOKEN_KEY);
-    let _ = super::library::kv_delete_prefix(&conn, "repair:");
-    let _ = super::library::kv_delete_prefix(&conn, "repair-archive:");
+    {
+        let _guard = super::lock(&TOKEN_WRITE_LOCK);
+        let conn = state.db.conn();
+        remove_token(&conn)?;
+        let _ = super::library::kv_delete(&conn, super::scan::CHANGES_TOKEN_KEY);
+        let _ = super::library::kv_delete_prefix(&conn, "repair:");
+        let _ = super::library::kv_delete_prefix(&conn, "repair-archive:");
+    }
+    if let Some(revoke) = revoke.filter(|token| !token.is_empty()) {
+        // Best effort: forgetting the token locally already disconnected.
+        let _ = state
+            .http
+            .post(REVOKE_URL)
+            .timeout(Duration::from_secs(5))
+            .form(&[("token", revoke.as_str())])
+            .send()
+            .await;
+    }
     Ok(CloudDriveStatus {
         connected: false,
         email: None,

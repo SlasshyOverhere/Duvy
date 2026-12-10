@@ -421,10 +421,13 @@ pub async fn cloud_drive_connect_start(
 
     // Store first, then open: a cancel issued during the open must find
     // the flow, and the listener already queues a fast browser callback.
-    let generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let epoch = state.cloud.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut generation = 0u64;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     {
+        // Allocate inside the slot lock: two racing starts must not store
+        // the older generation last and clobber the newer pending flow.
+        generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let epoch = state.cloud.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let mut slot = lock(&state.cloud.connect);
         slot.pending.take();
         // Waking an older finisher is safe: its generation no longer matches.
@@ -503,7 +506,7 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
             if superseded() {
                 return Err("This sign-in was superseded. Start it again.".into());
             }
-            drive::store_session(state, &tokens, email, true, &server_url, &client_id)
+            drive::store_session(state, &tokens, email, true, &server_url, &client_id, None, Some(epoch))
         }
         FlowKind::Loopback {
             listener,
@@ -541,7 +544,16 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
             if superseded() {
                 return Err("This sign-in was superseded. Start it again.".into());
             }
-            drive::store_session(state, &tokens, email, false, "", &client_id)
+            drive::store_session(
+                state,
+                &tokens,
+                email,
+                false,
+                "",
+                &client_id,
+                Some(&client_secret),
+                Some(epoch),
+            )
         }
     }
 }
