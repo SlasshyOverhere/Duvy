@@ -3262,7 +3262,6 @@ button.pill:hover {
 
 @keyframes picker-in {
   from {
-    opacity: 0;
     transform: translateY(-4px);
   }
 }
