@@ -9,7 +9,7 @@ use crate::AppState;
 use crate::db;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -638,10 +638,12 @@ pub(crate) fn part_path(target: &Path, job_id: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Picks a target name that does not overwrite an existing file.
-fn unique_target(directory: &Path, file_name: &str) -> (PathBuf, String) {
+/// Picks a target name that does not overwrite an existing file or a path
+/// another active job has already claimed.
+fn unique_target(directory: &Path, file_name: &str, reserved: &HashSet<PathBuf>) -> (PathBuf, String) {
+    let taken = |path: &Path| path.exists() || reserved.contains(path);
     let candidate = directory.join(file_name);
-    if !candidate.exists() {
+    if !taken(&candidate) {
         return (candidate, file_name.to_string());
     }
     let (stem, extension) = match file_name.rsplit_once('.') {
@@ -651,7 +653,16 @@ fn unique_target(directory: &Path, file_name: &str) -> (PathBuf, String) {
     for n in 1..1000 {
         let name = format!("{stem}-{n}{extension}");
         let path = directory.join(&name);
-        if !path.exists() {
+        if !taken(&path) {
+            return (path, name);
+        }
+    }
+    // Exhaustion fallback stays unique instead of overwriting the original.
+    let stamp = db::now().max(0) as u64;
+    for n in 0..1000 {
+        let name = format!("{stem}-{stamp}-{n}{extension}");
+        let path = directory.join(&name);
+        if !taken(&path) {
             return (path, name);
         }
     }
@@ -664,10 +675,20 @@ pub(crate) fn finalize_part(part: &Path, target: &Path) -> Result<(), String> {
         return std::fs::rename(part, target)
             .map_err(|error| format!("Could not move the download into place: {error}"));
     }
-    let mut backup_name = target.as_os_str().to_os_string();
-    backup_name.push(".duvy-old");
-    let backup = PathBuf::from(backup_name);
-    let _ = std::fs::remove_file(&backup);
+    // Never reuse (and delete) a name that already exists: that could be a
+    // file the user owns. Pick the first free backup slot.
+    let mut backup = {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(".duvy-old");
+        PathBuf::from(name)
+    };
+    let mut suffix = 1;
+    while backup.exists() {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(format!(".duvy-old-{suffix}"));
+        backup = PathBuf::from(name);
+        suffix += 1;
+    }
     std::fs::rename(target, &backup)
         .map_err(|error| format!("Could not replace the existing file: {error}"))?;
     match std::fs::rename(part, target) {
@@ -963,14 +984,17 @@ pub async fn cloud_download_start(
         if drive::load_token(&state)?.is_none() {
             return Err(drive::NOT_CONNECTED.into());
         }
-        if plan.total == 0 {
+        // Only a plain file needs the size repair: a zero-size archive
+        // entry legitimately totals zero and must not grow to the archive's.
+        let plain_file = matches!(plan.kind, JobKind::Copy { crc32: None });
+        if plan.total == 0 && plain_file {
             let meta = drive::file_meta(&state, file_id).await?;
             if let Some(size) = meta.size {
                 plan.total = size;
                 plan.output_size = size;
             }
         }
-        if plan.total == 0 {
+        if plan.total == 0 && plain_file {
             return Err("Drive did not report a size for that file.".into());
         }
     }
@@ -986,19 +1010,21 @@ pub async fn cloud_download_start(
     std::fs::create_dir_all(&directory).map_err(io_message)?;
 
     let file_name = safe_file_name(&plan.title, &plan.extension);
-    let target = directory.join(&file_name);
-    {
+    let reserved: HashSet<PathBuf> = {
         let conn = state.db.conn();
+        let mut claimed = HashSet::new();
         for other in list_jobs(&conn)? {
-            if other.target_path == target.to_string_lossy()
-                && matches!(other.status.as_str(), STATUS_QUEUED | STATUS_DOWNLOADING)
-            {
-                return Err("That file is already downloading.".into());
+            if matches!(other.status.as_str(), STATUS_QUEUED | STATUS_DOWNLOADING) {
+                if other.media_id == Some(media_id) {
+                    return Err("That file is already downloading.".into());
+                }
+                claimed.insert(PathBuf::from(&other.target_path));
             }
         }
-    }
+        claimed
+    };
     // Never overwrite a file the user already has: suffix instead.
-    let (target, file_name) = unique_target(&directory, &file_name);
+    let (target, file_name) = unique_target(&directory, &file_name, &reserved);
     let now = db::now();
     let job = DownloadJob {
         id: ddl::new_id(),
