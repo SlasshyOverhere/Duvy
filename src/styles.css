@@ -5877,14 +5877,20 @@ input[type="range"]::-webkit-slider-thumb {
 /* Icon-only controls gain a comfortable target without moving the layout. */
 .icon-btn,
 .search-clear,
-.toast button {
+.toast button,
+.update-close,
+.drawer-refresh,
+.drawer-close {
   position: relative;
 }
 
 .icon-btn::after,
 .search-clear::after,
 .toast button::after,
-.library-remove::after {
+.library-remove::after,
+.update-close::after,
+.drawer-refresh::after,
+.drawer-close::after {
   content: "";
   position: absolute;
   inset: -7px;
@@ -5925,7 +5931,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 .ctx {
   position: fixed;
-  z-index: 90;
+  z-index: 96;
   min-width: 248px;
   max-width: 320px;
   padding: 8px 8px 8px;

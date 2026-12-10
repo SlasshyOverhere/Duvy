@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useApp } from "../lib/store";
 import { useFocusTrap } from "./ui";
 
@@ -14,16 +14,25 @@ export function ConfirmHost() {
   const { confirmRequest, settleConfirm } = useApp();
   const open = Boolean(confirmRequest);
   const trap = useFocusTrap<HTMLDivElement>(open);
+  const opener = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    opener.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // One Escape closes one layer: stop it reaching the shell and player.
       event.preventDefault();
+      event.stopPropagation();
       settleConfirm(false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      opener.current?.focus?.({ preventScroll: true });
+      opener.current = null;
+    };
   }, [open, settleConfirm]);
 
   if (!confirmRequest) return null;
@@ -51,12 +60,17 @@ export function ConfirmHost() {
           <button
             type="button"
             className={danger ? "btn btn-danger" : "btn btn-primary"}
-            autoFocus
+            autoFocus={!danger}
             onClick={() => settleConfirm(true)}
           >
             {confirmLabel}
           </button>
-          <button type="button" className="btn btn-ghost" onClick={() => settleConfirm(false)}>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            autoFocus={danger}
+            onClick={() => settleConfirm(false)}
+          >
             {cancelLabel}
           </button>
         </div>
