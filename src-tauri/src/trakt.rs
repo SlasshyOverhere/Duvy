@@ -50,8 +50,11 @@ struct Store {
     device_code: String,
     user_code: String,
     verification_url: String,
-    /// Keys Trakt held at the last successful sync. A local row absent from
-    /// both Trakt and this snapshot was deleted on Trakt: never re-push it.
+    /// Keys Trakt held at the last successful sync, plus local keys that sync
+    /// deliberately suppressed (deleted on Trakt). A local row absent from
+    /// both Trakt and this snapshot is genuinely new and gets pushed; a
+    /// suppressed key stays in the snapshot while its local row exists, so
+    /// the deletion is respected on every later sync, not just one.
     synced_keys: Vec<String>,
 }
 
@@ -96,7 +99,11 @@ fn status_of(store: &Store) -> TraktStatus {
     let pending = !store.device_code.is_empty() && store.access_token.is_empty();
     TraktStatus {
         connected: !store.access_token.is_empty(),
-        username: store.username.clone(),
+        username: if store.access_token.is_empty() {
+            String::new()
+        } else {
+            store.username.clone()
+        },
         last_sync: store.last_sync,
         user_code: if pending {
             store.user_code.clone()
@@ -131,6 +138,9 @@ fn apply_client(store: &mut Store, client_id: String, client_secret: String) {
     store.device_code.clear();
     store.user_code.clear();
     store.verification_url.clear();
+    // The snapshot belongs to the old app credentials' account.
+    store.synced_keys.clear();
+    store.last_sync = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -251,13 +261,16 @@ async fn get_all(
         }
         // No pagination header on a sync endpoint means the answer cannot be
         // trusted as complete; reading it as empty would re-push history.
-        if page == 1 && pages.is_none() {
+        if pages.is_none() {
             return Err("Trakt did not report pagination for a sync list.".into());
         }
-        // A library past this many pages is not real; stop rather than loop.
+        // A library past this many pages would come back partial; fail the
+        // sync instead of treating a truncated list as Trakt's whole truth.
         if pages.is_none_or(|total| page >= total) || page >= MAX_PAGES {
             if pages.is_some_and(|total| page < total) {
-                eprintln!("trakt: {path} stopped at {MAX_PAGES} pages, some rows were not read");
+                return Err(format!(
+                    "Trakt returned more than {MAX_PAGES} pages for {path}; the list was not fully read."
+                ));
             }
             break;
         }
@@ -317,9 +330,13 @@ async fn refresh_token(state: &AppState, store: &mut Store) -> Result<String, St
         return Ok(store.access_token.clone());
     }
     if store.refresh_token.is_empty() {
-        // Dead session: clear it so the UI offers a reconnect, not "connected".
+        // Dead session: clear it (and its account-bound snapshot) so the UI
+        // offers a reconnect, not "connected".
         store.access_token.clear();
         store.expires_at = 0;
+        store.username.clear();
+        store.synced_keys.clear();
+        store.last_sync = 0;
         let _ = save(state, store);
         return Err("The Trakt session expired. Connect again.".into());
     }
@@ -442,10 +459,12 @@ pub async fn poll(state: State<'_, AppState>) -> Result<TraktStatus, String> {
         // RFC 8628: `authorization_pending` and `slow_down` mean "keep polling".
         400 | 429 if !device_refused(&value) => Ok(status_of(&store)),
         200..=299 => {
+            let previous_username = store.username.clone();
             apply_tokens(&mut store, &value, db::now() / 1000)?;
             store.device_code.clear();
             store.user_code.clear();
             store.verification_url.clear();
+            let mut username_known = false;
             if let Ok((code, me)) = call(
                 &state.http,
                 Method::GET,
@@ -458,6 +477,16 @@ pub async fn poll(state: State<'_, AppState>) -> Result<TraktStatus, String> {
                 && success(code)
             {
                 store.username = text(&me, "username");
+                username_known = true;
+            }
+            // A different login (or one we cannot identify) starts with a
+            // clean snapshot: the old account's keys must not suppress this
+            // account's first push.
+            if !previous_username.is_empty()
+                && (!username_known || store.username != previous_username)
+            {
+                store.synced_keys.clear();
+                store.last_sync = 0;
             }
             save(&state, &store)?;
             Ok(status_of(&store))
@@ -521,6 +550,7 @@ pub async fn disconnect(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
     store.expires_at = 0;
     store.username.clear();
     store.last_sync = 0;
+    store.synced_keys.clear();
     store.device_code.clear();
     store.user_code.clear();
     store.verification_url.clear();
@@ -806,11 +836,11 @@ fn upsert_watched(
     meta_id: &str,
     watched_at: i64,
 ) -> Result<bool, String> {
-    let watched_at = if watched_at > 0 {
-        watched_at
-    } else {
-        db::now()
-    };
+    if watched_at <= 0 {
+        // No real timestamp, nothing to write (pull callers pre-filter).
+        return Ok(false);
+    }
+    let watched_at = watched_at;
     // The upsert itself refuses an older remote write, so one statement does
     // the compare and the write.
     let changed = conn
@@ -925,7 +955,7 @@ fn merge_playback(
                     .and_then(|e| e.get("number"))
                     .and_then(Value::as_i64);
                 match (season, episode) {
-                    (Some(season), Some(episode)) if season > 0 && episode > 0 => {
+                    (Some(season), Some(episode)) if season >= 0 && episode > 0 => {
                         local_key(&meta_id, season, episode)
                     }
                     _ => continue,
@@ -949,7 +979,7 @@ fn merge_playback(
 
 /// Local watched rows Trakt does not know about yet, split into the two
 /// `/sync/history` arrays.
-type PendingHistory = (Vec<Value>, Vec<Value>, Vec<String>);
+type PendingHistory = (Vec<Value>, Vec<Value>, Vec<String>, Vec<String>);
 
 fn pending_history(
     conn: &Connection,
@@ -972,11 +1002,17 @@ fn pending_history(
     let mut movies = Vec::new();
     let mut episodes = Vec::new();
     let mut pushed_keys = Vec::new();
+    let mut suppressed_keys = Vec::new();
     for row in rows {
         let (key, meta_id, watched_at) = row.map_err(|e| e.to_string())?;
-        // Absent from Trakt AND from the last sync's snapshot: deleted on
-        // Trakt since. Only genuinely new local rows are pushed.
-        if remote.contains(&key) || synced.contains(&key) {
+        if remote.contains(&key) {
+            continue;
+        }
+        if synced.contains(&key) {
+            // Deleted on Trakt since the snapshot: respect it, and carry the
+            // key into the next snapshot so the suppression lasts while the
+            // local row exists (instead of resurrecting one sync later).
+            suppressed_keys.push(key);
             continue;
         }
         let (_, season, episode) = split_key(&key);
@@ -996,7 +1032,7 @@ fn pending_history(
             }
         }
     }
-    Ok((movies, episodes, pushed_keys))
+    Ok((movies, episodes, pushed_keys, suppressed_keys))
 }
 
 /// Two-way sync: pull Trakt history/progress into SQLite, then push local rows
@@ -1030,23 +1066,22 @@ pub async fn sync(state: State<'_, AppState>) -> Result<Value, String> {
     let playback = get_all(&state.http, "/sync/playback", "", &store.client_id, &token).await?;
 
     let synced: HashSet<String> = store.synced_keys.iter().cloned().collect();
-    let (pulled, pending, snapshot) = {
+    let (pulled, pending, remote_keys, suppressed_keys, pushed_keys) = {
         let conn = state.db.conn();
         let index = library_index(&conn)?;
         let (mut pulled, remote_keys) = merge_watched(&conn, &movies, &shows, &index)?;
         pulled += merge_playback(&conn, &playback, &index)?;
-        let (movies, episodes, pushed_keys) = pending_history(&conn, &remote_keys, &synced)?;
-        let mut snapshot: Vec<String> = remote_keys.into_iter().collect();
-        snapshot.extend(pushed_keys);
-        snapshot.sort();
-        snapshot.dedup();
-        (pulled, (movies, episodes), snapshot)
+        let (movies, episodes, pushed_keys, suppressed_keys) =
+            pending_history(&conn, &remote_keys, &synced)?;
+        (pulled, (movies, episodes), remote_keys, suppressed_keys, pushed_keys)
     };
 
-    let pushed = (pending.0.len() + pending.1.len()) as i64;
-    if pushed > 0 {
+    let attempted = (pending.0.len() + pending.1.len()) as i64;
+    let mut accepted_keys: Vec<String> = pushed_keys;
+    let mut pushed = attempted;
+    if attempted > 0 {
         let body = json!({ "movies": pending.0, "episodes": pending.1 });
-        checked(
+        let value = checked(
             call(
                 &state.http,
                 Method::POST,
@@ -1057,8 +1092,33 @@ pub async fn sync(state: State<'_, AppState>) -> Result<Value, String> {
             )
             .await?,
         )?;
+        // Trakt answers 200 with per-item rejections under not_found. Those
+        // rows were not accepted: keep them out of the snapshot so the next
+        // sync retries them instead of suppressing them forever, and report
+        // only what Trakt took.
+        let rejected = ["movies", "episodes"]
+            .iter()
+            .map(|kind| {
+                value
+                    .get("not_found")
+                    .and_then(|nf| nf.get(*kind))
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            })
+            .sum::<usize>() as i64;
+        if rejected > 0 {
+            accepted_keys.clear();
+            pushed = (attempted - rejected).max(0);
+        }
     }
 
+    // Remote truth, plus the suppressed deletions still followed locally,
+    // plus this push's accepted rows.
+    let mut snapshot: Vec<String> = remote_keys.into_iter().collect();
+    snapshot.extend(suppressed_keys);
+    snapshot.extend(accepted_keys);
+    snapshot.sort();
+    snapshot.dedup();
     mark_synced(&state, &snapshot).await?;
     Ok(json!({ "pulled": pulled, "pushed": pushed }))
 }
