@@ -831,20 +831,30 @@ async fn rd_resolve(
                 let link = picked
                     .and_then(|file| {
                         let pos = state.files.iter().position(|f| f.key == file.key)?;
+                        let videos = state.files.iter().filter(|f| is_video(&f.name)).count();
                         if state.links.len() == state.files.len() {
+                            // Links line up with every file, positionally.
                             state.links.get(pos)
-                        } else {
+                        } else if selected && state.links.len() == 1 {
+                            // We selected exactly this file above; the single
+                            // generated link belongs to it.
+                            state.links.first()
+                        } else if state.links.len() == videos {
+                            // One link per video file, in order.
                             let vpos = state
                                 .files
                                 .iter()
                                 .filter(|f| is_video(&f.name))
                                 .position(|f| f.key == file.key)?;
-                            state.links.get(vpos).or_else(|| state.links.first())
+                            state.links.get(vpos)
+                        } else {
+                            // An unalignable subset: never guess a link that
+                            // may belong to another file.
+                            None
                         }
                     })
-                    .or_else(|| state.links.first())
                     .ok_or_else(|| {
-                        "Real-Debrid marked the torrent ready but returned no link.".to_string()
+                        "Real-Debrid marked the torrent ready but returned no link for the requested file.".to_string()
                     })?;
                 return rd_unrestrict(http, key, link).await;
             }

@@ -815,7 +815,7 @@ fn library_record(
             }
             if duration > 0
                 && offset.saturating_mul(10) >= duration.saturating_mul(9)
-                && previous_last.as_deref() != Some(updated.as_str())
+                && previous_last.as_deref().is_none_or(|prev| !same_second(prev, &updated))
             {
                 let times = state
                     .get("timesWatched")
@@ -877,6 +877,19 @@ fn parse_iso(text: &str) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400_000 + (hour * 3600 + minute * 60 + seconds) * 1000 + millis)
+}
+
+/// Second-precision compare: remote stamps may carry fractional seconds ours
+/// never emits, and a plain string compare would call every one "changed".
+fn same_second(a: &str, b: &str) -> bool {
+    fn head(s: &str) -> &str {
+        let s = s.trim().trim_end_matches('Z');
+        match s.split_once('.') {
+            Some((head, _)) => head,
+            None => s,
+        }
+    }
+    head(a) == head(b)
 }
 
 fn iso8601(ms: i64) -> String {

@@ -214,8 +214,8 @@ fn parse_items(base: &str, value: &Value) -> Vec<ServerItem> {
             items
                 .iter()
                 .filter_map(|item| {
-                    let id = item.get("Id").and_then(Value::as_str)?.to_string();
-                    if id.trim().is_empty() {
+                    let id = item.get("Id").and_then(Value::as_str)?.trim().to_string();
+                    if id.is_empty() {
                         return None;
                     }
                     Some(ServerItem {

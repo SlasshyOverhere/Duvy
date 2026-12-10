@@ -246,9 +246,12 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
     let mut set = tokio::task::JoinSet::new();
     // Bounded fan-out: home rows enrich in parallel, so cap total detail calls.
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut skipped: Vec<(usize, MetaPreview)> = Vec::new();
     for (slot, item) in items.into_iter().enumerate() {
         let (client, key) = (client.clone(), key.to_string());
         let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            // Semaphore closed: keep the unenriched item rather than drop it.
+            skipped.push((slot, item));
             continue;
         };
         set.spawn(async move {
@@ -261,6 +264,9 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
             else {
                 return (slot, item);
             };
+            if !valid_tmdb_id(&tmdb_id) {
+                return (slot, item);
+            }
             let detail = get(
                 &client,
                 &key,
@@ -282,6 +288,9 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
         if let Ok((slot, item)) = joined {
             slots[slot] = Some(item);
         }
+    }
+    for (slot, item) in skipped {
+        slots[slot] = Some(item);
     }
     slots.into_iter().flatten().collect()
 }
@@ -495,7 +504,7 @@ async fn get(
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<Value, String> {
-    if path.contains("..") || path.contains('?') || path.contains('#') {
+    if path.contains("..") || path.contains('?') || path.contains('#') || path.contains('%') {
         return Err("invalid TMDB path".into());
     }
     let (base, key) = route(key).ok_or("TMDB is not configured")?;

@@ -425,10 +425,18 @@ fn apply_session(session: &mut Session, value: &Value) -> Result<(), String> {
         session.refresh_token = refresh.to_string();
     }
     if let Some(user) = value.get("user") {
-        if let Some(id) = user.get("id").and_then(Value::as_str) {
+        if let Some(id) = user
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
             session.user_id = id.to_string();
         }
-        if let Some(email) = user.get("email").and_then(Value::as_str) {
+        if let Some(email) = user
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|email| !email.is_empty())
+        {
             session.email = email.to_string();
         }
     }
@@ -451,6 +459,9 @@ pub async fn sign_in(
     password: &str,
     sign_up: bool,
 ) -> Result<Status, String> {
+    // Serialize against sync_now/sign_out: a sign-in landing mid-sync would
+    // merge the old account's pull under the new session.
+    let _guard = SYNC.lock().await;
     let email = email.trim();
     if email.is_empty() || password.is_empty() {
         return Err("Email and password are required.".into());
@@ -526,6 +537,8 @@ pub async fn sign_in(
 }
 
 pub fn sign_out(state: &AppState) -> Result<(), String> {
+    // Runs on a blocking thread (db_blocking), so blocking_lock is safe here.
+    let _guard = SYNC.blocking_lock();
     let conn = state.db.conn();
     let mut session = load_session(&conn);
     if session.signed_in() {
