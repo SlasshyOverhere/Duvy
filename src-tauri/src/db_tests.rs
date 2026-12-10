@@ -1179,6 +1179,20 @@ fn settings_enums_and_patch_shapes_are_validated() {
 }
 
 #[test]
+fn a_masked_secret_patch_keeps_the_stored_value() {
+    let mut settings = Settings::default();
+    settings.tmdb_api_key = "real-key-123".into();
+    settings
+        .apply_patch(json!({ "tmdbApiKey": crate::settings::MASKED_SECRET }))
+        .expect("masked patch");
+    assert_eq!(settings.tmdb_api_key, "real-key-123");
+    settings
+        .apply_patch(json!({ "tmdbApiKey": "new-key" }))
+        .expect("real patch");
+    assert_eq!(settings.tmdb_api_key, "new-key");
+}
+
+#[test]
 fn a_bad_settings_field_keeps_its_default_without_losing_the_rest() {
     let temp = TempDb::new();
     let conn = temp.open();

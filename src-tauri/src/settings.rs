@@ -7,6 +7,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// What a settings read returns in place of a stored secret; writing it
+/// back keeps the stored value (see apply_patch).
+pub(crate) const MASKED_SECRET: &str = "••••••••";
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -174,6 +178,9 @@ impl Settings {
     }
 
     pub fn apply_patch(&mut self, patch: Value) -> Result<(), String> {
+        // The mask is not a secret: writing it back keeps the stored value.
+        let previous_tmdb = self.tmdb_api_key.clone();
+        let previous_nuvio = self.nuvio_api_key.clone();
         // A mistyped key must fail loudly instead of silently not applying.
         let Some(patch_obj) = patch.as_object() else {
             return Err("settings patch must be an object".into());
@@ -193,6 +200,12 @@ impl Settings {
             patch,
         );
         *self = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+        if self.tmdb_api_key.trim() == MASKED_SECRET {
+            self.tmdb_api_key = previous_tmdb;
+        }
+        if self.nuvio_api_key.trim() == MASKED_SECRET {
+            self.nuvio_api_key = previous_nuvio;
+        }
         self.sanitize();
         Ok(())
     }

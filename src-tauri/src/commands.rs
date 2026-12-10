@@ -418,7 +418,14 @@ pub async fn app_info(app: AppHandle) -> Result<AppInfo, String> {
 
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> Result<Settings, String> {
-    Ok(load_settings(&state))
+    let mut settings = load_settings(&state);
+    if !settings.tmdb_api_key.is_empty() {
+        settings.tmdb_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    if !settings.nuvio_api_key.is_empty() {
+        settings.nuvio_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -428,6 +435,13 @@ pub async fn settings_set(patch: Value, state: State<'_, AppState>) -> Result<Se
     settings.apply_patch(patch)?;
     settings.save(&conn)?;
     drop(conn);
+    // The response mirrors settings_get: secrets travel masked.
+    if !settings.tmdb_api_key.is_empty() {
+        settings.tmdb_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    if !settings.nuvio_api_key.is_empty() {
+        settings.nuvio_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
     crate::settings::invalidate(&state);
     Ok(settings)
 }
