@@ -728,10 +728,9 @@ fn post(http: &reqwest::Client, provider: &str, key: &str, url: &str) -> reqwest
 
 async fn reply(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
-    let body = response
-        .text()
+    let body = crate::read_capped_text(response, 8 * 1024 * 1024)
         .await
-        .map_err(|error| format!("Could not read the debrid reply: {}", error.without_url()))?;
+        .map_err(|error| format!("Could not read the debrid reply: {error}"))?;
     let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     if status.is_success() {
         if let Some(message) = api_error(&value) {

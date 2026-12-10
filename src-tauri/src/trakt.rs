@@ -165,6 +165,7 @@ async fn send(
     token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<(u16, Value, Option<i64>), String> {
+    let http = crate::credential_client();
     let mut request = http
         .request(method, format!("{API}{path}"))
         .header("content-type", "application/json")
@@ -179,7 +180,7 @@ async fn send(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("Trakt request failed: {e}"))?;
+        .map_err(|e| format!("Trakt request failed: {}", crate::redact::text(&e.to_string())))?;
     let status = response.status().as_u16();
     // Trakt paginates the watched endpoints; it sends the total page count so
     // an unpaginated legacy response (no header) can be treated as complete.
@@ -188,7 +189,9 @@ async fn send(
         .get("x-pagination-page-count")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<i64>().ok());
-    let raw = response.text().await.unwrap_or_default();
+    let raw = crate::read_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let value = if raw.trim().is_empty() {
         Value::Null
     } else {

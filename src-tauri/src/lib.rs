@@ -700,6 +700,65 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
+/// Bounded body read: the length header can lie and decompression inflates
+/// before anything is handed back, so the cap is enforced while streaming.
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        return Err("the response was too large".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?
+    {
+        if body.len() + chunk.len() > cap {
+            return Err("the response was too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_capped_text(
+    response: reqwest::Response,
+    cap: usize,
+) -> Result<String, String> {
+    let bytes = read_capped(response, cap).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Client for credential-bearing calls: redirects must stay on the origin
+/// that received the secret. reqwest strips Authorization cross-host but
+/// keeps custom headers and replays bodies on 307/308.
+pub(crate) fn credential_client() -> reqwest::Client {
+    static SHARED: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        client_builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let stays = attempt.previous().last().is_some_and(|previous| {
+                    let next = attempt.url();
+                    previous.scheme() == next.scheme()
+                        && previous.host_str() == next.host_str()
+                        && previous.port_or_known_default() == next.port_or_known_default()
+                });
+                if stays && attempt.previous().len() < 3 {
+                    attempt.follow()
+                } else {
+                    attempt.error("refusing to send credentials to another host")
+                }
+            }))
+            .build()
+            .expect("the credential client should build")
+    });
+    SHARED.clone()
+}
+
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         // Five hops is plenty for a CDN or a moved addon host.

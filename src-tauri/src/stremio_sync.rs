@@ -107,7 +107,8 @@ pub fn status(conn: &Connection) -> Status {
 // HTTP
 // ---------------------------------------------------------------------------
 
-async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value, String> {
+async fn api(_http: &reqwest::Client, method: &str, body: &Value) -> Result<Value, String> {
+    let http = crate::credential_client();
     let response = http
         .post(format!("{BASE}/api/{method}"))
         .header("content-type", "application/json")
@@ -117,7 +118,9 @@ async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value
         .await
         .map_err(|e| format!("Stremio: {e}"))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::read_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|e| format!("Stremio: bad response ({status}): {e}"))?;
     if let Some(error) = parsed.get("error").filter(|e| !e.is_null()) {
@@ -787,7 +790,8 @@ fn library_record(
     };
     let updated = iso8601(progress.updated_at);
     if let Some(object) = record.as_object_mut() {
-        object.insert("_mtime".into(), Value::String(updated.clone()));
+        // _mtime is left to the server: rewriting it to the progress time
+        // made every sync look "newer" and re-push (and re-count) forever.
         if !progress.name.is_empty() {
             object.insert("name".into(), Value::String(progress.name.clone()));
         }
@@ -798,14 +802,21 @@ fn library_record(
         if let Some(state) = state.as_object_mut() {
             let offset = (progress.position * 1000.0) as i64;
             let duration = (progress.duration * 1000.0) as i64;
+            let previous_last = state
+                .get("lastWatched")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             state.insert("timeOffset".into(), json!(offset));
             state.insert("duration".into(), json!(duration));
             state.insert("timeWatched".into(), json!(offset));
-            state.insert("lastWatched".into(), Value::String(updated));
+            state.insert("lastWatched".into(), Value::String(updated.clone()));
             if progress.key.starts_with(&format!("{}:", progress.meta_id)) {
                 state.insert("video_id".into(), Value::String(progress.key.clone()));
             }
-            if duration > 0 && offset.saturating_mul(10) >= duration.saturating_mul(9) {
+            if duration > 0
+                && offset.saturating_mul(10) >= duration.saturating_mul(9)
+                && previous_last.as_deref() != Some(updated.as_str())
+            {
                 let times = state
                     .get("timesWatched")
                     .and_then(Value::as_u64)

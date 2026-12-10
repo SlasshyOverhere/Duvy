@@ -145,10 +145,9 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Value, String> {
             response.status()
         ));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|e| format!("metadata response was not JSON: {}", e.without_url()))
+    let bytes = crate::read_capped(response, 8 * 1024 * 1024).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("metadata response was not JSON: {e}"))
 }
 
 fn items_of(value: &Value) -> Vec<MetaPreview> {

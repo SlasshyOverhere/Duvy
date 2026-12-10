@@ -267,7 +267,7 @@ async fn request(
     let retry_safe = method == reqwest::Method::GET;
     let mut last_error = String::from("no endpoint tried");
     for host in hosts {
-        let mut req = http
+        let mut req = crate::credential_client()
             .request(method.clone(), format!("{host}{path}"))
             .header("apikey", &key)
             .header("content-type", "application/json")
@@ -290,7 +290,9 @@ async fn request(
             }
         };
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = crate::read_capped_text(response, 8 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
         if status.is_success() {
             if text.trim().is_empty() {
                 return Ok(Value::Null);
