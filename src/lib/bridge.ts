@@ -105,13 +105,18 @@ function blockedImageHost(hostname: string): boolean {
 
 function localImageHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
-  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) return true;
+  if (host.includes(":")) {
+    // IPv6 literal: only loopback, unique-local and link-local qualify.
+    if (host === "::1") return true;
+    const first = parseInt(host.split(":")[0] || "0", 16);
+    return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
   const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (ipv4) {
     const a = Number(ipv4[1]);
     const b = Number(ipv4[2]);
-    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
   }
   // Single-label and .local/.lan names are LAN servers by construction.
   return !host.includes(".") || host.endsWith(".local") || host.endsWith(".lan");
@@ -122,6 +127,7 @@ function localImageHost(hostname: string): boolean {
 function imageOrNull(value: unknown): string | null {
   const url = textOrNull(value);
   if (!url) return null;
+  if (/^data:image\/(?:png|jpe?g|gif|webp|avif)[;,]/i.test(url)) return url;
   try {
     const parsed = new URL(url);
     if (parsed.protocol === "https:") return blockedImageHost(parsed.hostname) ? null : url;
@@ -459,7 +465,11 @@ export async function openExternal(url: string): Promise<void> {
 export function toCommandError(command: string, reason: unknown): Error {
   if (reason instanceof Error) {
     const known = reason as Error & { command?: string };
-    known.command = command;
+    try {
+      known.command = command;
+    } catch {
+      // A frozen Error still reports its own message.
+    }
     return known;
   }
   const fromObject =

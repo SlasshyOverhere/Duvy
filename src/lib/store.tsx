@@ -189,11 +189,7 @@ function validRoute(value: unknown): value is Route {
   if (!ROUTE_NAMES.has(route.name)) return false;
   if (route.name === "person") return Number.isFinite(route.id) && route.id > 0;
   if (route.name === "details")
-    return (
-      typeof route.id === "string" &&
-      route.id.length > 0 &&
-      (route.type === "movie" || route.type === "series")
-    );
+    return typeof route.id === "string" && route.id.length > 0 && typeof route.type === "string" && route.type.length > 0;
   if (route.name === "search") return route.query == null || typeof route.query === "string";
   if (route.name === "settings" || route.name === "cloud")
     return route.section == null || typeof route.section === "string";
@@ -346,7 +342,7 @@ export function rememberedSource(key: string | null | undefined): SourceMemory |
   return {
     ...found,
     playable: found.playable === true,
-    fileIdx: Number.isInteger(found.fileIdx) ? found.fileIdx : undefined,
+    fileIdx: Number.isInteger(found.fileIdx) ? found.fileIdx : null,
     languages: Array.isArray(found.languages)
       ? found.languages.filter((lang): lang is string => typeof lang === "string")
       : [],
@@ -1157,6 +1153,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         // The link never played, so the next episode must not resume from it.
         setPlayingUrl(null);
+        setPlayingSource(null);
         notify(errorMessage(error), "error");
         return false;
       } finally {
