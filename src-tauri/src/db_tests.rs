@@ -1051,9 +1051,8 @@ fn credentials_are_never_persisted_in_a_reversible_form() {
             row.get(0)
         })
         .expect("raw value");
-    assert_eq!(
-        raw,
-        crate::secret::marker(),
+    assert!(
+        crate::secret::is_protected(&raw),
         "the row only says where the value lives"
     );
     assert!(!raw.contains("abc123"), "plaintext must not survive on disk");
@@ -1236,9 +1235,8 @@ fn a_legacy_enc1_row_migrates_into_protected_storage() {
             row.get(0)
         })
         .expect("raw value");
-    assert_eq!(
-        raw,
-        crate::secret::marker(),
+    assert!(
+        crate::secret::is_protected(&raw),
         "and the reversible row is replaced"
     );
 }

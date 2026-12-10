@@ -27,7 +27,13 @@ pub fn int(value: &Value, key: &str) -> i64 {
 pub fn as_rows(value: Value) -> Vec<Value> {
     match value {
         Value::Array(rows) => rows,
-        row @ Value::Object(_) => vec![row],
+        row @ Value::Object(_) => {
+            let is_error = row.as_object().is_some_and(|obj| {
+                obj.contains_key("error")
+                    || (obj.contains_key("code") && obj.contains_key("message"))
+            });
+            if is_error { Vec::new() } else { vec![row] }
+        }
         _ => Vec::new(),
     }
 }
@@ -51,6 +57,8 @@ mod tests {
     fn an_error_body_is_not_a_row() {
         assert_eq!(as_rows(json!([{ "a": 1 }])).len(), 1);
         assert_eq!(as_rows(json!({ "a": 1 })).len(), 1);
+        assert!(as_rows(json!({ "error": "boom" })).is_empty());
+        assert!(as_rows(json!({ "code": 404, "message": "nope" })).is_empty());
         assert!(as_rows(Value::Null).is_empty());
         assert!(as_rows(json!("rate limited")).is_empty());
         assert!(as_rows(json!(429)).is_empty());

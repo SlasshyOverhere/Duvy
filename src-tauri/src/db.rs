@@ -9,7 +9,7 @@ use crate::secret::{self, SecretError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,6 +39,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA cache_size = -16000;
+PRAGMA secure_delete = ON;
 PRAGMA mmap_size = 134217728;
 PRAGMA temp_store = MEMORY;
 "#;
@@ -254,6 +255,15 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.execute_batch(PRAGMAS)?;
     migrate(&conn)?;
     prune_progress(&conn)?;
+    // WAL sidecars carry the same data as the main file; cover them too.
+    for suffix in ["-wal", "-shm"] {
+        let mut sibling = path.as_os_str().to_os_string();
+        sibling.push(suffix);
+        let sibling = PathBuf::from(sibling);
+        if sibling.exists() {
+            crate::owner_only(&sibling);
+        }
+    }
     Ok(conn)
 }
 
@@ -265,7 +275,10 @@ fn prune_progress(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM progress
           WHERE updated_at < ?1
-            AND NOT (duration > 0 AND position >= duration * ?2)",
+            AND NOT (duration > 0 AND position >= duration * ?2)
+            AND NOT EXISTS (
+              SELECT 1 FROM watched w WHERE w.key = progress.key AND w.watched = 1
+            )",
         params![now() - YEAR_MS, FINISHED_AT],
     )?;
     Ok(())
@@ -273,6 +286,25 @@ fn prune_progress(conn: &Connection) -> rusqlite::Result<()> {
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > MIGRATIONS.len() as i64 {
+        // A newer schema opened by an older build: refuse instead of running
+        // queries against a shape this build does not know.
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some(format!(
+                "database schema version {version} is newer than this build supports ({})",
+                MIGRATIONS.len()
+            )),
+        ));
+    }
+    if version >= 0 && (version as usize) < MIGRATIONS.len() {
+        if let Some(db_path) = conn.path() {
+            let mut backup = PathBuf::from(db_path);
+            backup.set_extension("pre-migration.bak");
+            let _ = std::fs::remove_file(&backup);
+            let _ = conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]);
+        }
+    }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)?;
@@ -306,12 +338,20 @@ pub struct StoredAddon {
 
 impl StoredAddon {
     fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        let url: String = row.get(0)?;
         let manifest: String = row.get(3)?;
+        let manifest = match serde_json::from_str(&manifest) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("[addons] corrupt manifest for {}", crate::redact::url(&url));
+                Value::Null
+            }
+        };
         Ok(Self {
-            url: row.get(0)?,
+            url,
             addon_id: row.get(1)?,
             name: row.get(2)?,
-            manifest: serde_json::from_str(&manifest).unwrap_or(Value::Null),
+            manifest,
             enabled: row.get::<_, i64>(4)? != 0,
             position: row.get(5)?,
         })
@@ -447,7 +487,10 @@ pub fn add_to_library(conn: &Connection, item: &LibraryItem) -> rusqlite::Result
         "INSERT INTO library (id, media_type, name, poster, background, added_at, meta)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
-           name = ?3, poster = ?4, background = ?5, meta = ?7",
+           name = ?3, media_type = ?2, added_at = ?6,
+           poster = COALESCE(excluded.poster, poster),
+           background = COALESCE(excluded.background, background),
+           meta = COALESCE(excluded.meta, meta)",
         params![
             item.id,
             item.media_type,
@@ -910,19 +953,30 @@ fn mark_watched(conn: &Connection, key: &str, meta_id: &str) -> rusqlite::Result
     // A mark with no playhead still needs a row to borrow a name and art from,
     // and to be repaired later. Zero duration keeps it out of every list.
     let (season, episode) = episode_of(key);
+    // A whole-show key has no episode suffix to infer the type from; borrow
+    // it from the library (or any existing progress row) instead.
+    let media_type: String = conn
+        .query_row("SELECT media_type FROM library WHERE id = ?1", params![meta_id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .or_else(|| {
+            conn.query_row(
+                "SELECT media_type FROM progress WHERE meta_id = ?1 LIMIT 1",
+                params![meta_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_else(|| if season.is_some() { "series" } else { "movie" }.into());
     conn.execute(
         "INSERT INTO progress (key, meta_id, media_type, name, season, episode,
                                position, duration, updated_at)
          VALUES (?1, ?2, ?3, ?2, ?4, ?5, 0, 0, ?6)
          ON CONFLICT(key) DO NOTHING",
-        params![
-            key,
-            meta_id,
-            if season.is_some() { "series" } else { "movie" },
-            season,
-            episode,
-            now()
-        ],
+        params![key, meta_id, media_type, season, episode, now()],
     )?;
     Ok(())
 }
@@ -1083,6 +1137,8 @@ pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, Sec
         "UPDATE settings SET value = ?2 WHERE key = ?1",
         params![key, secret::marker_for(count)],
     )?;
+    // The old plaintext cell must not linger in WAL frames or the freelist.
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
     Ok(parsed)
 }
 
