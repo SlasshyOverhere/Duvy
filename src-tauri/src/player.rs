@@ -153,12 +153,23 @@ pub struct Player {
     final_saved: Arc<AtomicBool>,
     /// Exactly what mpv was handed, so frame previews decode the same stream.
     source: String,
+    /// The viewer's track choices, reapplied when a dropped stream reopens.
+    chosen: Arc<Mutex<ChosenTracks>>,
     /// Stamped on every snapshot and event, so the UI can drop a dead player's.
     generation: u64,
 }
 
 /// One id per player, so stale events can never be mistaken for the new one.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Track choices the viewer made this playback: audio id, subtitle id
+/// (-1 = off, None = never chosen) and any added external subtitle.
+#[derive(Default, Clone)]
+pub(crate) struct ChosenTracks {
+    audio: Option<i64>,
+    sub: Option<i64>,
+    external_sub: Option<(String, String)>,
+}
 
 fn number_value(value: Option<&Value>, what: &str) -> Result<f64, String> {
     value
@@ -882,6 +893,7 @@ impl Player {
         let final_saved = Arc::new(AtomicBool::new(false));
         // One budget for every reopen, whichever thread asks for it.
         let recovery = Arc::new(Mutex::new(Recovery::default()));
+        let chosen = Arc::new(Mutex::new(ChosenTracks::default()));
 
         spawn_events(
             app.clone(),
@@ -891,6 +903,7 @@ impl Player {
             Arc::clone(&mpv),
             request.url.clone(),
             Arc::clone(&recovery),
+            Arc::clone(&chosen),
         );
         spawn_ticker(TickerArgs {
             app: app.clone(),
@@ -912,6 +925,7 @@ impl Player {
             session,
             final_saved,
             source: request.url.clone(),
+            chosen,
             generation,
         })
     }
@@ -930,6 +944,10 @@ impl Player {
 
     pub fn handle(&self) -> Arc<Mpv> {
         Arc::clone(&self.mpv)
+    }
+
+    pub fn chosen(&self) -> Arc<Mutex<ChosenTracks>> {
+        Arc::clone(&self.chosen)
     }
 
     /// mpv reported a dead source, so further actions have nothing to drive.
@@ -962,6 +980,7 @@ impl Player {
     pub fn send_action(
         mpv: &Mpv,
         generation: u64,
+        chosen: &Arc<Mutex<ChosenTracks>>,
         action: &str,
         value: Option<Value>,
     ) -> Result<(), String> {
@@ -1003,7 +1022,11 @@ impl Player {
                 apply(mpv.set_property(
                     "aid",
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
-                ))
+                ))?;
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.audio = Some(id.unwrap_or(-1));
+                }
+                Ok(())
             }
             "sub" => {
                 let id = value.and_then(|v| v.as_i64());
@@ -1021,6 +1044,15 @@ impl Player {
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
                 ))?;
                 remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.sub = Some(id.unwrap_or(-1));
+                    let picked_external = id.is_some_and(|id| {
+                        subs.iter().any(|track| track.id == id && track.external)
+                    });
+                    if !picked_external {
+                        picked.external_sub = None;
+                    }
+                }
                 Ok(())
             }
             "sub-ass-override" => {
@@ -1091,6 +1123,10 @@ impl Player {
                     .collect::<Vec<_>>();
                 apply(mpv.command("sub-add", &[url.as_str(), "select", label.as_str()]))?;
                 remove_sub_tracks(mpv, &old);
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.external_sub = Some((url, label));
+                    picked.sub = None;
+                }
                 Ok(())
             }
             "video-mode" => {
@@ -1147,6 +1183,7 @@ fn spawn_events(
     mpv: Arc<Mpv>,
     url: String,
     recovery: Arc<Mutex<Recovery>>,
+    chosen: Arc<Mutex<ChosenTracks>>,
 ) {
     thread::spawn(move || {
         let mut ended = false;
@@ -1165,7 +1202,7 @@ fn spawn_events(
                             if *code == libmpv2::mpv_error::LoadingFailed
                     );
                     if dead {
-                        if reopen(&recovery, &mpv, &snapshot, &url) {
+                        if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
                             continue;
                         }
                         end_stream(&app, &snapshot, &stop, &mpv, "error");
@@ -1252,15 +1289,41 @@ fn spawn_events(
                 }
                 Event::FileLoaded => {
                     let media = read_media(&mpv);
+                    let (audio, subs, _, active_sub) = read_track_state(&mpv);
+                    // A reopened stream should come back the way the viewer
+                    // left it, not with mpv's defaults.
+                    let was_reload = recovery
+                        .lock()
+                        .map(|mut budget| std::mem::take(&mut budget.awaiting_reload))
+                        .unwrap_or(false);
+                    let chosen_now = chosen.lock().map(|c| c.clone()).unwrap_or_default();
+                    let reapplied = if was_reload {
+                        let mut done = false;
+                        if let Some(id) = chosen_now.audio.filter(|id| *id >= 0)
+                            && audio.iter().any(|track| track.id == id)
+                        {
+                            done |= mpv.set_property("aid", id).is_ok();
+                        }
+                        if let Some((url, label)) = &chosen_now.external_sub {
+                            done |= mpv.command("sub-add", &[url.as_str(), "select", label.as_str()]).is_ok();
+                        } else if let Some(id) = chosen_now.sub.filter(|id| *id >= 0)
+                            && subs.iter().any(|track| track.id == id && !track.external)
+                        {
+                            done |= mpv.set_property("sid", id).is_ok();
+                        }
+                        done
+                    } else {
+                        false
+                    };
                     // A file that carries the preferred subtitles has them on
                     // already: nobody should have to go looking for the track.
-                    let (_, subs, _, active_sub) = read_track_state(&mpv);
                     // An addon track the page handed over early is never better
                     // synced than the file's own, so the file wins.
                     let borrowed = active_sub
                         .and_then(|id| subs.iter().find(|track| track.id == id))
                         .is_some_and(|track| track.external);
-                    if (active_sub.is_none() || borrowed)
+                    if !reapplied
+                        && (active_sub.is_none() || borrowed)
                         && let Some(id) = preferred_sub(&subs, &slang)
                     {
                         let _ = mpv.set_property("sid", id);
@@ -1289,7 +1352,9 @@ fn spawn_events(
                 }
                 Event::EndFile(reason) => {
                     let reason = end_reason(reason);
-                    if reason == "error" && reopen(&recovery, &mpv, &snapshot, &url) {
+                    if reason == "error"
+                        && reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading
+                    {
                         continue;
                     }
                     end_stream(&app, &snapshot, &stop, &mpv, reason);
@@ -1343,6 +1408,20 @@ fn reopen_position(snap: &Snapshot) -> Option<f64> {
 struct Recovery {
     last: Option<Instant>,
     attempts: u32,
+    /// A reload is between the budget grant and its loadfile: the other
+    /// thread must wait for it instead of declaring the stream dead.
+    reopening: bool,
+    /// Set when a reload was issued; consumed by the next FileLoaded so the
+    /// viewer's track choices can be reapplied to the new file.
+    awaiting_reload: bool,
+}
+
+#[derive(PartialEq)]
+enum Reopen {
+    /// A reload is in flight (ours, or the other thread's).
+    Reloading,
+    /// Not worth it, or out of budget.
+    Denied,
 }
 
 /// A dead CDN connection deserves a retry; a source that keeps dying does not.
@@ -1372,15 +1451,48 @@ fn reopen(
     mpv: &Mpv,
     snapshot: &Arc<Mutex<Snapshot>>,
     url: &str,
-) -> bool {
+) -> Reopen {
+    // Another thread is already reloading: that is in flight, not a denial.
+    // Treating it as denial ended the stream underneath a successful reload.
+    {
+        let Ok(mut budget) = recovery.lock() else {
+            return Reopen::Denied;
+        };
+        if budget.reopening {
+            return Reopen::Reloading;
+        }
+    }
     // Checked before the budget is spent: a source that never started is not
     // worth one of the three attempts.
     let worth_it = snapshot.lock().is_ok_and(|snap| reopen_position(&snap).is_some());
     if !worth_it {
-        return false;
+        return Reopen::Denied;
     }
-    let allowed = recovery.lock().map(|mut budget| budget.allow()).unwrap_or(false);
-    allowed && reopen_stream(mpv, snapshot, url)
+    let granted = match recovery.lock() {
+        Ok(mut budget) => {
+            if budget.reopening {
+                return Reopen::Reloading;
+            }
+            if budget.allow() {
+                budget.reopening = true;
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !granted {
+        return Reopen::Denied;
+    }
+    let ok = reopen_stream(mpv, snapshot, url);
+    if let Ok(mut budget) = recovery.lock() {
+        budget.reopening = false;
+        if ok {
+            budget.awaiting_reload = true;
+        }
+    }
+    if ok { Reopen::Reloading } else { Reopen::Denied }
 }
 
 /// Reload the same URL from the position the stream died at. Returns false when
@@ -1685,7 +1797,7 @@ fn spawn_ticker(args: TickerArgs) {
                 crate::playback_log::mark(format!("first frame at {at:.2}s"));
             }
             if stalled {
-                if reopen(&recovery, &mpv, &snapshot, &url) {
+                if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
                     crate::playback_log::mark("picture frozen, reopened the stream");
                     frozen = None;
                     waiting_since = None;
