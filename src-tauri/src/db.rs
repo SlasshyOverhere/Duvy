@@ -1165,4 +1165,60 @@ mod reorder_tests {
         move_addon(&conn, "https://c", -1).unwrap();
         assert_eq!(urls(&conn), ["https://a", "https://c", "https://b"]);
     }
+
+    #[test]
+    fn a_movie_upsert_clears_stale_episode_fields() {
+        use crate::cloud::library::{upsert_media, MediaRow};
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in MIGRATIONS {
+            conn.execute_batch(sql).unwrap();
+        }
+        let episode = MediaRow {
+            file_path: Some("gdrive:f1".into()),
+            media_type: "tvepisode".into(),
+            title: "S01E265".into(),
+            season_number: Some(1),
+            episode_number: Some(265),
+            episode_title: Some("Wrong".into()),
+            still_path: Some("https://img/x.jpg".into()),
+            cloud_file_id: Some("f1".into()),
+            ..MediaRow::default()
+        };
+        upsert_media(&conn, &episode).unwrap();
+        let movie = MediaRow {
+            file_path: Some("gdrive:f1".into()),
+            media_type: "movie".into(),
+            title: "A Call to Spy".into(),
+            cloud_file_id: Some("f1".into()),
+            ..MediaRow::default()
+        };
+        upsert_media(&conn, &movie).unwrap();
+        let (kind, season, episode_no, ep_title, still): (
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT media_type, season_number, episode_number, episode_title, still_path
+                 FROM cloud_media WHERE cloud_file_id = 'f1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(kind, "movie");
+        assert_eq!(season, None);
+        assert_eq!(episode_no, None);
+        assert_eq!(ep_title, None);
+        assert_eq!(still, None);
+    }
 }
