@@ -1080,7 +1080,7 @@ fn credentials_are_never_persisted_in_a_reversible_form() {
 }
 
 #[test]
-fn unreadable_settings_are_not_replaced_by_defaults() {
+fn settings_with_a_missing_credential_can_be_saved_again() {
     let temp = TempDb::new();
     let conn = temp.open();
     conn.execute(
@@ -1089,22 +1089,23 @@ fn unreadable_settings_are_not_replaced_by_defaults() {
     )
     .expect("marker row");
 
-    // The row exists but cannot be recovered: not a fresh install.
+    // The marker exists but the credential is gone (copied database): the
+    // value cannot come back, so saving must recover instead of refusing.
     assert!(matches!(
         Settings::try_load(&conn),
         Err(crate::secret::SecretError::Absent)
     ));
+    Settings::default()
+        .save(&conn)
+        .expect("an absent credential must not brick the install");
+    assert!(Settings::try_load(&conn).is_ok(), "settings read back after saving");
+
+    // A credential that exists but does not decode is still protected.
+    crate::secret::store("app", "not json").expect("seal garbage");
     assert!(
         Settings::default().save(&conn).is_err(),
         "defaults must not overwrite a row that could not be read"
     );
-
-    let raw: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
-            row.get(0)
-        })
-        .expect("row survives");
-    assert_eq!(raw, crate::secret::marker(), "the row is untouched");
 }
 
 #[test]

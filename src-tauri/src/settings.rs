@@ -138,11 +138,17 @@ impl Settings {
     }
 
     pub fn save(&self, conn: &Connection) -> Result<(), String> {
-        // Never replace a row we could not read with the defaults we fell back to.
-        if let Err(error) = db::read_settings(conn) {
-            return Err(format!(
-                "settings were not saved: the stored settings could not be read ({error})"
-            ));
+        // Never replace a row we could not read with the defaults we fell back
+        // to - unless the credential itself is gone, in which case the value
+        // is provably lost and refusing would brick the install in onboarding.
+        match db::read_settings(conn) {
+            Ok(_) => {}
+            Err(error) if matches!(error, SecretError::Absent) => {}
+            Err(error) => {
+                return Err(format!(
+                    "settings were not saved: the stored settings could not be read ({error})"
+                ));
+            }
         }
         let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         db::write_settings(conn, &value).map_err(|e| e.to_string())
