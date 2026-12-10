@@ -29,7 +29,7 @@ const CloudView = lazy(() =>
 /** Shown while a lazy screen loads: the window keeps its mark instead of going dark. */
 function BootFallback() {
   return (
-    <div className="boot" aria-hidden="true">
+    <div className="boot" role="status" aria-label="Loading Duvy">
       <div className="boot-mark">
         <LogoMark />
       </div>
@@ -98,7 +98,6 @@ function Toasts() {
         <div
           key={toast.id}
           className={`toast toast-${toast.tone}`}
-          role={toast.tone === "error" ? "alert" : undefined}
         >
           <Icon
             name={toast.tone === "success" ? "check" : toast.tone === "error" ? "alert" : "info"}

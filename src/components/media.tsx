@@ -428,6 +428,10 @@ export function ContinueCard({
       ? `https://images.metahub.space/logo/medium/${entry.metaId}/img`
       : null);
   const airs = airAt == null ? null : airsLabel(airAt);
+  useEffect(() => {
+    setStill(background ?? poster ?? null);
+  }, [background, poster]);
+  useEffect(() => setLogoFailed(false), [logo]);
   const details = [meta?.releaseInfo, runtimeLabel(meta?.runtime), meta?.imdbRating ? `${meta.imdbRating} IMDb` : null]
     .filter(Boolean)
     .join(" · ");
@@ -623,6 +627,8 @@ export function Hero({
     setFailed(false);
     setLogoFailed(false);
   }, [item.id]);
+  useEffect(() => setFailed(false), [item.background]);
+  useEffect(() => setLogoFailed(false), [item.logo]);
 
   // Rotate the featured titles; hovering, focusing, an explicit pause, or
   // reduced motion holds the current one.
@@ -631,7 +637,9 @@ export function Hero({
     // Every restart of the clock restarts the dot fill, so the bar always
     // measures the time that is actually left.
     setRun((value) => value + 1);
-    const timer = setTimeout(onNext, SLIDE_MS);
+    const timer = setTimeout(() => {
+      if (!reducedMotion()) onNext();
+    }, SLIDE_MS);
     return () => clearTimeout(timer);
   }, [item.id, paused, onNext]);
 
@@ -642,7 +650,16 @@ export function Hero({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)}
-      onBlur={() => setFocused(false)}
+      onBlur={(event) => {
+        // Moving between the hero's own controls is not leaving the hero.
+        if (
+          event.relatedTarget instanceof Node &&
+          event.currentTarget.contains(event.relatedTarget)
+        ) {
+          return;
+        }
+        setFocused(false);
+      }}
     >
       {layers.map((layer) => {
         const current = layer.item.id === item.id;
@@ -757,7 +774,13 @@ export function Hero({
                 <button
                   type="button"
                   className="hero-icon-btn"
-                  onClick={() => setHeld((value) => !value)}
+                  onClick={(event) => {
+                    const next = !held;
+                    setHeld(next);
+                    // Releasing the hold must actually resume rotation: blur so
+                    // the focus pause does not keep it frozen on "Resume".
+                    if (!next) event.currentTarget.blur();
+                  }}
                   aria-pressed={held}
                   title={held ? "Resume featured titles" : "Pause featured titles"}
                   aria-label={held ? "Resume featured titles" : "Pause featured titles"}

@@ -553,6 +553,9 @@ export function ContextMenu({
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // A modal dialog above the menu owns this Escape (same-node capture
+      // listeners cannot defer to each other via stopPropagation).
+      if (document.querySelector('[aria-modal="true"]')) return;
       event.stopPropagation();
       keyboardClose.current = true;
       onClose();
@@ -616,8 +619,10 @@ export function ContextMenu({
           role="menuitem"
           className={`ctx-item${action.icon === "play" ? " is-primary" : ""}${action.danger ? " is-danger" : ""}`}
           disabled={action.disabled}
-          onClick={() => {
-            keyboardClose.current = true;
+          onClick={(event) => {
+            // Only a keyboard activation (detail 0) restores focus to the
+            // opener; a mouse pick leaves focus where the action put it.
+            if (event.detail === 0) keyboardClose.current = true;
             onClose();
             action.onSelect();
           }}

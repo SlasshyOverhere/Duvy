@@ -107,7 +107,10 @@ function Prompt({ version, current }: { version: string; current: string }) {
             aria-valuemax={share != null ? 100 : undefined}
             aria-valuenow={share ?? undefined}
           >
-            <span style={{ transform: `scaleX(${(share ?? 0) / 100})` }} />
+            <span
+              className={share == null ? "update-indeterminate" : undefined}
+              style={share == null ? undefined : { transform: `scaleX(${share / 100})` }}
+            />
           </div>
           <p className="update-bytes">
             {progress?.total

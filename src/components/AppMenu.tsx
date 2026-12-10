@@ -16,7 +16,13 @@ export function AppMenu() {
     const onMenu = (event: MouseEvent) => {
       // A view already claimed this click, so its menu is the one to show.
       // The locked/playing screen and an open confirm own their clicks too.
-      if (event.defaultPrevented || route.name === "player" || confirmRequest) return;
+      if (event.defaultPrevented) return;
+      // The player and an open confirm own the click, but the native menu
+      // must still be suppressed or WebView2 shows its own over them.
+      if (route.name === "player" || confirmRequest) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       setSelection(String(window.getSelection() ?? "").trim());
       setAt({ x: event.clientX, y: event.clientY });

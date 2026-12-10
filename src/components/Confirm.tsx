@@ -19,7 +19,8 @@ export function ConfirmHost() {
   useEffect(() => {
     if (!open) return;
     opener.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      confirmRequest?.opener ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       // One Escape closes one layer: stop it reaching the shell and player.
@@ -30,10 +31,12 @@ export function ConfirmHost() {
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("keydown", onKey, true);
-      opener.current?.focus?.({ preventScroll: true });
+      const target = opener.current;
+      if (target?.isConnected) target.focus({ preventScroll: true });
+      else document.getElementById("content")?.focus({ preventScroll: true });
       opener.current = null;
     };
-  }, [open, settleConfirm]);
+  }, [open, confirmRequest, settleConfirm]);
 
   if (!confirmRequest) return null;
   const {

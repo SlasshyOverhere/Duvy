@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
 import {
   CLOUD_COLLECTION_FIELDS,
@@ -108,6 +108,7 @@ export function CloudCollections({
 }: CloudCollectionsProps) {
   const [editing, setEditing] = useState<CloudCollection | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const deleteOpener = useRef<HTMLElement | null>(null);
 
   // One pass per collection so every row shows its live match count and preview.
   const matches = useMemo(() => {
@@ -304,7 +305,14 @@ export function CloudCollections({
                         <Button variant="danger" onClick={() => remove(collection.id)}>
                           Delete
                         </Button>
-                        <Button variant="text" autoFocus onClick={() => setConfirmId(null)}>
+                        <Button
+                          variant="text"
+                          autoFocus
+                          onClick={() => {
+                            setConfirmId(null);
+                            requestAnimationFrame(() => deleteOpener.current?.focus());
+                          }}
+                        >
                           Cancel
                         </Button>
                       </>
@@ -313,7 +321,10 @@ export function CloudCollections({
                         className="danger"
                         icon="trash"
                         label={`Delete ${collection.name}`}
-                        onClick={() => setConfirmId(collection.id)}
+                        onClick={(event) => {
+                          deleteOpener.current = event.currentTarget;
+                          setConfirmId(collection.id);
+                        }}
                       />
                     )}
                   </div>

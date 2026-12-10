@@ -2808,7 +2808,7 @@ export function PlayerView() {
       ["I", "Stream info"],
       ["F", "Fullscreen"],
       ["?", "This sheet"],
-      ["Esc", "Close a panel"],
+      ["Esc", "Close panel or exit fullscreen"],
     ],
     [step],
   );
@@ -3014,7 +3014,10 @@ export function PlayerView() {
       onPointerMove={bump}
       onContextMenu={(event) => {
         // The locked screen ignores input, and mpv's own menu is not a thing here.
-        if (locked) return;
+        if (locked) {
+          event.preventDefault();
+          return;
+        }
         event.preventDefault();
         setCtxMenu({ x: event.clientX, y: event.clientY });
       }}

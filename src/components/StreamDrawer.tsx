@@ -266,6 +266,9 @@ export function StreamDrawer({
     if (!open) return;
     // aria-modal is a promise: inert everything beside the drawer root so
     // assistive tech and clicks cannot reach the page behind it.
+    // Capture the opener before inerting anything: inerting the focused
+    // subtree blurs it, and the capture would read body instead.
+    const opener = document.activeElement as HTMLElement | null;
     const root = drawerRef.current?.parentElement;
     const hidden: HTMLElement[] = [];
     if (root) {
@@ -277,7 +280,6 @@ export function StreamDrawer({
         }
       }
     }
-    const opener = document.activeElement as HTMLElement | null;
     // The panel takes focus, not its close button: a dialog that opens with an
     // amber ring on the X reads as an error the moment it appears.
     drawerRef.current?.focus({ preventScroll: true });
@@ -285,7 +287,8 @@ export function StreamDrawer({
       hidden.forEach((el) => {
         el.inert = false;
       });
-      opener?.focus?.();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      else document.getElementById("content")?.focus({ preventScroll: true });
     };
   }, [open]);
 

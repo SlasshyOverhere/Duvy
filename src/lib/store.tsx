@@ -61,6 +61,8 @@ export interface ConfirmOptions {
 
 export interface ConfirmRequest extends ConfirmOptions {
   id: number;
+  /// Captured when confirm() was called, before the dialog autofocus reply.
+  opener?: HTMLElement | null;
 }
 
 interface Store {
@@ -557,9 +559,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // One question at a time: a newer one cancels the older.
     confirmResolver.current?.(false);
     const request = typeof options === "string" ? { title: options } : options;
+    // Capture the opener now: by the time the dialog's own effect runs, its
+    // autofocused button is the active element, not the invoker.
+    const opener =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return new Promise<boolean>((resolve) => {
       confirmResolver.current = resolve;
-      setConfirmRequest({ ...request, id: ++confirmId.current });
+      setConfirmRequest({ ...request, id: ++confirmId.current, opener });
     });
   }, []);
 

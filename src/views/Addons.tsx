@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, openExternal } from "../lib/bridge";
 import { useApp } from "../lib/store";
 import type { AddonInfo } from "../lib/types";
@@ -90,6 +90,7 @@ export function AddonsPanel() {
   const [error, setError] = useState<string | null>(null);
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
   const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
+  const removeOpener = useRef<HTMLElement | null>(null);
   const [refreshError, setRefreshError] = useState<{ url: string; message: string } | null>(null);
 
   // A failed list reload must not read as a failed action, and must not reject
@@ -309,7 +310,14 @@ export function AddonsPanel() {
                     >
                       {pending ? "Removing…" : "Remove"}
                     </Button>
-                    <Button disabled={pendingAny} autoFocus onClick={() => setConfirmUrl(null)}>
+                    <Button
+                      disabled={pendingAny}
+                      autoFocus
+                      onClick={() => {
+                        setConfirmUrl(null);
+                        requestAnimationFrame(() => removeOpener.current?.focus());
+                      }}
+                    >
                       Cancel
                     </Button>
                   </>
@@ -352,7 +360,10 @@ export function AddonsPanel() {
                       className="icon-btn danger"
                       aria-label={`Remove ${addon.name}`}
                       disabled={pendingAny}
-                      onClick={() => setConfirmUrl(addon.url)}
+                      onClick={(event) => {
+                        removeOpener.current = event.currentTarget;
+                        setConfirmUrl(addon.url);
+                      }}
                     >
                       <Icon name="trash" size={17} />
                     </button>
