@@ -200,10 +200,12 @@ impl Settings {
             patch,
         );
         *self = serde_json::from_value(merged).map_err(|e| e.to_string())?;
-        if self.tmdb_api_key.trim() == MASKED_SECRET {
+        // Anything still wearing the mask (even edited) keeps the stored
+        // secret instead of becoming a literal key.
+        if self.tmdb_api_key.trim().starts_with(MASKED_SECRET) {
             self.tmdb_api_key = previous_tmdb;
         }
-        if self.nuvio_api_key.trim() == MASKED_SECRET {
+        if self.nuvio_api_key.trim().starts_with(MASKED_SECRET) {
             self.nuvio_api_key = previous_nuvio;
         }
         self.sanitize();

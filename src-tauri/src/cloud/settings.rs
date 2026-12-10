@@ -159,18 +159,27 @@ pub async fn cloud_settings_set(
     let conn = state.db.conn();
     // The mask is not a secret: writing it back keeps the stored value.
     let mut settings = settings;
-    if settings.drive_client_secret.trim() == MASKED_SECRET
-        || settings.tmdb_api_key.trim() == MASKED_SECRET
+    // Anything still wearing the mask (even edited) keeps the stored secret.
+    if settings.drive_client_secret.trim().starts_with(MASKED_SECRET)
+        || settings.tmdb_api_key.trim().starts_with(MASKED_SECRET)
     {
         let stored = read(&conn).unwrap_or_default();
-        if settings.drive_client_secret.trim() == MASKED_SECRET {
+        if settings.drive_client_secret.trim().starts_with(MASKED_SECRET) {
             settings.drive_client_secret = stored.drive_client_secret;
         }
-        if settings.tmdb_api_key.trim() == MASKED_SECRET {
+        if settings.tmdb_api_key.trim().starts_with(MASKED_SECRET) {
             settings.tmdb_api_key = stored.tmdb_api_key;
         }
     }
-    write(&conn, settings)
+    let mut saved = write(&conn, settings)?;
+    // The response mirrors the get: secrets travel masked.
+    if !saved.drive_client_secret.is_empty() {
+        saved.drive_client_secret = MASKED_SECRET.to_string();
+    }
+    if !saved.tmdb_api_key.is_empty() {
+        saved.tmdb_api_key = MASKED_SECRET.to_string();
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]
