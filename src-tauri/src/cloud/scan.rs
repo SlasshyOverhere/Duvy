@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -758,6 +758,84 @@ where
     (results, window.stats())
 }
 
+/// Fetches each wanted show's full video list once, instead of once per
+/// episode inside the enrichment window.
+async fn show_video_map(
+    state: &AppState,
+    imdbs: Vec<String>,
+) -> Arc<HashMap<String, Vec<crate::addons::Video>>> {
+    if imdbs.is_empty() {
+        return Arc::new(HashMap::new());
+    }
+    let client = state.http.clone();
+    let (resolved, _stats) = bounded_map_adaptive(imdbs, state.cloud.scan.token(), {
+        let client = client.clone();
+        move |index, imdb| {
+            let client = client.clone();
+            async move {
+                let videos = enrich::show_videos(&client, &imdb).await;
+                let success = videos.is_some();
+                (index, (imdb, videos), success)
+            }
+        }
+    })
+    .await;
+    Arc::new(
+        resolved
+            .into_iter()
+            .filter_map(|(imdb, videos)| videos.map(|videos| (imdb, videos)))
+            .collect(),
+    )
+}
+
+fn prefetched_episode(
+    map: &HashMap<String, Vec<crate::addons::Video>>,
+    show: &enrich::MediaMetadata,
+    season: i64,
+    episode: i64,
+) -> Option<enrich::MediaMetadata> {
+    let imdb = show.imdb_id.as_deref()?;
+    enrich::episode_from_videos(map.get(imdb)?, season, episode)
+}
+
+/// find_or_create_show within one scan: the same show resolves once, not
+/// once per episode (each call used to re-SELECT and re-UPDATE the row).
+fn show_cache_key(
+    parsed: &parse::ParsedMedia,
+    metadata: Option<&enrich::MediaMetadata>,
+    folder: &str,
+) -> String {
+    let title = metadata
+        .map(|meta| meta.title.trim().to_string())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| parsed.title.clone());
+    let year = metadata.and_then(|meta| meta.year).or(parsed.year);
+    match metadata.and_then(|meta| meta.tmdb_id) {
+        Some(id) => format!("{folder}:tmdb:{id}"),
+        None => format!(
+            "{folder}:{}:{}",
+            parse::normalize_title(&title),
+            year.map_or_else(|| "any".to_string(), |year| year.to_string())
+        ),
+    }
+}
+
+fn find_or_create_cached(
+    conn: &rusqlite::Connection,
+    folder: &str,
+    parsed: &parse::ParsedMedia,
+    metadata: Option<&enrich::MediaMetadata>,
+    cache: &mut HashMap<String, i64>,
+) -> Result<i64, String> {
+    let key = show_cache_key(parsed, metadata, folder);
+    if let Some(id) = cache.get(&key) {
+        return Ok(*id);
+    }
+    let id = library::find_or_create_show(conn, Some(folder), parsed, metadata)?;
+    cache.insert(key, id);
+    Ok(id)
+}
+
 async fn index_candidates(
     app: &AppHandle,
     state: &AppState,
@@ -890,6 +968,7 @@ async fn index_candidates(
         return Ok(());
     }
 
+    let mut show_ids: HashMap<String, i64> = HashMap::new();
     // Phase 1 (SlasshyVault): land the parsed rows now so the library shows
     // the new files at detection time; enrichment below overwrites them.
     let mut landed = 0;
@@ -903,6 +982,7 @@ async fn index_candidates(
             media,
             None,
             &enrich::MediaMetadata::default(),
+            &mut show_ids,
         )
         .is_ok()
         {
@@ -971,16 +1051,44 @@ async fn index_candidates(
         cached
     };
 
+    // Fetch each wanted show's episode list once, and share the lookup maps
+    // by Arc so per-item clones stop copying both HashMaps.
+    let video_map = {
+        let mut wanted: Vec<String> = Vec::new();
+        for (_, media) in &parsed {
+            if media.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (media.season, media.episode) else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&media.title);
+            if cached.contains_key(&(show_key.clone(), season, episode)) {
+                continue;
+            }
+            if let Some(imdb) = shows.get(&show_key).and_then(|show| show.imdb_id.clone())
+                && !wanted.contains(&imdb)
+            {
+                wanted.push(imdb);
+            }
+        }
+        show_video_map(state, wanted).await
+    };
+    let shows = Arc::new(shows);
+    let cached = Arc::new(cached);
+
     let (enriched, _stats) = bounded_map_adaptive(parsed, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
         let cached = cached.clone();
+        let video_map = video_map.clone();
         move |index, (candidate, media)| {
             let client = client.clone();
             let tmdb_key = tmdb_key.clone();
             let shows = shows.clone();
             let cached = cached.clone();
+            let video_map = video_map.clone();
             async move {
                 match media.kind {
                     parse::MediaKind::Movie => {
@@ -1004,9 +1112,24 @@ async fn index_candidates(
                         let playable = match cached.get(&(show_key, season, episode)) {
                             Some(metadata) => metadata.clone(),
                             None => match &show {
-                                Some(show) => enrich::episode_metadata(&client, show, season, episode)
-                                    .await
-                                    .unwrap_or_default(),
+                                Some(show) => match prefetched_episode(
+                                    &video_map,
+                                    show,
+                                    season,
+                                    episode,
+                                ) {
+                                    Some(metadata) => metadata,
+                                    None => {
+                                        enrich::episode_metadata(
+                                            &client,
+                                            show,
+                                            season,
+                                            episode,
+                                        )
+                                        .await
+                                        .unwrap_or_default()
+                                    }
+                                },
                                 None => enrich::MediaMetadata::default(),
                             },
                         };
@@ -1025,7 +1148,7 @@ async fn index_candidates(
         if state.cloud.scan.cancelled() {
             break;
         }
-        match write_candidate(state, &candidate, &media, show.as_ref(), &playable) {
+        match write_candidate(state, &candidate, &media, show.as_ref(), &playable, &mut show_ids) {
             Ok(()) => {
                 report.indexed += 1;
                 report.names.push(if playable.title.trim().is_empty() {
@@ -1167,6 +1290,7 @@ fn write_candidate(
     media: &parse::ParsedMedia,
     show: Option<&enrich::MediaMetadata>,
     playable: &enrich::MediaMetadata,
+    show_ids: &mut HashMap<String, i64>,
 ) -> Result<(), String> {
     let conn = state.db.conn();
     let file_size = candidate
@@ -1200,7 +1324,8 @@ fn write_candidate(
             library::upsert_media(&conn, &row)?;
         }
         parse::MediaKind::Episode => {
-            let show_id = library::find_or_create_show(&conn, Some(&candidate.root), media, show)?;
+            let show_id =
+                find_or_create_cached(&conn, &candidate.root, media, show, show_ids)?;
             let season = media.season.unwrap_or(1);
             let episode = media.episode.unwrap_or(0);
             let row = library::MediaRow {
@@ -1243,15 +1368,17 @@ fn archive_row(
     entry: &archive::IndexedEntry,
     show: Option<&enrich::MediaMetadata>,
     playable: &enrich::MediaMetadata,
+    show_ids: &mut HashMap<String, i64>,
 ) -> Result<library::MediaRow, String> {
     let season = entry.parsed.season.unwrap_or(1);
     let episode = entry.parsed.episode.unwrap_or(0);
     let parent_id = if entry.parsed.kind == parse::MediaKind::Episode {
-        Some(library::find_or_create_show(
+        Some(find_or_create_cached(
             conn,
-            root,
+            root.unwrap_or("root"),
             &entry.parsed,
             show,
+            show_ids,
         )?)
     } else {
         None
@@ -1331,6 +1458,7 @@ async fn index_archive(
         skipped: _,
     } = analysis;
 
+    let mut show_ids: HashMap<String, i64> = HashMap::new();
     // Phase 1 (SlasshyVault): land the parsed entries now so a whole series
     // zip is browsable the moment it is detected; enrichment overwrites them.
     {
@@ -1349,6 +1477,7 @@ async fn index_archive(
                 entry,
                 None,
                 &enrich::MediaMetadata::default(),
+                &mut show_ids,
             )?);
         }
         if !rows.is_empty() {
@@ -1417,16 +1546,43 @@ async fn index_archive(
         cached
     };
 
+    let video_map = {
+        let mut wanted: Vec<String> = Vec::new();
+        for entry in &entries {
+            if entry.parsed.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (entry.parsed.season, entry.parsed.episode)
+            else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&entry.parsed.title);
+            if cached.contains_key(&(show_key.clone(), season, episode)) {
+                continue;
+            }
+            if let Some(imdb) = shows.get(&show_key).and_then(|show| show.imdb_id.clone())
+                && !wanted.contains(&imdb)
+            {
+                wanted.push(imdb);
+            }
+        }
+        show_video_map(state, wanted).await
+    };
+    let shows = Arc::new(shows);
+    let cached = Arc::new(cached);
+
     let (enriched, _stats) = bounded_map_adaptive(entries, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
         let cached = cached.clone();
+        let video_map = video_map.clone();
         move |index, entry| {
             let client = client.clone();
             let tmdb_key = tmdb_key.clone();
             let shows = shows.clone();
             let cached = cached.clone();
+            let video_map = video_map.clone();
             async move {
                 match entry.parsed.kind {
                     parse::MediaKind::Movie => {
@@ -1451,9 +1607,22 @@ async fn index_archive(
                             Some(metadata) => metadata.clone(),
                             None => match &show {
                                 Some(show) => {
-                                    enrich::episode_metadata(&client, show, season, episode)
+                                    match prefetched_episode(
+                                        &video_map,
+                                        show,
+                                        season,
+                                        episode,
+                                    ) {
+                                        Some(metadata) => metadata,
+                                        None => enrich::episode_metadata(
+                                            &client,
+                                            show,
+                                            season,
+                                            episode,
+                                        )
                                         .await
-                                        .unwrap_or_default()
+                                        .unwrap_or_default(),
+                                    }
                                 }
                                 None => enrich::MediaMetadata::default(),
                             },
@@ -1496,6 +1665,7 @@ async fn index_archive(
             &entry,
             show.as_ref(),
             &playable,
+            &mut show_ids,
         )?);
         if entry.parsed.kind == parse::MediaKind::Episode
             && let Some(tmdb_id) = show.as_ref().and_then(|show| show.tmdb_id)

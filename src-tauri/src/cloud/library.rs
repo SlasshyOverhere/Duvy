@@ -529,41 +529,48 @@ pub(crate) fn find_or_create_show(
     let year = metadata.and_then(|meta| meta.year).or(parsed.year);
     let tmdb_id = metadata.and_then(|meta| meta.tmdb_id);
 
+    // Title alone is not an identity (remakes share titles): a title match
+    // also needs a compatible year unless either side has none.
     let existing: Option<i64> = conn
         .query_row(
             "SELECT m.id FROM cloud_media m
              WHERE m.media_type = 'tvshow'
                AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
-                    OR lower(m.title) = lower(?2)
-                    OR lower(m.title) = lower(?3))
-             ORDER BY CASE WHEN ?1 IS NOT NULL AND m.tmdb_id = ?1 THEN 0 ELSE 1 END, m.id
+                    OR ((lower(m.title) = lower(?2) OR lower(m.title) = lower(?3))
+                        AND (?4 IS NULL OR m.year IS NULL OR m.year = ?4)))
+             ORDER BY CASE WHEN ?1 IS NOT NULL AND m.tmdb_id = ?1 THEN 0 ELSE 1 END,
+                      CASE WHEN m.year = ?4 THEN 0 ELSE 1 END, m.id
              LIMIT 1",
-            params![tmdb_id, title, parsed.title],
+            params![tmdb_id, title, parsed.title, year],
             |row| row.get(0),
         )
         .optional()
         .map_err(|error| error.to_string())?;
 
     if let Some(id) = existing {
+        // New non-null values win: a wrong first match must be correctable by
+        // later, better enrichment instead of sticking forever.
         conn.execute(
             "UPDATE cloud_media SET
-               year = COALESCE(year, ?2),
-               overview = COALESCE(overview, ?3),
-               poster_path = COALESCE(poster_path, ?4),
-               cast_names = COALESCE(cast_names, ?5),
-               director = COALESCE(director, ?6),
-               tmdb_id = COALESCE(tmdb_id, ?7),
-               imdb_id = COALESCE(imdb_id, ?8),
-               cloud_folder_id = COALESCE(cloud_folder_id, ?9),
-               indexed_at = ?10
+               title = ?2,
+               year = COALESCE(?3, year),
+               overview = COALESCE(?4, overview),
+               poster_path = COALESCE(?7, poster_path),
+               cast_names = COALESCE(?5, cast_names),
+               director = COALESCE(?6, director),
+               tmdb_id = COALESCE(?8, tmdb_id),
+               imdb_id = COALESCE(?9, imdb_id),
+               cloud_folder_id = COALESCE(cloud_folder_id, ?10),
+               indexed_at = ?11
              WHERE id = ?1",
             params![
                 id,
+                title,
                 year,
                 metadata.and_then(|meta| meta.overview.clone()),
-                metadata.and_then(|meta| meta.poster.clone()),
                 metadata.and_then(|meta| meta.cast_names.clone()),
                 metadata.and_then(|meta| meta.director.clone()),
+                metadata.and_then(|meta| meta.poster.clone()),
                 tmdb_id,
                 metadata.and_then(|meta| meta.imdb_id.clone()),
                 folder_id,
