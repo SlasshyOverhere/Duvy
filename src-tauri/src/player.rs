@@ -29,6 +29,9 @@ pub struct Track {
     pub external: bool,
     /// Signs and songs only, not the dialogue.
     pub forced: bool,
+    /// Source path for external tracks, when mpv reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_filename: Option<String>,
     /// Channels and codec, e.g. "5.1 · Dolby Digital".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
@@ -253,6 +256,12 @@ fn parse_tracks(value: &Value) -> (Vec<Track>, Vec<Track>, Option<i64>, Option<i
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0),
             );
+            let external_filename = track
+                .get("external-filename")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             let entry = Track {
                 id,
                 label,
@@ -260,6 +269,7 @@ fn parse_tracks(value: &Value) -> (Vec<Track>, Vec<Track>, Option<i64>, Option<i
                 selected,
                 external,
                 forced,
+                external_filename,
                 details,
             };
             if kind == "audio" {
@@ -998,7 +1008,7 @@ impl Player {
                 apply(mpv.set_property("time-pos", position))
             }
             "seek-rel" => {
-                let delta = number_value(value.as_ref(), "Seek delta")?;
+                let delta = number_value(value.as_ref(), "Seek delta")?.clamp(-3600.0, 3600.0);
                 let delta = format!("{delta}");
                 apply(mpv.command("seek", &[delta.as_str(), "relative+exact"]))
             }
@@ -1018,7 +1028,10 @@ impl Player {
                 apply(mpv.set_property("speed", speed))
             }
             "audio" => {
-                let id = value.and_then(|v| v.as_i64());
+                let id = match &value {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("audio track id must be a number")?),
+                };
                 apply(mpv.set_property(
                     "aid",
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
@@ -1029,7 +1042,10 @@ impl Player {
                 Ok(())
             }
             "sub" => {
-                let id = value.and_then(|v| v.as_i64());
+                let id = match &value {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("subtitle track id must be a number")?),
+                };
                 let (_, subs, _, _) = read_track_state(mpv);
                 if let Some(id) = id
                     && !subs.iter().any(|track| track.id == id)
@@ -1046,11 +1062,23 @@ impl Player {
                 remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
                 if let Ok(mut picked) = chosen.lock() {
                     picked.sub = Some(id.unwrap_or(-1));
-                    let picked_external = id.is_some_and(|id| {
-                        subs.iter().any(|track| track.id == id && track.external)
-                    });
-                    if !picked_external {
-                        picked.external_sub = None;
+                    let picked_track =
+                        id.and_then(|id| subs.iter().find(|track| track.id == id));
+                    match picked_track {
+                        Some(track) if track.external => {
+                            // The picked external is the source to restore on
+                            // reload, not whatever was sub-added earlier.
+                            if let Some(source) = track.external_filename.clone() {
+                                let label = if track.label.is_empty() {
+                                    "Subtitle".to_string()
+                                } else {
+                                    track.label.clone()
+                                };
+                                picked.external_sub = Some((source, label));
+                            }
+                        }
+                        Some(_) => picked.external_sub = None,
+                        None => picked.external_sub = None,
                     }
                 }
                 Ok(())
@@ -1300,17 +1328,41 @@ fn spawn_events(
                     let chosen_now = chosen.lock().map(|c| c.clone()).unwrap_or_default();
                     let reapplied = if was_reload {
                         let mut done = false;
-                        if let Some(id) = chosen_now.audio.filter(|id| *id >= 0)
-                            && audio.iter().any(|track| track.id == id)
-                        {
-                            done |= mpv.set_property("aid", id).is_ok();
+                        // An explicit OFF (chosen -1) is a choice too: keep it
+                        // off instead of letting the preferred-track logic
+                        // below turn subtitles back on.
+                        match chosen_now.audio {
+                            Some(id) if id >= 0 => {
+                                if audio.iter().any(|track| track.id == id) {
+                                    done |= mpv.set_property("aid", id).is_ok();
+                                }
+                            }
+                            Some(_) => done |= mpv.set_property("aid", "no").is_ok(),
+                            None => {}
                         }
                         if let Some((url, label)) = &chosen_now.external_sub {
+                            // Drop an autoloaded copy of the same file first so
+                            // the reload does not end up with duplicate tracks.
+                            let stale: Vec<i64> = subs
+                                .iter()
+                                .filter(|track| {
+                                    track.external
+                                        && track.external_filename.as_deref() == Some(url.as_str())
+                                })
+                                .map(|track| track.id)
+                                .collect();
+                            remove_sub_tracks(&mpv, &stale);
                             done |= mpv.command("sub-add", &[url.as_str(), "select", label.as_str()]).is_ok();
-                        } else if let Some(id) = chosen_now.sub.filter(|id| *id >= 0)
-                            && subs.iter().any(|track| track.id == id && !track.external)
-                        {
-                            done |= mpv.set_property("sid", id).is_ok();
+                        } else {
+                            match chosen_now.sub {
+                                Some(id) if id >= 0 => {
+                                    if subs.iter().any(|track| track.id == id && !track.external) {
+                                        done |= mpv.set_property("sid", id).is_ok();
+                                    }
+                                }
+                                Some(_) => done |= mpv.set_property("sid", "no").is_ok(),
+                                None => {}
+                            }
                         }
                         done
                     } else {
@@ -1353,6 +1405,15 @@ fn spawn_events(
                 }
                 Event::EndFile(reason) => {
                     let reason = end_reason(reason);
+                    // Our own reload's replace ends the old file with a stop:
+                    // that is not a terminal end while a FileLoaded is due.
+                    let awaiting = recovery
+                        .lock()
+                        .map(|budget| budget.awaiting_reload)
+                        .unwrap_or(false);
+                    if awaiting && reason != "error" {
+                        continue;
+                    }
                     if reason == "error"
                         && reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading
                     {
@@ -1453,12 +1514,25 @@ fn reopen(
     snapshot: &Arc<Mutex<Snapshot>>,
     url: &str,
 ) -> Reopen {
-    // Another thread is already reloading: that is in flight, not a denial.
-    // Treating it as denial ended the stream underneath a successful reload.
+    // Another thread is already reloading (or a reload is issued and its
+    // FileLoaded is still due): that is in flight, not a denial. Treating
+    // it as denial ended the stream underneath a successful reload. The
+    // awaiting window ends at FileLoaded; one that outlives the recover gap
+    // without it counts as a failed reload and falls through to a new try.
     {
-        let Ok(budget) = recovery.lock() else {
+        let Ok(mut budget) = recovery.lock() else {
             return Reopen::Denied;
         };
+        if budget.awaiting_reload
+            && budget
+                .last
+                .is_some_and(|at| at.elapsed() < RECOVER_GAP)
+        {
+            return Reopen::Reloading;
+        }
+        if budget.awaiting_reload {
+            budget.awaiting_reload = false;
+        }
         if budget.reopening {
             return Reopen::Reloading;
         }
@@ -1644,6 +1718,8 @@ fn read_tracks(mpv: &Mpv) -> Value {
             "demux-channel-count": number("demux-channel-count"),
             "selected": flag("selected"),
             "external": flag("external"),
+            "forced": flag("forced"),
+            "external-filename": text("external-filename"),
         }));
     }
     Value::Array(list)
