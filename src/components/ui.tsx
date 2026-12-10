@@ -367,6 +367,10 @@ export function Button({
   title,
   type = "button",
   full,
+  "aria-expanded": ariaExpanded,
+  "aria-controls": ariaControls,
+  "aria-pressed": ariaPressed,
+  "aria-haspopup": ariaHaspopup,
 }: {
   children?: ReactNode;
   onClick?: () => void;
@@ -376,6 +380,10 @@ export function Button({
   title?: string;
   type?: "button" | "submit";
   full?: boolean;
+  "aria-expanded"?: boolean;
+  "aria-controls"?: string;
+  "aria-pressed"?: boolean;
+  "aria-haspopup"?: boolean | "menu" | "dialog" | "true" | "false";
 }) {
   return (
     <button
@@ -384,6 +392,10 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
+      aria-pressed={ariaPressed}
+      aria-haspopup={ariaHaspopup}
     >
       {icon ? <Icon name={icon} size={17} /> : null}
       {children ? <span>{children}</span> : null}
@@ -516,9 +528,16 @@ export function ContextMenu({
     node.focus({ preventScroll: true });
   }, [x, y]);
 
+  const keyboardClose = useRef(false);
   useEffect(
     () => () => {
-      // An outside click already placed focus; only a keyboard close hands it back.
+      // Keyboard closes hand focus back to the opener (activeElement is the
+      // dying menu at cleanup time, so record the intent when it happens);
+      // an outside click already placed focus somewhere deliberate.
+      if (keyboardClose.current) {
+        opener.current?.focus?.({ preventScroll: true });
+        return;
+      }
       const at = document.activeElement;
       if (!at || at === document.body) opener.current?.focus?.();
     },
@@ -532,6 +551,7 @@ export function ContextMenu({
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
+      keyboardClose.current = true;
       onClose();
     };
     window.addEventListener("pointerdown", onPointer, true);
@@ -562,6 +582,7 @@ export function ContextMenu({
         if (event.key === "Tab") {
           // Tab leaves the menu and hands focus back to whatever opened it.
           event.preventDefault();
+          keyboardClose.current = true;
           onClose();
           return;
         }
@@ -593,6 +614,7 @@ export function ContextMenu({
           className={`ctx-item${action.icon === "play" ? " is-primary" : ""}${action.danger ? " is-danger" : ""}`}
           disabled={action.disabled}
           onClick={() => {
+            keyboardClose.current = true;
             onClose();
             action.onSelect();
           }}

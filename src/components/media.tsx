@@ -151,6 +151,9 @@ export const PosterCard = memo(function PosterCard({
 }) {
   const [failed, setFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
+  // A corrected URL for the same card gets a fresh attempt.
+  useEffect(() => setFailed(false), [item.poster]);
+  useEffect(() => setLogoFailed(false), [item.logo]);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const gradient = placeholderGradient(item.name);
   const percent = entry ? progressPercent(entry.position, entry.duration) : 0;
@@ -176,7 +179,7 @@ export const PosterCard = memo(function PosterCard({
             onError={() => setFailed(true)}
           />
         ) : (
-          <div className="poster-fallback">
+          <div className="poster-fallback" aria-hidden="true">
             {initials(item.name)}
           </div>
         )}
@@ -342,7 +345,10 @@ export function Row({
   const scroll = (direction: number) => {
     const node = scroller.current;
     if (!node) return;
-    node.scrollBy({ left: direction * node.clientWidth * 0.82, behavior: "smooth" });
+    node.scrollBy({
+      left: direction * node.clientWidth * 0.82,
+      behavior: reducedMotion() ? "auto" : "smooth",
+    });
   };
 
   // Grab-and-drag the row like a touch surface; a drag never opens a card.
@@ -361,14 +367,14 @@ export function Row({
         <div className="row-arrows">
           <IconButton
             icon="back"
-            label="Scroll left"
+            label={`Scroll ${title} left`}
             size={18}
             className={atStart ? "is-edge is-hidden" : "is-edge"}
             onClick={() => scroll(-1)}
           />
           <IconButton
             icon="forward"
-            label="Scroll right"
+            label={`Scroll ${title} right`}
             size={18}
             className={atEnd ? "is-edge is-hidden" : "is-edge"}
             onClick={() => scroll(1)}
@@ -556,6 +562,15 @@ export function ContinueCard({
   );
 }
 
+/// The OS setting or the in-app Reduce motion toggle: JS-driven motion
+/// (smooth scrolls, hero rotation) must honour both, not just CSS.
+function reducedMotion(): boolean {
+  return (
+    document.documentElement.dataset.motion === "reduced" ||
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
 // How long a featured title holds the hero. The dot progress reads from this.
 const SLIDE_MS = 9000;
 
@@ -582,7 +597,10 @@ export function Hero({
 }) {
   const [failed, setFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [held, setHeld] = useState(false);
+  const paused = hovered || focused || held;
   // Bumped whenever the rotation clock restarts, to replay the dot fill.
   const [run, setRun] = useState(0);
   // The outgoing artwork stays under the incoming one so the crossfade never
@@ -606,9 +624,10 @@ export function Hero({
     setLogoFailed(false);
   }, [item.id]);
 
-  // Rotate the featured titles; hovering or focusing holds the current one.
+  // Rotate the featured titles; hovering, focusing, an explicit pause, or
+  // reduced motion holds the current one.
   useEffect(() => {
-    if (!onNext || paused) return;
+    if (!onNext || paused || reducedMotion()) return;
     // Every restart of the clock restarts the dot fill, so the bar always
     // measures the time that is actually left.
     setRun((value) => value + 1);
@@ -620,10 +639,10 @@ export function Hero({
     <section
       className="hero"
       style={{ "--hero-slide": `${SLIDE_MS}ms` } as CSSProperties}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
     >
       {layers.map((layer) => {
         const current = layer.item.id === item.id;
@@ -639,6 +658,7 @@ export function Hero({
                 className="hero-backdrop"
                 src={layer.item.background}
                 alt=""
+                fetchPriority="high"
                 onError={current ? () => setFailed(true) : undefined}
               />
             ) : null}
@@ -733,6 +753,18 @@ export function Hero({
               >
                 <Icon name="info" size={22} />
               </button>
+              {onNext ? (
+                <button
+                  type="button"
+                  className="hero-icon-btn"
+                  onClick={() => setHeld((value) => !value)}
+                  aria-pressed={held}
+                  title={held ? "Resume featured titles" : "Pause featured titles"}
+                  aria-label={held ? "Resume featured titles" : "Pause featured titles"}
+                >
+                  <Icon name={held ? "play" : "pause"} size={22} />
+                </button>
+              ) : null}
             </div>
           </div>
         </div>

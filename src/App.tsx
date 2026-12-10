@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useEffect, useState, type ReactNode } from "react";
+import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { TopBar } from "./components/Shell";
 import { ResizeEdges, WindowControls } from "./components/TitleBar";
 import { isBrowserPreview } from "./lib/bridge";
@@ -25,6 +25,17 @@ const SettingsView = lazy(() =>
 const CloudView = lazy(() =>
   import("./views/cloud/CloudShell").then((m) => ({ default: m.CloudShell })),
 );
+
+/** Shown while a lazy screen loads: the window keeps its mark instead of going dark. */
+function BootFallback() {
+  return (
+    <div className="boot" aria-hidden="true">
+      <div className="boot-mark">
+        <LogoMark />
+      </div>
+    </div>
+  );
+}
 
 // Idle-prewarm the player chunk so clicking play never waits on the network.
 const prewarmPlayer = () => void import("./views/Player").catch(() => {});
@@ -140,6 +151,17 @@ function Screen() {
     else delete document.documentElement.dataset.video;
   }, [route.name]);
 
+  // Route changes move focus into the new view instead of dropping it on body.
+  const mainRef = useRef<HTMLElement | null>(null);
+  const firstRoute = useRef(true);
+  useEffect(() => {
+    if (firstRoute.current) {
+      firstRoute.current = false;
+      return;
+    }
+    mainRef.current?.focus({ preventScroll: true });
+  }, [route]);
+
   if (booting) {
     return (
       <div className="boot">
@@ -166,7 +188,7 @@ function Screen() {
   // First run owns the window until it is answered or skipped.
   if (settings && !settings.onboarded) {
     return (
-      <Suspense fallback={null}>
+      <Suspense fallback={<BootFallback />}>
         <Onboarding />
       </Suspense>
     );
@@ -175,7 +197,7 @@ function Screen() {
   if (route.name === "player") {
     return (
       <ErrorBoundary>
-        <Suspense fallback={null}>
+        <Suspense fallback={<BootFallback />}>
           <PlayerView />
         </Suspense>
       </ErrorBoundary>
@@ -201,7 +223,7 @@ function Screen() {
       <div className="shell">
         <div className="main">
           <TopBar />
-          <main className="view" key={viewKey}>
+          <main className="view" id="content" tabIndex={-1} ref={mainRef} key={viewKey}>
             <ErrorBoundary key={viewKey}>
               <Suspense fallback={<div className="view-loading" aria-hidden="true" />}>
                 {route.name === "home" ? <HomeView /> : null}
@@ -227,7 +249,7 @@ function Screen() {
       </div>
       {preview ? (
         <div className="ob-preview">
-          <Suspense fallback={null}>
+          <Suspense fallback={<BootFallback />}>
             <Onboarding preview onExit={() => setPreview(false)} />
           </Suspense>
         </div>

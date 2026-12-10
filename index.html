@@ -17,6 +17,28 @@
       body {
         background: #050505;
       }
+      /* The boot screen must read correctly before any stylesheet loads. */
+      .boot {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        text-align: center;
+        padding: 30px;
+        background: #050505;
+        color: #f2f2f2;
+        font-family: system-ui, sans-serif;
+      }
+      .boot-mark svg {
+        display: block;
+      }
+      .boot-title {
+        font-size: 1.9rem;
+        letter-spacing: -0.02em;
+        margin: 0;
+      }
     </style>
   </head>
 
@@ -26,7 +48,7 @@
         <div class="boot-mark">
           <svg viewBox="0 0 100 100" width="72" height="72" aria-hidden="true">
             <path
-              fill="#f0a53a"
+              fill="#f2f2f2"
               fill-rule="evenodd"
               d="M23.65 14H44.35A36 36 0 0 1 44.35 86H23.65Z M39.5 28L67 50L39.5 72Z"
             />
@@ -34,6 +56,11 @@
         </div>
         <p class="boot-title">Duvy</p>
       </div>
+      <noscript>
+        <div class="boot">
+          <p class="boot-title">Duvy needs JavaScript to run.</p>
+        </div>
+      </noscript>
     </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
