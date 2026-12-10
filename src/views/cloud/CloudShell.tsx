@@ -202,7 +202,7 @@ export function CloudShell({
                           : "Notifications"
                       }
                       aria-expanded={bellOpen}
-                      aria-controls="cloud-notif-panel"
+                      aria-controls={bellOpen ? "cloud-notif-panel" : undefined}
                       onClick={() => {
                         setBellOpen((open) => !open);
                         void loadNotifications();

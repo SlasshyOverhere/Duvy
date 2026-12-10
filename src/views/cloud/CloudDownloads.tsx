@@ -146,7 +146,8 @@ export function CloudDownloads() {
       (isDownloadActive(job.status) ? active : finished).push(job);
     }
     const newest = (a: DownloadJob, b: DownloadJob) =>
-      (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+      (b.createdAt ?? b.updatedAt ?? 0) - (a.createdAt ?? a.updatedAt ?? 0) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     active.sort(newest);
     finished.sort(newest);
     return { active, finished };

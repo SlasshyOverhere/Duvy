@@ -169,7 +169,10 @@ export function MediaServers() {
     }
   };
 
+  const adding = useRef(false);
   const add = async () => {
+    if (adding.current) return;
+    adding.current = true;
     setBusy("add");
     setAddError(null);
     try {
@@ -181,6 +184,7 @@ export function MediaServers() {
     } catch (e) {
       setAddError(errorMessage(e));
     } finally {
+      adding.current = false;
       setBusy(null);
     }
   };
