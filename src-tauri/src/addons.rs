@@ -302,18 +302,33 @@ fn hazardous_ip(ip: IpAddr) -> bool {
                 // CGNAT (100.64.0.0/10, incl. cloud metadata at 100.100.100.200),
                 // IETF special registry, benchmarking and TEST-NET ranges, and
                 // the reserved 240.0.0.0/4 block are never addon destinations.
+                || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && matches!(o[1], 18 | 19))
                 || (o[0] == 198 && o[1] == 51 && o[2] == 100)
                 || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 240
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                hazardous_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    (hi & 0xff) as u8,
+                    (lo >> 8) as u8,
+                    (lo & 0xff) as u8,
+                )))
+            };
             v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                // 6to4 and NAT64 wrappers around a hazardous IPv4 stay hazardous.
+                || (s[0] == 0x2002 && embedded(s[1], s[2]))
+                || (s[0] == 0x0064 && s[1] == 0xff9b && embedded(s[6], s[7]))
         }
     }
 }
@@ -330,6 +345,14 @@ fn local_ip(ip: IpAddr) -> bool {
 /// The resolver's guard: a name may not answer with any of these.
 pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     hazardous_ip(ip) || local_ip(ip)
+}
+
+pub(crate) fn is_hazardous_ip(ip: IpAddr) -> bool {
+    hazardous_ip(ip)
+}
+
+pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
+    local_ip(ip)
 }
 
 /// The cloud metadata endpoints plus addresses that are never legitimate.

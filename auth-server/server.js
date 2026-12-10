@@ -139,6 +139,7 @@ app.post('/auth/google/start', (req, res) => {
     sameSite: 'lax',
     path: '/auth',
     maxAge: TTL,
+    secure: req.secure || process.env.NODE_ENV === 'production',
   });
 
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
@@ -155,12 +156,17 @@ app.post('/auth/google/start', (req, res) => {
 app.get('/auth/callback', async (req, res) => {
   const { code, error, error_description: errorDescription, state } = req.query;
 
+  // Expiry is enforced on read, not only by the sweeper.
+  const fresh = (entry) => (entry && Date.now() - entry.createdAt <= TTL ? entry : undefined);
+
   let nonce = null;
   if (state && typeof state === 'string') {
-    const stateData = stateStore.get(state);
-    stateStore.delete(state);
+    const stateData = fresh(stateStore.get(state));
     if (stateData) nonce = stateData.nonce;
   }
+  const consumeState = () => {
+    if (state && typeof state === 'string') stateStore.delete(state);
+  };
 
   const fail = (errCode, errDescription) => {
     if (nonce) {
@@ -174,7 +180,10 @@ app.get('/auth/callback', async (req, res) => {
     return renderPage(res, 'Sign-in did not complete', `${errCode}${errDescription ? `: ${errDescription}` : ''}. You can close this tab and return to Duvy.`);
   };
 
-  if (error) return fail(error, errorDescription);
+  if (error) {
+    consumeState();
+    return fail(error, errorDescription);
+  }
   if (!state) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
   if (!nonce) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
   // The browser that started the flow carries its cookie; anything else is
@@ -184,10 +193,14 @@ app.get('/auth/callback', async (req, res) => {
     .map((part) => part.trim())
     .find((part) => part.startsWith('duvy_flow='))
     ?.slice('duvy_flow='.length);
-  const pending = pendingStore.get(nonce);
+  const pending = fresh(pendingStore.get(nonce));
   if (!pending || !flowCookie || pending.flowId !== flowCookie) {
-    return fail('invalid_flow', undefined);
+    // Not the browser that started this flow: leave the state and the
+    // pending flow intact so the real sign-in can still complete. A leaked
+    // state value alone must not be able to kill it.
+    return renderPage(res, 'Sign-in did not complete', 'invalid_flow. You can close this tab and return to Duvy.');
   }
+  consumeState();
   if (!code) return fail('no_code', undefined);
 
   try {

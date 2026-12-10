@@ -82,9 +82,19 @@ function textOrNull(value: unknown): string | null {
 }
 
 function blockedImageHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  let host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (host === "metadata.google.internal" || host === "metadata.google.com" || host === "0.0.0.0") {
     return true;
+  }
+  if (host.includes(":")) {
+    // IPv6 literals: loopback, unspecified, link-local and unique-local are
+    // internal; a v4-mapped tail is judged by the IPv4 rules below.
+    if (host === "::1" || host === "::") return true;
+    const first = parseInt(host.split(":")[0] || "0", 16);
+    if ((first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00) return true;
+    const mapped = host.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (!mapped) return false;
+    host = mapped.slice(1).join(".");
   }
   const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (ipv4) {
@@ -92,6 +102,7 @@ function blockedImageHost(hostname: string): boolean {
     const b = Number(ipv4[2]);
     const c = Number(ipv4[3]);
     return (
+      a === 0 ||
       (a === 169 && b === 254) ||
       (a === 100 && b >= 64 && b <= 127) ||
       (a === 192 && b === 0) ||
@@ -454,6 +465,21 @@ export function readPayload(command: string, value: unknown): unknown {
 export async function openExternal(url: string): Promise<void> {
   // Addon manifests supply these links, so only web URLs may leave the app.
   if (!/^https?:\/\//i.test(url)) throw new Error("That link is not a web address");
+  // The opener capability matches glob patterns textually, so enforce the
+  // host policy on the parsed URL here: no internal literals anywhere, and
+  // plain http only to loopback/LAN hosts (userinfo tricks included).
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("That link is not a web address");
+  }
+  if (blockedImageHost(parsed.hostname)) {
+    throw new Error("That link points inside this network");
+  }
+  if (parsed.protocol === "http:" && !localImageHost(parsed.hostname)) {
+    throw new Error("That link is not a local address");
+  }
   if (isTauri()) {
     await openUrl(url);
     return;

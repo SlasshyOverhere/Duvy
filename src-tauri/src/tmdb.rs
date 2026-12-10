@@ -686,6 +686,15 @@ fn trailer_links(value: &Value) -> Vec<TrailerLink> {
                 .filter(|video| video.get("site").and_then(Value::as_str) == Some("YouTube"))
                 .filter_map(|video| {
                     let key = video.get("key").and_then(Value::as_str)?;
+                    // Only a plain YouTube id may be interpolated into URLs.
+                    if key.is_empty()
+                        || key.len() > 64
+                        || !key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return None;
+                    }
                     Some(TrailerLink {
                         name: video
                             .get("name")
@@ -1170,7 +1179,7 @@ pub async fn details(
                 .or_else(|| arr.first())
         })
         .and_then(|v| v.get("key").and_then(|k| k.as_str()))
-        .map(|k| format!("https://www.youtube.com/watch?v={k}"));
+        .and_then(crate::meta::trailer_url);
 
     let imdb_id = value
         .get("external_ids")

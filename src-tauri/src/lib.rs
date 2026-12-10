@@ -650,7 +650,11 @@ fn resolve_verdict(
     if addrs.is_empty() {
         return Err("that host resolved to nothing");
     }
-    if !local_name && addrs.iter().any(|addr| crate::addons::is_blocked_ip(addr.ip())) {
+    // A local name waives loopback/LAN answers only; hazardous destinations
+    // (metadata, CGNAT, link-local) stay refused even for it.
+    if addrs.iter().any(|addr| crate::addons::is_hazardous_ip(addr.ip()))
+        || (!local_name && addrs.iter().any(|addr| crate::addons::is_local_ip(addr.ip())))
+    {
         return Err("refusing to connect to an internal address");
     }
     Ok(())

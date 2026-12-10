@@ -495,7 +495,7 @@ fn addon_info(addon: &StoredAddon) -> AddonInfo {
         },
         version: manifest.version.clone(),
         description: manifest.description.clone(),
-        logo: manifest.logo.clone(),
+        logo: artwork(manifest.logo.clone()),
         enabled: addon.enabled,
         types: manifest.types.clone(),
         // Sorted, so the tag row keeps its order between refreshes.
@@ -885,6 +885,7 @@ pub async fn cast_photos(
             }
         }
     }
+    photos.retain(|_, photo| !crate::addons::outbound_url_blocked(photo));
     if pending.is_empty() {
         return Ok(photos);
     }
@@ -905,6 +906,7 @@ pub async fn cast_photos(
         let Ok((name, key, photo)) = joined else {
             continue;
         };
+        let photo = photo.filter(|url| !crate::addons::outbound_url_blocked(url));
         if let Some(photo) = photo.as_ref() {
             photos.insert(name, photo.clone());
         }
@@ -919,6 +921,7 @@ pub async fn cast_photos(
         }
         let _ = tx.commit();
     }
+    photos.retain(|_, photo| !crate::addons::outbound_url_blocked(photo));
     Ok(photos)
 }
 
