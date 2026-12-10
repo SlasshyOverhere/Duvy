@@ -245,7 +245,10 @@ pub(crate) fn parse_central_directory(
         // Abort inside the loop: the central directory is already bounded,
         // but millions of tiny entries must not materialize first.
         if entries.len() > crate::cloud::archive::entry::MAX_ENTRIES {
-            return Err(ZipError::CorruptedArchive);
+            return Err(ZipError::TooManyEntries {
+                count: entries.len(),
+                max: crate::cloud::archive::entry::MAX_ENTRIES,
+            });
         }
 
         cursor += total_length;

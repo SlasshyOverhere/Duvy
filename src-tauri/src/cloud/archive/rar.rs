@@ -77,9 +77,11 @@ pub(crate) async fn extract_entry(
 // Range download into a temporary file
 // ---------------------------------------------------------------------------
 
-/// A temporary file removed on drop.
+/// A temporary file removed on drop. The creating handle is kept so writers
+/// never reopen the path (which would truncate or follow a planted link).
 struct TempFile {
     path: PathBuf,
+    file: Option<std::fs::File>,
 }
 
 impl TempFile {
@@ -87,7 +89,7 @@ impl TempFile {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         // create_new with a random suffix: a predictable name in shared temp
         // could be pre-planted as a symlink.
-        for _ in 0..16 {
+        for _ in 0..64 {
             let count = COUNTER.fetch_add(1, Ordering::Relaxed);
             let entropy: u64 = rand::random();
             let path = std::env::temp_dir().join(format!(
@@ -95,16 +97,21 @@ impl TempFile {
                 std::process::id()
             ));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Self { path },
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
+                Ok(file) => return Self { path, file: Some(file) },
+                Err(_) => continue,
             }
         }
+        // Practically unreachable; still random, never a bare pid name.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         Self {
             path: std::env::temp_dir().join(format!(
-                "duvy-rar-{}.{extension}",
+                "duvy-rar-{}-{nanos:x}.{extension}",
                 std::process::id()
             )),
+            file: None,
         }
     }
 }
@@ -136,9 +143,15 @@ async fn download_archive<R: RangeReader>(
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<TempFile, String> {
     ensure_archive_size(file_size)?;
-    let temp = TempFile::new("source", "rar");
-    let file = std::fs::File::create(&temp.path)
-        .map_err(|error| format!("Could not create a temporary RAR file: {error}"))?;
+    let mut temp = TempFile::new("source", "rar");
+    let file = match temp.file.take() {
+        Some(file) => file,
+        None => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp.path)
+            .map_err(|error| format!("Could not create a temporary RAR file: {error}"))?,
+    };
     let mut writer = std::io::BufWriter::new(file);
 
     let mut start = 0u64;
@@ -426,7 +439,9 @@ fn extract_path(
         return Err(message);
     }
 
-    let extracted = TempFile::new("entry", "bin");
+    let mut extracted = TempFile::new("entry", "bin");
+    // Close our handle so unrar can open the reserved path itself.
+    extracted.file.take();
     let mut found = false;
 
     loop {
@@ -456,6 +471,15 @@ fn extract_path(
                 entry.path
             ));
         }
+        if header_size > 0
+            && entry.uncompressed_size > 0
+            && header_size != entry.uncompressed_size
+        {
+            return Err(format!(
+                "RAR entry '{}' declares {header_size} bytes but was indexed at {} bytes.",
+                entry.path, entry.uncompressed_size
+            ));
+        }
         next.extract_to(&extracted.path).map_err(rar_error)?;
 
         let size = std::fs::metadata(&extracted.path)
@@ -467,16 +491,43 @@ fn extract_path(
                 entry.path
             ));
         }
-        if header_size > 0 && size != header_size {
+        let expected_size = if entry.uncompressed_size > 0 {
+            entry.uncompressed_size
+        } else {
+            header_size
+        };
+        if expected_size > 0 && size != expected_size {
             return Err(format!(
-                "The extracted RAR entry was truncated: expected {header_size} bytes, got {size}."
+                "The extracted RAR entry was truncated: expected {expected_size} bytes, got {size}."
             ));
         }
 
-        let file = std::fs::File::open(&extracted.path)
+        // Single pass: copy out while accumulating the CRC the index stored.
+        let mut file = std::fs::File::open(&extracted.path)
             .map_err(|error| format!("Could not open the extracted RAR entry: {error}"))?;
-        let copied = std::io::copy(&mut file.take(cap), out)
-            .map_err(|error| format!("Could not write the extracted RAR entry: {error}"))?;
+        let mut copied = 0u64;
+        let mut crc_state = !0u32;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not read the extracted RAR entry: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            crc_state = super::crc32_update(crc_state, chunk);
+            let allowed = chunk.len().min(cap.saturating_sub(copied) as usize);
+            out.write_all(&chunk[..allowed])
+                .map_err(|error| format!("Could not write the extracted RAR entry: {error}"))?;
+            copied += allowed as u64;
+            if allowed < read {
+                break;
+            }
+        }
+        if entry.crc32 != 0 && super::crc32_finish(crc_state) != entry.crc32 {
+            return Err(format!("RAR entry '{}' failed its CRC check.", entry.path));
+        }
         if copied != size {
             return Err(format!(
                 "The extracted RAR entry was truncated: expected {size} bytes, wrote {copied}."
@@ -629,7 +680,7 @@ mod tests {
             local_header_offset: 0,
             data_start_offset: 0,
             compressed_size: 0,
-            uncompressed_size: 13,
+            uncompressed_size: 11,
             crc32: 0,
         };
         let mut out = Vec::new();
@@ -667,7 +718,7 @@ mod tests {
             local_header_offset: 0,
             data_start_offset: 0,
             compressed_size: 0,
-            uncompressed_size: 20,
+            uncompressed_size: 18,
             crc32: 0,
         };
         let mut out = Vec::new();

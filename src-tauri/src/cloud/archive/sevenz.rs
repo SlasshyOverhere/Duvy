@@ -61,7 +61,7 @@ async fn analyze_with<R: RangeReader>(
         .map_err(|error| archive_error(error, password))?;
     let archive = archive_reader.archive();
 
-    let (indexed, skipped) = plan_entries(&archive.files);
+    let (indexed, skipped) = plan_entries(&archive.files)?;
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
         filename: filename.to_string(),
@@ -99,6 +99,8 @@ async fn extract_entry_with<R: RangeReader>(
 
     let mut found = false;
     let mut failure: Option<String> = None;
+    // One cumulative budget for every skipped solid entry in this pass.
+    let mut drain_budget = entry::MAX_ENTRY_SIZE_BYTES;
     archive_reader
         .for_each_entries(|file, data| {
             if found || failure.is_some() {
@@ -108,7 +110,7 @@ async fn extract_entry_with<R: RangeReader>(
             // never point outside the archive even if it uses `\` or `..`.
             if sanitize_entry_path(&file.name).as_deref() != Some(entry.path.as_str()) {
                 // Solid blocks decode in order: skip by draining, not by seeking.
-                drain(data)?;
+                drain(data, cancel, &mut drain_budget)?;
                 return Ok(true);
             }
             found = true;
@@ -142,7 +144,9 @@ async fn extract_entry_with<R: RangeReader>(
 }
 
 /// Keeps video entries, sanitizes their paths and applies the shared caps.
-fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<RejectedEntry>) {
+fn plan_entries(
+    files: &[SevenZArchiveEntry],
+) -> Result<(Vec<IndexedEntry>, Vec<RejectedEntry>), String> {
     let mut indexed = Vec::new();
     let mut rejected = Vec::new();
 
@@ -150,7 +154,11 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
     for file in files {
         processed += 1;
         if processed > entry::MAX_ENTRIES {
-            break;
+            return Err(format!(
+                "The 7z archive has over {} entries, over the {} entry cap.",
+                processed,
+                entry::MAX_ENTRIES
+            ));
         }
         if file.is_directory || file.is_anti_item || !entry::is_video_path(&file.name) {
             continue;
@@ -201,7 +209,7 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
         });
     }
 
-    (indexed, rejected)
+    Ok((indexed, rejected))
 }
 
 /// Rejects absolute paths, drive letters, UNC prefixes and `..` components,
@@ -312,22 +320,30 @@ async fn download_archive<R: RangeReader>(
     Ok(temp)
 }
 
-fn drain(reader: &mut dyn Read) -> Result<(), sevenz_rust::Error> {
-    // Skipped solid-block entries are decompressed too: cap the work so a
-    // crafted preceding entry cannot burn unbounded CPU/disk.
+fn drain(
+    reader: &mut dyn Read,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    budget: &mut u64,
+) -> Result<(), sevenz_rust::Error> {
+    // Skipped solid-block entries are decompressed too: poll cancellation and
+    // charge every skipped entry against one cumulative budget, so a crafted
+    // run of preceding entries cannot burn unbounded CPU/disk.
     let mut buffer = [0u8; COPY_BUFFER];
-    let mut drained: u64 = 0;
     loop {
+        if cancel() {
+            return Err(sevenz_rust::Error::Other("cancelled".into()));
+        }
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             return Ok(());
         }
-        drained += read as u64;
-        if drained > entry::MAX_ENTRY_SIZE_BYTES {
+        let read = read as u64;
+        if read > *budget {
             return Err(sevenz_rust::Error::Other(
-                "a skipped 7z entry decompresses past the size cap".into(),
+                "skipped 7z entries decompress past the size cap".into(),
             ));
         }
+        *budget -= read;
     }
 }
 
@@ -591,7 +607,7 @@ mod tests {
         fine.name = "Show/Show.S01E03.mkv".into();
         fine.size = 10;
 
-        let (plans, rejected) = plan_entries(&[big, unsafe_path, fine]);
+        let (plans, rejected) = plan_entries(&[big, unsafe_path, fine]).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].path, "Show/Show.S01E03.mkv");
         assert_eq!(rejected.len(), 2);
