@@ -84,16 +84,27 @@ struct TempFile {
 impl TempFile {
     fn new(_tag: &str, extension: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "duvy-rar-{}-{stamp}-{count}.{extension}",
-            std::process::id()
-        ));
-        Self { path }
+        // create_new with a random suffix: a predictable name in shared temp
+        // could be pre-planted as a symlink.
+        for _ in 0..16 {
+            let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let entropy: u64 = rand::random();
+            let path = std::env::temp_dir().join(format!(
+                "duvy-rar-{}-{entropy:016x}-{count}.{extension}",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "duvy-rar-{}.{extension}",
+                std::process::id()
+            )),
+        }
     }
 }
 
@@ -252,6 +263,12 @@ fn list_archive(path: &Path, password: Option<&str>) -> Result<RarListing, Strin
     for header in listing {
         let header = header.map_err(rar_error)?;
         total_entries += 1;
+        if total_entries > entry::MAX_ENTRIES {
+            return Err(format!(
+                "the archive has over {} entries, over the {} entry cap",
+                total_entries, entry::MAX_ENTRIES
+            ));
+        }
         if !header.is_file() || header.is_directory() {
             continue;
         }
@@ -426,6 +443,14 @@ fn extract_path(
             ));
         }
         let cap = extraction_cap(entry.uncompressed_size, header_size);
+        // The cap is checked BEFORE decompressing: a crafted header must not
+        // be able to fill the disk before the limit is consulted.
+        if header_size > cap {
+            return Err(format!(
+                "RAR entry '{}' declares {header_size} bytes, over the {cap} byte cap.",
+                entry.path
+            ));
+        }
         next.extract_to(&extracted.path).map_err(rar_error)?;
 
         let size = std::fs::metadata(&extracted.path)
@@ -435,6 +460,11 @@ fn extract_path(
             return Err(format!(
                 "RAR entry '{}' is {size} bytes, over the {cap} byte cap.",
                 entry.path
+            ));
+        }
+        if header_size > 0 && size != header_size {
+            return Err(format!(
+                "The extracted RAR entry was truncated: expected {header_size} bytes, got {size}."
             ));
         }
 

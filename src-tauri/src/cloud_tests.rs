@@ -975,7 +975,7 @@ async fn a_short_chunk_is_retried() {
 async fn chunks_land_at_their_offsets_then_rename() {
     let dir = TempDir::new("download");
     let target = dir.path().join("movie.mkv");
-    let part = downloads::part_path(&target);
+    let part = downloads::part_path(&target, "job-1");
     let data: Vec<u8> = (0..40).collect();
     let source = fake(&data, false);
     let mut seen = Vec::new();

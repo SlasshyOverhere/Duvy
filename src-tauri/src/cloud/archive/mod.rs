@@ -426,7 +426,7 @@ const fn crc_table() -> [u32; 256] {
 
 const CRC_TABLE: [u32; 256] = crc_table();
 
-fn crc32_update(state: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32_update(state: u32, data: &[u8]) -> u32 {
     let mut crc = state;
     for &byte in data {
         crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
@@ -435,9 +435,13 @@ fn crc32_update(state: u32, data: &[u8]) -> u32 {
 }
 
 /// The IEEE CRC32 the ZIP central directory stores.
+pub(crate) fn crc32_finish(state: u32) -> u32 {
+    state ^ !0
+}
+
 #[cfg(test)]
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    crc32_update(!0, data) ^ !0
+    crc32_finish(crc32_update(!0, data))
 }
 
 /// Bit reader over a raw DEFLATE stream: LSB-first within each byte.

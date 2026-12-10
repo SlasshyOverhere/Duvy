@@ -204,28 +204,87 @@ pub(crate) async fn url_range_response(
     Err(format!("The direct link answered {status} for that byte range."))
 }
 
-/// Reads a byte range of a direct link into memory.
+/// Validates a ranged reply before it is sliced into place: a 206 must be
+/// for the range that was asked for, and the body must cover it exactly.
+pub(crate) fn validate_range(
+    status: u16,
+    content_range: Option<&str>,
+    start: u64,
+    end: u64,
+    body_len: usize,
+) -> Result<(), String> {
+    let wanted = (end - start + 1) as usize;
+    if status == 206 {
+        if let Some(range) = content_range {
+            let range_start = range
+                .strip_prefix("bytes ")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|first| first.trim().parse::<u64>().ok());
+            if range_start != Some(start) {
+                return Err(format!(
+                    "The direct link answered a different range (starts at {range_start:?}, wanted {start})."
+                ));
+            }
+        }
+        if body_len != wanted {
+            return Err(format!(
+                "The direct link sent {body_len} of {wanted} bytes."
+            ));
+        }
+        return Ok(());
+    }
+    if status == 200 {
+        // Only reachable from byte 0 (url_range_response enforces it): the
+        // body may be longer, but must cover the whole wanted window.
+        if start != 0 {
+            return Err("The direct link ignored the requested range.".into());
+        }
+        if body_len < wanted {
+            return Err(format!(
+                "The direct link sent {body_len} of {wanted} bytes."
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!("The direct link answered {status} for that byte range."))
+}
+
+/// Reads a byte range of a direct link into memory, streaming with a hard
+/// stop at the wanted length so a hostile server cannot OOM the app.
 pub(crate) async fn url_range_bytes(
     state: &AppState,
     url: &str,
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, String> {
-    let wanted = (end - start + 1) as usize;
     let response = url_range_response(state, url, start, end).await?;
-    let bytes = response.bytes().await.map_err(|error| {
-        format!(
-            "The direct link sent an unreadable byte range: {}",
-            crate::redact::text(&error.without_url().to_string())
-        )
+    let status = response.status().as_u16();
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let wanted = (end - start + 1) as usize;
+    let bytes = crate::read_capped(response, wanted).await.map_err(|error| {
+        format!("The direct link sent an unreadable byte range: {error}")
     })?;
-    if bytes.len() < wanted {
-        return Err(format!(
-            "The direct link sent {} of {wanted} bytes.",
-            bytes.len()
-        ));
-    }
+    validate_range(status, content_range.as_deref(), start, end, bytes.len())?;
     Ok(bytes[..wanted].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_range;
+
+    #[test]
+    fn range_validation_rejects_wrong_offsets_and_short_bodies() {
+        assert!(validate_range(206, Some("bytes 100-199/1000"), 100, 199, 100).is_ok());
+        assert!(validate_range(206, Some("bytes 0-99/1000"), 100, 199, 100).is_err());
+        assert!(validate_range(206, None, 100, 199, 50).is_err());
+        assert!(validate_range(200, None, 0, 99, 300).is_ok());
+        assert!(validate_range(200, None, 100, 199, 300).is_err());
+        assert!(validate_range(500, None, 0, 99, 100).is_err());
+    }
 }
 
 /// A [`archive::RangeReader`] over a plain URL.

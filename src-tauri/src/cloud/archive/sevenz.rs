@@ -110,8 +110,15 @@ async fn extract_entry_with<R: RangeReader>(
                 return Ok(true);
             }
             found = true;
+            let expected = file.size;
             match copy_capped(data, out, limit) {
-                Ok(()) => Ok(false),
+                Ok(written) if expected == 0 || written == expected => Ok(false),
+                Ok(written) => {
+                    failure = Some(format!(
+                        "The 7z entry was truncated: expected {expected} bytes, wrote {written}."
+                    ));
+                    Ok(false)
+                }
                 Err(error) => {
                     failure = Some(error);
                     Ok(false)
@@ -137,8 +144,13 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
     let mut indexed = Vec::new();
     let mut rejected = Vec::new();
 
+    let mut processed = 0usize;
     for file in files {
-        if file.is_directory || !entry::is_video_path(&file.name) {
+        processed += 1;
+        if processed > entry::MAX_ENTRIES {
+            break;
+        }
+        if file.is_directory || file.is_anti_item || !entry::is_video_path(&file.name) {
             continue;
         }
         let Some(path) = sanitize_entry_path(&file.name) else {
@@ -292,12 +304,29 @@ async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempA
 }
 
 fn drain(reader: &mut dyn Read) -> Result<(), sevenz_rust::Error> {
-    std::io::copy(reader, &mut std::io::sink())
-        .map(|_| ())
-        .map_err(sevenz_rust::Error::from)
+    // Skipped solid-block entries are decompressed too: cap the work so a
+    // crafted preceding entry cannot burn unbounded CPU/disk.
+    let mut buffer = [0u8; COPY_BUFFER];
+    let mut drained: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        drained += read as u64;
+        if drained > entry::MAX_ENTRY_SIZE_BYTES {
+            return Err(sevenz_rust::Error::Other(
+                "a skipped 7z entry decompresses past the size cap".into(),
+            ));
+        }
+    }
 }
 
-fn copy_capped(reader: &mut dyn Read, out: &mut (dyn Write + Send), limit: u64) -> Result<(), String> {
+fn copy_capped(
+    reader: &mut dyn Read,
+    out: &mut (dyn Write + Send),
+    limit: u64,
+) -> Result<u64, String> {
     let mut buffer = [0u8; COPY_BUFFER];
     let mut written = 0u64;
     loop {
@@ -317,7 +346,7 @@ fn copy_capped(reader: &mut dyn Read, out: &mut (dyn Write + Send), limit: u64) 
             ));
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 #[derive(Debug)]
@@ -331,14 +360,30 @@ impl TempArchive {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "duvy-7z-{}-{nanos}-{counter}.tmp",
-            std::process::id()
-        ));
-        let file = std::fs::File::create(&path).map_err(|error| {
-            format!("Could not create a temporary file for the 7z archive: {error}")
-        })?;
+        let _ = nanos;
+        let mut file = None;
+        let mut path = PathBuf::new();
+        for _ in 0..16 {
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let entropy: u64 = rand::random();
+            path = std::env::temp_dir().join(format!(
+                "duvy-7z-{}-{entropy:016x}-{counter}.tmp",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(created) => {
+                    file = Some(created);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "Could not create a temporary file for the 7z archive: {error}"
+                    ));
+                }
+            }
+        }
+        let file = file.ok_or("Could not create a temporary file for the 7z archive.")?;
         Ok((Self { path }, file))
     }
 }

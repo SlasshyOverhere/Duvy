@@ -313,7 +313,10 @@ impl<'a> TarParser<'a> {
                 remaining,
                 padding,
                 pseudo: Pseudo::None,
-            } if !self.capture => Some(self.offset + remaining + padding),
+            } if !self.capture => self
+                .offset
+                .checked_add(*remaining)
+                .and_then(|at| at.checked_add(*padding)),
             _ => None,
         }
     }
@@ -402,9 +405,17 @@ impl<'a> TarParser<'a> {
             return Err(format!("TAR header at offset {header_offset} is corrupted"));
         }
 
-        let size = parse_tar_number(&block[124..136])
+        let header_size = parse_tar_number(&block[124..136])
             .ok_or_else(|| "TAR header has an invalid size field".to_string())?;
         let typeflag = block[156];
+        // A preceding pax size overrides the header size for real entries,
+        // and that effective size drives BOTH the record and the stream
+        // position (record size, remaining and padding must agree).
+        let size = if matches!(typeflag, b'L' | b'x' | b'X' | b'g' | b'K') {
+            header_size
+        } else {
+            self.pending_pax_size.take().unwrap_or(header_size)
+        };
         let padding = padding_for(size);
         let pseudo = match typeflag {
             b'L' => {
@@ -422,6 +433,12 @@ impl<'a> TarParser<'a> {
             b'g' | b'K' => Pseudo::Skip,
             _ => {
                 self.total_entries += 1;
+                if self.total_entries > entry::MAX_ENTRIES as u64 {
+                    return Err(format!(
+                        "the archive has over {} entries, over the {} entry cap",
+                        self.total_entries, entry::MAX_ENTRIES
+                    ));
+                }
                 let name = if let Some(path) = self.pending_pax_path.take() {
                     path
                 } else if let Some(name) = self.pending_long_name.take() {
@@ -429,7 +446,6 @@ impl<'a> TarParser<'a> {
                 } else {
                     header_name(block)
                 };
-                let size = self.pending_pax_size.take().unwrap_or(size);
                 let is_file = matches!(typeflag, 0 | b'0' | b'7');
                 if is_file {
                     self.handle_file(name, size, header_offset, header_offset + BLOCK as u64)?;
@@ -669,10 +685,13 @@ fn parse_pax_records(data: &[u8]) -> Vec<(String, String)> {
         else {
             break;
         };
-        if length == 0 || start + length > data.len() {
+        let Some(end) = start.checked_add(length) else {
+            break;
+        };
+        if length == 0 || end > data.len() {
             break;
         }
-        let mut record = &data[index + 1..start + length];
+        let mut record = &data[index + 1..end];
         if record.last() == Some(&b'\n') {
             record = &record[..record.len() - 1];
         }
@@ -682,7 +701,7 @@ fn parse_pax_records(data: &[u8]) -> Vec<(String, String)> {
                 String::from_utf8_lossy(&record[equals + 1..]).into_owned(),
             ));
         }
-        index = start + length;
+        index = end;
     }
     records
 }
