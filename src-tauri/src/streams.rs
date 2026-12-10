@@ -308,10 +308,10 @@ pub fn normalize(addon: &str, stream: Stream) -> StreamOption {
         .or_else(|| url.as_deref().and_then(magnet_hash));
     let playable = magnet
         || info_hash.is_some()
-        || url
-            .as_deref()
-            .map(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .unwrap_or(false);
+        || url.as_deref().is_some_and(|u| {
+            (u.starts_with("http://") || u.starts_with("https://"))
+                && !crate::addons::outbound_url_blocked(u)
+        });
 
     StreamOption {
         addon: addon.to_string(),
@@ -389,6 +389,13 @@ mod tests {
             ..Default::default()
         };
         assert!(!normalize("A", local).playable);
+
+        // Internal literal addresses are not playable even though mpv would fetch them.
+        let internal = Stream {
+            url: Some("http://169.254.169.254/latest/meta-data".into()),
+            ..Default::default()
+        };
+        assert!(!normalize("A", internal).playable);
     }
 
     #[test]

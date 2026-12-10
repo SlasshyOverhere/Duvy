@@ -621,6 +621,13 @@ pub fn validate_media_url(url: &str) -> Result<(), String> {
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
+        // mpv resolves and follows redirects itself, outside the guarded
+        // client, so literal internal addresses are refused here. Loopback
+        // and LAN stay allowed: user-configured servers and local addons
+        // legitimately live there.
+        if crate::addons::outbound_url_blocked(url) {
+            return Err("refusing to play from an internal address".into());
+        }
         return Ok(());
     }
     // The pickers return a bare path; a file URL is decoded to the same thing.

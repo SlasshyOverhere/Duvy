@@ -110,6 +110,8 @@ pub fn base64(bytes: &[u8]) -> String {
 
 /// `data:image/jpeg;base64,...` for the requested time, cached per bucket.
 pub async fn preview(source: &str, seconds: f64) -> Result<String, String> {
+    // The scratch decoder must obey the same source policy as the player.
+    crate::player::validate_media_url(source)?;
     let key = frame_key(source, seconds);
     if let Some(hit) = cached(key) {
         return Ok(hit);

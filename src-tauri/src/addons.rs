@@ -294,12 +294,26 @@ fn unmap(ip: IpAddr) -> IpAddr {
 fn hazardous_ip(ip: IpAddr) -> bool {
     match unmap(ip) {
         IpAddr::V4(v4) => {
-            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+            let o = v4.octets();
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                // CGNAT (100.64.0.0/10, incl. cloud metadata at 100.100.100.200),
+                // IETF special registry, benchmarking and TEST-NET ranges, and
+                // the reserved 240.0.0.0/4 block are never addon destinations.
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && matches!(o[1], 18 | 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
         }
     }
 }
@@ -323,7 +337,20 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
 /// run on the same machine or network.
 pub(crate) fn is_blocked_host(host: &str) -> bool {
     let host = host_key(host);
-    host == "metadata.google.internal" || host.parse::<IpAddr>().is_ok_and(hazardous_ip)
+    host == "metadata.google.internal"
+        || host == "metadata.google.com"
+        || host.parse::<IpAddr>().is_ok_and(hazardous_ip)
+}
+
+/// True when a URL's literal host is a blocked internal address. Names are
+/// not resolved here; this guards values handed to mpv or the webview, which
+/// resolve on their own.
+pub(crate) fn outbound_url_blocked(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|parsed| {
+        parsed
+            .host_str()
+            .is_some_and(|host| is_blocked_host(host))
+    })
 }
 
 /// Loopback and LAN, by literal address or by the names that always mean them.
@@ -357,9 +384,10 @@ pub(crate) fn redirect_allowed(previous: &[Url], next: &Url) -> Result<(), &'sta
     if is_blocked_host(host) {
         return Err("refusing to redirect to an internal address");
     }
-    // Same-host hops stay: a local addon redirecting itself is not a pivot.
-    let same_host = previous.last().and_then(Url::host_str) == Some(host);
-    if is_local_host(host) && !same_host {
+    // Same-origin hops stay (scheme, host and port): a local addon
+    // redirecting itself is not a pivot, but another local port is.
+    let same_origin = previous.last().is_some_and(|url| url.origin() == next.origin());
+    if is_local_host(host) && !same_origin {
         return Err("refusing to redirect onto a local address");
     }
     Ok(())
@@ -391,6 +419,9 @@ pub fn normalize_addon_url(input: &str) -> String {
     url.set_path(&path);
     url.set_query(None);
     url.set_fragment(None);
+    // Credentials in a pasted URL would ride along into storage and errors.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
     url.as_str().trim_end_matches('/').to_string()
 }
 
@@ -574,6 +605,17 @@ mod tests {
             "metadata.google.internal",
             "fe80::1",
             "0.0.0.0",
+            "100.100.100.200",
+            "100.64.0.1",
+            "192.0.0.192",
+            "198.18.0.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "240.0.0.1",
+            "255.255.255.255",
+            "2001:db8::1",
+            "metadata.google.com",
+            "METADATA.GOOGLE.INTERNAL",
         ] {
             assert!(is_blocked_host(host), "{host} should be blocked");
         }
@@ -614,6 +656,13 @@ mod tests {
 
         let downgrade = Url::parse("http://addon.example/stream").expect("url");
         assert!(redirect_allowed(&[origin], &downgrade).is_err());
+
+        // A different local port is a different service, not the same addon.
+        let local_origin = Url::parse("http://127.0.0.1:8096/stream").expect("url");
+        let other_port = Url::parse("http://127.0.0.1:2375/").expect("url");
+        assert!(redirect_allowed(std::slice::from_ref(&local_origin), &other_port).is_err());
+        let same_port = Url::parse("http://127.0.0.1:8096/elsewhere").expect("url");
+        assert!(redirect_allowed(std::slice::from_ref(&local_origin), &same_port).is_ok());
     }
 
     #[test]

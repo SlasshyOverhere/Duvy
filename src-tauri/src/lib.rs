@@ -617,6 +617,7 @@ pub fn http_client() -> reqwest::Client {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .dns_resolver(GuardedResolver)
         .user_agent("Duvy/0.1 (+https://github.com/SlasshyOverhere/Duvy)")
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(8))
@@ -638,6 +639,41 @@ pub(crate) fn addon_client() -> reqwest::Client {
     CLIENT.clone()
 }
 
+/// The resolver's verdict: one internal answer distrusts the whole name,
+/// unless the name itself already means this machine or its network.
+fn resolve_verdict(
+    local_name: bool,
+    addrs: &[std::net::SocketAddr],
+) -> Result<(), &'static str> {
+    if addrs.is_empty() {
+        return Err("that host resolved to nothing");
+    }
+    if !local_name && addrs.iter().any(|addr| crate::addons::is_blocked_ip(addr.ip())) {
+        return Err("refusing to connect to an internal address");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::resolve_verdict;
+    use std::net::SocketAddr;
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().expect("socket addr")
+    }
+
+    #[test]
+    fn one_internal_answer_distrusts_the_whole_name() {
+        let mixed = [addr("93.184.216.34:443"), addr("10.0.0.5:443")];
+        assert!(resolve_verdict(false, &mixed).is_err());
+        assert!(resolve_verdict(false, &[]).is_err());
+        assert!(resolve_verdict(false, &[addr("93.184.216.34:443")]).is_ok());
+        // Local names keep working against their own network.
+        assert!(resolve_verdict(true, &mixed).is_ok());
+    }
+}
+
 struct GuardedResolver;
 
 impl reqwest::dns::Resolve for GuardedResolver {
@@ -656,19 +692,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
             .await
             .map_err(|e| Box::new(e) as BoxError)?
             .map_err(|e| Box::new(e) as BoxError)?;
-            if addrs.is_empty() {
-                return Err(BoxError::from("that host resolved to nothing"));
-            }
-            // One internal answer is enough to distrust the whole name.
-            if !local_name
-                && addrs
-                    .iter()
-                    .any(|addr| crate::addons::is_blocked_ip(addr.ip()))
-            {
-                return Err(BoxError::from(
-                    "refusing to connect to an internal address",
-                ));
-            }
+            resolve_verdict(local_name, &addrs).map_err(BoxError::from)?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }

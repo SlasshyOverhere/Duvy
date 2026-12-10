@@ -62,6 +62,12 @@ fn is_http_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
+/// Artwork is fetched by the webview with no click; internal literal hosts
+/// are dropped before they reach it.
+fn artwork(value: Option<String>) -> Option<String> {
+    value.filter(|url| !crate::addons::outbound_url_blocked(url))
+}
+
 /// Reject targets the addon layer has no business reaching: non-HTTP schemes
 /// and the cloud metadata endpoints. Names are checked again by the guarded
 /// resolver when the connection is made, and every redirect hop is re-checked.
@@ -98,7 +104,7 @@ async fn fetch_json_within(
     let mut response = request
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
@@ -115,7 +121,7 @@ async fn fetch_json_within(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("request failed: {e}"))?
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?
     {
         if body.len() + chunk.len() > MAX_BODY {
             return Err(too_large());
@@ -157,7 +163,7 @@ fn meta_details_from_meta(meta: Meta, source: &str) -> MetaDetails {
         .iter()
         .find(|t| t.kind == "Trailer" || t.kind == "trailer")
         .or_else(|| trailers.first())
-        .map(|t| format!("https://www.youtube.com/watch?v={}", t.source));
+        .and_then(|t| crate::meta::trailer_url(&t.source));
     let cast = cast
         .unwrap_or_default()
         .into_iter()
@@ -182,9 +188,9 @@ fn meta_details_from_meta(meta: Meta, source: &str) -> MetaDetails {
         id: preview.id,
         media_type: preview.media_type,
         name: preview.name,
-        poster: preview.poster,
-        background: preview.background,
-        logo: preview.logo,
+        poster: artwork(preview.poster),
+        background: artwork(preview.background),
+        logo: artwork(preview.logo),
         description: preview.description,
         release_info: preview.release_info,
         year,
@@ -1437,8 +1443,11 @@ pub async fn subtitles(
         while let Some(joined) = set.join_next().await {
             if let Ok((addon, Ok(response))) = joined {
                 for subtitle in response.subtitles {
-                    // mpv plays these directly, so only hand it http(s) targets.
-                    if !is_http_url(&subtitle.url) {
+                    // mpv plays these directly, so only hand it http(s) targets
+                    // that are not internal addresses.
+                    if !is_http_url(&subtitle.url)
+                        || crate::addons::outbound_url_blocked(&subtitle.url)
+                    {
                         continue;
                     }
                     tracks.push(SubtitleTrack {
