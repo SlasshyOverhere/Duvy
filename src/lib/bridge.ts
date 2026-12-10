@@ -82,6 +82,58 @@ function textOrNull(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
+function blockedImageHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "metadata.google.internal" || host === "metadata.google.com" || host === "0.0.0.0") {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    return (
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 192 && b === 0) ||
+      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 240
+    );
+  }
+  return false;
+}
+
+function localImageHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) return true;
+  const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  // Single-label and .local/.lan names are LAN servers by construction.
+  return !host.includes(".") || host.endsWith(".local") || host.endsWith(".lan");
+}
+
+/// Artwork hosts are fetched by the webview with no click: https anywhere,
+/// http only to loopback/LAN literals, internal addresses never.
+function imageOrNull(value: unknown): string | null {
+  const url = textOrNull(value);
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:") return blockedImageHost(parsed.hostname) ? null : url;
+    if (parsed.protocol !== "http:") return null;
+    if (blockedImageHost(parsed.hostname)) return null;
+    return localImageHost(parsed.hostname) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 function num(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
@@ -109,9 +161,9 @@ function readMeta(value: unknown): MetaPreview {
     id: text(meta.id),
     type: text(meta.type),
     name: text(meta.name),
-    poster: textOrNull(meta.poster),
-    background: textOrNull(meta.background),
-    logo: textOrNull(meta.logo),
+    poster: imageOrNull(meta.poster),
+    background: imageOrNull(meta.background),
+    logo: imageOrNull(meta.logo),
     genres: Array.isArray(meta.genres) ? strings(meta.genres) : null,
   });
 }
@@ -141,8 +193,8 @@ function readProgress(value: unknown): ProgressItem {
     metaId: text(item.metaId),
     type: text(item.type),
     name: text(item.name),
-    poster: textOrNull(item.poster),
-    background: textOrNull(item.background),
+    poster: imageOrNull(item.poster),
+    background: imageOrNull(item.background),
     season: numOrNull(item.season),
     episode: numOrNull(item.episode),
     episodeTitle: textOrNull(item.episodeTitle),
@@ -167,8 +219,8 @@ function readWatchedList(value: unknown): WatchedItem[] {
         metaId: text(item.metaId),
         type: text(item.type),
         name: text(item.name),
-        poster: textOrNull(item.poster),
-        background: textOrNull(item.background),
+        poster: imageOrNull(item.poster),
+        background: imageOrNull(item.background),
         season: numOrNull(item.season),
         episode: numOrNull(item.episode),
         watchedAt: num(item.watchedAt),
@@ -185,8 +237,8 @@ function readLibrary(value: unknown): LibraryItem[] {
         id: text(item.id),
         type: text(item.type),
         name: text(item.name),
-        poster: textOrNull(item.poster),
-        background: textOrNull(item.background),
+        poster: imageOrNull(item.poster),
+        background: imageOrNull(item.background),
         addedAt: num(item.addedAt),
         meta: item.meta ? readMeta(item.meta) : null,
       });
@@ -200,9 +252,9 @@ function readDetails(value: unknown): Details {
     id: text(details.id),
     type: text(details.type),
     name: text(details.name),
-    poster: textOrNull(details.poster),
-    background: textOrNull(details.background),
-    logo: textOrNull(details.logo),
+    poster: imageOrNull(details.poster),
+    background: imageOrNull(details.background),
+    logo: imageOrNull(details.logo),
     imdbId: textOrNull(details.imdbId),
     genres: strings(details.genres),
     videos: arr(details.videos).map((entry) => {
@@ -213,7 +265,7 @@ function readDetails(value: unknown): Details {
         season: numOrNull(video.season),
         episode: numOrNull(video.episode),
         number: numOrNull(video.number),
-        thumbnail: textOrNull(video.thumbnail),
+        thumbnail: imageOrNull(video.thumbnail),
       });
     }),
     cast: arr(details.cast).map((entry) => {
@@ -221,7 +273,7 @@ function readDetails(value: unknown): Details {
       return shaped<CastMember>(member, {
         name: text(member.name),
         character: text(member.character),
-        photo: textOrNull(member.photo),
+        photo: imageOrNull(member.photo),
         personId: numOrNull(member.personId),
       });
     }),
@@ -235,7 +287,7 @@ function readDetails(value: unknown): Details {
         return shaped<TrailerLink>(trailer, {
           name: text(trailer.name),
           url: text(trailer.url),
-          thumbnail: textOrNull(trailer.thumbnail),
+          thumbnail: imageOrNull(trailer.thumbnail),
           year: textOrNull(trailer.year),
         });
       })
@@ -246,7 +298,7 @@ function readDetails(value: unknown): Details {
         return shaped<SeasonSummary>(season, {
           number: num(season.number),
           name: text(season.name),
-          poster: textOrNull(season.poster),
+          poster: imageOrNull(season.poster),
           episodes: num(season.episodes),
         });
       })
@@ -256,10 +308,30 @@ function readDetails(value: unknown): Details {
         const network = dict(entry);
         return shaped<Network>(network, {
           name: text(network.name),
-          logo: textOrNull(network.logo),
+          logo: imageOrNull(network.logo),
         });
       })
       .filter((network) => network.name),
+    description: textOrNull(details.description),
+    releaseInfo: textOrNull(details.releaseInfo),
+    year: textOrNull(details.year),
+    rating: textOrNull(details.rating),
+    runtime: textOrNull(details.runtime),
+    status: textOrNull(details.status),
+    trailer: textOrNull(details.trailer),
+    tmdbId: numOrNull(details.tmdbId),
+    source: text(details.source),
+    collectionName: textOrNull(details.collectionName),
+    companies: arr(details.companies)
+      .map((entry) => {
+        const company = dict(entry);
+        return shaped<Network>(company, {
+          name: text(company.name),
+          logo: imageOrNull(company.logo),
+        });
+      })
+      .filter((company) => company.name),
+    collectionItems: readMetas(details.collectionItems),
     certification: textOrNull(details.certification),
     originCountry: strings(details.originCountry),
     originalLanguage: textOrNull(details.originalLanguage),
@@ -271,7 +343,7 @@ function readPerson(value: unknown): PersonDetails {
   return shaped<PersonDetails>(person, {
     id: num(person.id),
     name: text(person.name),
-    photo: textOrNull(person.photo),
+    photo: imageOrNull(person.photo),
     department: textOrNull(person.department),
     birthday: textOrNull(person.birthday),
     deathday: textOrNull(person.deathday),
@@ -388,11 +460,19 @@ export async function openExternal(url: string): Promise<void> {
 export function toCommandError(command: string, reason: unknown): Error {
   if (reason instanceof Error) {
     const known = reason as Error & { command?: string };
-    known.command ??= command;
+    known.command = command;
     return known;
   }
+  const fromObject =
+    reason && typeof reason === "object" && "message" in reason
+      ? (reason as { message?: unknown }).message
+      : null;
   const message =
-    typeof reason === "string" && reason.trim() ? reason : `Command ${command} failed`;
+    typeof reason === "string" && reason.trim()
+      ? reason
+      : typeof fromObject === "string" && fromObject.trim()
+        ? fromObject
+        : `Command ${command} failed`;
   const error = new Error(message) as Error & { command?: string; cause?: unknown };
   error.name = "CommandError";
   error.command = command;
@@ -404,8 +484,17 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   try {
     if (PREVIEW && !isTauri()) {
       // Loaded at runtime only: the desktop app never imports these fixtures.
+      // Preview results pass the same readers as real ones, cloned so store
+      // state never aliases the mock internals.
       const { mock } = await import("./mock");
-      return mock(command, args) as Promise<T>;
+      const result = await mock(command, args);
+      let cloned: unknown = result;
+      try {
+        cloned = result === undefined ? result : structuredClone(result);
+      } catch {
+        cloned = result;
+      }
+      return readPayload(command, cloned) as T;
     }
     const raw = await invoke<unknown>(command, args);
     return readPayload(command, raw) as T;
