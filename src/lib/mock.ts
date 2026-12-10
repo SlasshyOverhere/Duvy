@@ -373,7 +373,17 @@ function streamsFor(id: string): StreamOption[] {
   ];
 }
 
-let player: { start: number; offset: number; paused: boolean; duration: number; title: string; session?: PlayerSnapshot["session"] } | null = null;
+let player: {
+  start: number;
+  offset: number;
+  paused: boolean;
+  duration: number;
+  title: string;
+  volume: number;
+  speed: number;
+  muted: boolean;
+  session?: PlayerSnapshot["session"];
+} | null = null;
 
 function snapshot(): PlayerSnapshot | null {
   if (!player) return null;
@@ -387,9 +397,9 @@ function snapshot(): PlayerSnapshot | null {
     buffered: 0,
     buffering: false,
     title: player.title,
-    volume: 100,
-    muted: false,
-    speed: 1,
+    volume: player.volume,
+    muted: player.muted,
+    speed: player.speed,
     ended: elapsed >= player.duration,
     cutShort: false,
     error: null,
@@ -583,25 +593,65 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
     case "similar":
       return [];
     case "watched_list": {
-      const seen = new Set<string>();
-      return progress
-        .filter((entry) => entry.duration > 0 && entry.position >= entry.duration * 0.9)
-        .filter((entry) => {
-          if (seen.has(entry.metaId)) return false;
-          seen.add(entry.metaId);
-          return true;
-        })
-        .map((entry) => ({
-          key: entry.key,
-          metaId: entry.metaId,
-          type: entry.type,
-          name: entry.name,
-          poster: entry.poster ?? null,
-          background: entry.background ?? null,
-          season: entry.season ?? null,
-          episode: entry.episode ?? null,
-          watchedAt: entry.updatedAt,
-        }));
+      // Marks and finished progress both count, newest per title wins: the
+      // mock must not hide titles the user only marked.
+      const byTitle = new Map<string, ReturnType<typeof Object.assign> & Record<string, unknown>>();
+      const offer = (row: Record<string, unknown>, metaId: string) => {
+        const current = byTitle.get(metaId) as { watchedAt?: number } | undefined;
+        if (!current || Number(row.watchedAt) > (current.watchedAt ?? 0)) {
+          byTitle.set(metaId, row as never);
+        }
+      };
+      for (const [key, mark] of marks) {
+        const row = progress.find((entry) => entry.key === key);
+        offer(
+          row
+            ? {
+                key,
+                metaId: mark.metaId,
+                type: row.type,
+                name: row.name,
+                poster: row.poster ?? null,
+                background: row.background ?? null,
+                season: row.season ?? null,
+                episode: row.episode ?? null,
+                watchedAt: mark.at,
+              }
+            : {
+                key,
+                metaId: mark.metaId,
+                type: key.split(":").length >= 3 ? "series" : "movie",
+                name: mark.metaId,
+                poster: null,
+                background: null,
+                season: null,
+                episode: null,
+                watchedAt: mark.at,
+              },
+          mark.metaId,
+        );
+      }
+      for (const entry of progress.filter(
+        (row) => row.duration > 0 && row.position >= row.duration * 0.9,
+      )) {
+        offer(
+          {
+            key: entry.key,
+            metaId: entry.metaId,
+            type: entry.type,
+            name: entry.name,
+            poster: entry.poster ?? null,
+            background: entry.background ?? null,
+            season: entry.season ?? null,
+            episode: entry.episode ?? null,
+            watchedAt: entry.updatedAt,
+          },
+          entry.metaId,
+        );
+      }
+      return [...byTitle.values()].sort(
+        (a, b) => Number(b.watchedAt ?? 0) - Number(a.watchedAt ?? 0),
+      );
     }
 
     case "player_open": {
@@ -612,6 +662,9 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
         paused: false,
         duration: request.session?.type === "series" ? 3120 : 6300,
         title: request.title,
+        volume: 100,
+        speed: 1,
+        muted: false,
         session: request.session,
       };
       return snapshot();
@@ -636,6 +689,20 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
         player.offset = Math.max(0, position + value);
         player.start = Date.now();
       }
+      if (action === "pause" && typeof value === "boolean") {
+        player.offset = snapshot()?.position ?? player.offset;
+        player.start = Date.now();
+        player.paused = value;
+      }
+      if (action === "volume" && typeof value === "number") {
+        player.volume = Math.min(200, Math.max(0, value));
+      }
+      if (action === "mute" && typeof value === "boolean") {
+        player.muted = value;
+      }
+      if (action === "speed" && typeof value === "number") {
+        player.speed = value;
+      }
       if (action === "stop") player = null;
       // The bridge declares this command as a plain acknowledgement.
       return null;
@@ -647,6 +714,24 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
       return null;
     // The preview lives in a browser tab, so the window is already the tab.
     case "window_fullscreen":
+      return null;
+
+    // Signed-out shapes so the preview shows the same empty states as the
+    // desktop app instead of throwing.
+    case "nuvio_status":
+      return { signedIn: false, email: "", profile: 1, lastSync: 0, baseUrl: "" };
+    case "stremio_status":
+      return { signedIn: false, email: "", lastSync: 0 };
+    case "status":
+      return { connected: false, username: "", lastSync: 0, userCode: "", verificationUrl: "" };
+    case "providers":
+      return [
+        { id: "realdebrid", name: "Real-Debrid", connected: false },
+        { id: "alldebrid", name: "AllDebrid", connected: false },
+        { id: "premiumize", name: "Premiumize", connected: false },
+        { id: "torbox", name: "TorBox", connected: false },
+      ];
+    case "update_cached":
       return null;
 
     default:
