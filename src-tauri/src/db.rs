@@ -600,9 +600,18 @@ pub fn save_playback(conn: &Connection, p: &ProgressItem, watched: bool) -> rusq
 }
 
 fn write_progress(conn: &Connection, p: &ProgressItem) -> rusqlite::Result<()> {
-    // Container metadata can report a duration shorter than the playhead.
-    let position = if p.duration > 0.0 {
-        p.position.clamp(0.0, p.duration)
+    // NaN would bind as NULL against NOT NULL columns; negative values are
+    // meaningless. Normalize before anything reads these numbers.
+    let duration = if p.duration.is_finite() && p.duration > 0.0 {
+        p.duration
+    } else {
+        0.0
+    };
+    let position = if !p.position.is_finite() || p.position <= 0.0 {
+        0.0
+    } else if duration > 0.0 {
+        // Container metadata can report a duration shorter than the playhead.
+        p.position.min(duration)
     } else {
         p.position
     };
@@ -627,14 +636,14 @@ fn write_progress(conn: &Connection, p: &ProgressItem) -> rusqlite::Result<()> {
             p.episode,
             p.episode_title,
             position,
-            p.duration,
+            duration,
             updated_at
         ],
     )?;
     // A position short of the end means the title is being watched again, so a
     // finished mark from an earlier run no longer applies. A tombstone keeps
     // that decision through a later sync.
-    if p.duration > 0.0 && position < p.duration * FINISHED_AT {
+    if duration > 0.0 && position < duration * FINISHED_AT {
         unwatch(conn, &p.key, &p.meta_id)?;
     }
     Ok(())
