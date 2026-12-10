@@ -6,6 +6,7 @@ import type {
   RefObject,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, isBrowserPreview, isTauri } from "../lib/bridge";
 import {
@@ -16,6 +17,7 @@ import {
   rememberedPack,
   rememberedSource,
   rememberedSubtitle,
+  type SubtitleMemory,
   useApp,
   usePlayer,
 } from "../lib/store";
@@ -399,9 +401,10 @@ const SeekTrack = memo(function SeekTrack({
   // One still per five seconds of the bar, and only once the pointer rests.
   useEffect(() => {
     if (dragging.current || !hover) return;
-    const bucket = Math.round(hover.time / 5) * 5;
-    if (bucket < 5 || bucket === frameBucket.current) return;
+    const bucket = Math.min(Math.round(hover.time / 5) * 5, duration);
     const cached = frameCache.current.get(bucket);
+    if (bucket < 5 || duration - bucket < 5) return;
+    if (!cached && bucket === frameBucket.current) return;
     if (cached) {
       frameBucket.current = bucket;
       setFrame({ time: bucket, src: cached });
@@ -487,12 +490,14 @@ const SeekTrack = memo(function SeekTrack({
       onKeyDown={(event) => {
         if (event.key === "Home" || event.key === "End") {
           event.preventDefault();
+          onBump();
           onSeek(event.key === "Home" ? 0 : duration);
           return;
         }
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
-        onSeekRel((event.key === "ArrowLeft" ? -1 : 1) * step);
+        onBump();
+        onSeekRel((event.key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 60 : step));
       }}
     >
       <span className="pv-trackrail" />
@@ -1103,6 +1108,7 @@ export function PlayerView() {
   const [videoMode, setVideoMode] = useState<VideoMode>(readVideoMode);
   const [selectedLang, setSelectedLang] = useState<string | null>(null);
   const [loadedSub, setLoadedSub] = useState<LoadedSub | null>(null);
+  const [sourceGen, setSourceGen] = useState(0);
   const subSeq = useRef(0);
   const wasExternalSub = useRef(false);
   const manualSub = useRef<string | null>(null);
@@ -1557,7 +1563,28 @@ export function PlayerView() {
   useEffect(() => {
     const onChange = () => setFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener("fullscreenchange", onChange);
-    return () => document.removeEventListener("fullscreenchange", onChange);
+    // In the desktop app an OS-level exit fires no DOM event: re-sync from
+    // the window itself so the icon and drag affordance stay truthful.
+    let remove: (() => void)[] = [];
+    if (isTauri()) {
+      const win = getCurrentWindow();
+      const sync = () =>
+        void win
+          .isFullscreen()
+          .then((value) => setFullscreen(value))
+          .catch(() => undefined);
+      sync();
+      window.addEventListener("focus", sync);
+      window.addEventListener("resize", sync);
+      remove = [
+        () => window.removeEventListener("focus", sync),
+        () => window.removeEventListener("resize", sync),
+      ];
+    }
+    return () => {
+      document.removeEventListener("fullscreenchange", onChange);
+      remove.forEach((off) => off());
+    };
   }, [setFullscreen]);
 
   const stop = useCallback(() => {
@@ -1661,7 +1688,16 @@ export function PlayerView() {
       if (hudOutTimer.current) window.clearTimeout(hudOutTimer.current);
       if (volOsdTimer.current) window.clearTimeout(volOsdTimer.current);
       if (scrubTimer.current) window.clearTimeout(scrubTimer.current);
-      if (volFrame.current) window.cancelAnimationFrame(volFrame.current);
+      if (volFrame.current) {
+        window.cancelAnimationFrame(volFrame.current);
+        // The last level change inside one frame must not vanish with the
+        // cancelled frame: persist it synchronously on the way out.
+        try {
+          window.localStorage.setItem(VOLUME_KEY, String(volRef.current));
+        } catch {
+          // Storage can be blocked; the session still applied what it got.
+        }
+      }
     },
     [],
   );
@@ -1679,9 +1715,15 @@ export function PlayerView() {
 
   const changeVolume = useCallback(
     (delta: number) => {
+      // Keyboard and wheel volume is an unmute too, like the slider drag:
+      // raising a muted level must become audible, not look dead.
+      if (muted) {
+        setPending((current) => ({ ...current, muted: false }));
+        send("mute", false);
+      }
       setVolume(volRef.current + delta);
     },
-    [setVolume],
+    [muted, send, setVolume],
   );
 
   // Dragging the slider is an unmute: a muted track must not swallow the level.
@@ -1901,6 +1943,8 @@ export function PlayerView() {
     async (stream: StreamOption) => {
       const session = sessionRef.current;
       if (!session) return;
+      const priorLoaded = loadedSub;
+      const priorLang = selectedLang;
       setSourceBusy(true);
       try {
         const url = await resolveStream(stream);
@@ -1921,13 +1965,45 @@ export function PlayerView() {
         frameBucket.current = 0;
         pushPlaybackPrefs();
         setSurface(null);
+        setSourceGen((value) => value + 1);
+        // Re-apply the subtitle choice to the new file: an addon track is
+        // re-added, an off choice stays off, and an embedded pick waits for
+        // the new file's track list (matched by lang, not the stale id).
+        const saved = rememberedSubtitle(session.key);
+        if (priorLoaded?.url) {
+          const prior = priorLoaded;
+          void queueSub(() =>
+            api.player.subtitle(prior.url, prior.label ?? prior.lang),
+          )
+            .then(() => {
+              if (!alive.current) return;
+              setLoadedSub(prior);
+              setSelectedLang(priorLang);
+            })
+            .catch(() => undefined);
+        } else if (saved?.off) {
+          setSelectedLang(OFF);
+          void queueSub(() => send("sub", null));
+        } else if (saved && saved.trackId != null && !saved.url) {
+          pendingRestore.current = { key: session.key, saved };
+        }
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e), "error");
       } finally {
         setSourceBusy(false);
       }
     },
-    [local?.title, notify, playRequest, pushPlaybackPrefs, resolveStream],
+    [
+      loadedSub,
+      local?.title,
+      notify,
+      playRequest,
+      pushPlaybackPrefs,
+      queueSub,
+      resolveStream,
+      selectedLang,
+      send,
+    ],
   );
 
   // A source that dies is re-resolved from its addon and reopened at the same
@@ -1942,12 +2018,18 @@ export function PlayerView() {
     try {
       const url = await resolveStream(source);
       if (!alive.current) return false;
-      return await playRequest({
+      const ok = await playRequest({
         url,
         title: local?.title || session.name,
         startAt: posRef.current,
         session,
       });
+      if (ok) {
+        // The dead player's addon track is gone with it.
+        setLoadedSub(null);
+        setSourceGen((value) => value + 1);
+      }
+      return ok;
     } catch {
       return false;
     }
@@ -2070,6 +2152,12 @@ export function PlayerView() {
     setBadArt([]);
     setSurface(null);
     setLoadedSub(null);
+    setScrub(null);
+    if (scrubTimer.current) window.clearTimeout(scrubTimer.current);
+    setPending({});
+    setCtxMenu(null);
+    setHud(null);
+    setVolOsd(false);
     frameCache.current.clear();
     frameBucket.current = 0;
   }, [session?.key]);
@@ -2095,7 +2183,7 @@ export function PlayerView() {
       );
       return;
     }
-    if (!loadedSub) return;
+    if (!loadedSub || !activeSub?.external) return;
     subTold.current = key;
     notify("Subtitles loaded", "success", `Subtitles from ${loadedSub.addon ?? "addons"} loaded`);
   }, [session?.key, firstFrame, activeSub, loadedSub, notify]);
@@ -2222,6 +2310,27 @@ export function PlayerView() {
 
   // A session comes back with the subtitle it was left on, once per open.
   const subRestored = useRef<string | null>(null);
+  const pendingRestore = useRef<{ key: string; saved: SubtitleMemory } | null>(null);
+
+  // After a source switch the new file's tracks arrive over a few ticks:
+  // apply the remembered embedded pick once a matching track exists (by id,
+  // else by language), never by blindly re-sending the old file's id.
+  useEffect(() => {
+    const pending = pendingRestore.current;
+    const key = session?.key;
+    if (!pending || !key || pending.key !== key) return;
+    const saved = pending.saved;
+    const track =
+      subTracks.find((candidate) => !candidate.external && candidate.id === saved.trackId) ??
+      subTracks.find(
+        (candidate) => !candidate.external && langLabel(candidate.lang) === saved.lang,
+      );
+    if (!track) return;
+    pendingRestore.current = null;
+    setLoadedSub(null);
+    setSelectedLang(langLabel(track.lang, track.label));
+    void queueSub(() => send("sub", track.id));
+  }, [session?.key, subTracks, queueSub, send]);
   const playerReady = Boolean(local);
   useEffect(() => {
     const key = session?.key;
@@ -2245,9 +2354,10 @@ export function PlayerView() {
     if (!saved.url) return;
     const url = saved.url;
     setLoadedSub({ lang: saved.lang, label: saved.label, url, addon: saved.addon });
-    void queueSub(() => api.player.subtitle(url, saved.label ?? saved.lang)).catch(
-      () => undefined,
-    );
+    void queueSub(() => api.player.subtitle(url, saved.label ?? saved.lang)).catch(() => {
+      // A failed restore must not keep claiming the track is loaded.
+      setLoadedSub(null);
+    });
   }, [session?.key, playerReady, queueSub, send]);
 
   // The addon hunt runs beside the stream, so the track it found is handed over
@@ -2277,8 +2387,10 @@ export function PlayerView() {
     autoSub.current = key;
     const seq = subSeq.current;
     const handOver = async (attempt: number): Promise<void> => {
-      // A manual pick during a retry always wins.
+      // A manual pick during a retry always wins, and a session that moved
+      // on during the backoff must never receive the old episode's track.
       if (manualSub.current === key || rememberedSubtitle(key)) return;
+      if (sessionRef.current?.key !== key || seq !== subSeq.current) return;
       try {
         await queueSub(() => api.player.subtitle(track.url, track.label ?? track.lang));
       } catch (error) {
@@ -2363,6 +2475,8 @@ export function PlayerView() {
       if (locked && key !== "Escape") return;
       // A panel owns the keyboard; Escape still closes it.
       if (surface && key !== "Escape") return;
+      // An open context menu owns its keys (Escape/Tab/arrows) too.
+      if (ctxMenu) return;
       // Holding a seek or volume key keeps stepping; every other key acts once.
       const seeks = /^(Arrow(Left|Right|Up|Down)|j|J|l|L)$/.test(key);
       if (event.repeat && !seeks) return;
@@ -2454,6 +2568,7 @@ export function PlayerView() {
     busy,
     changeSpeed,
     changeVolume,
+    ctxMenu,
     cycleAudio,
     cycleSub,
     dismissNext,
@@ -2484,11 +2599,12 @@ export function PlayerView() {
       if (at - wheelAt.current < 60) return;
       wheelAt.current = at;
       event.preventDefault();
+      bump();
       changeVolume(event.deltaY < 0 ? 5 : -5);
     };
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => window.removeEventListener("wheel", onWheel);
-  }, [changeVolume, locked, playing, surface]);
+  }, [bump, changeVolume, locked, playing, surface]);
 
   const loadSubtitleFile = useCallback(async () => {
     if (!isTauri()) {
@@ -3307,7 +3423,7 @@ export function PlayerView() {
               percent={percent}
               bufferedPercent={bufferedPercent}
               step={step}
-              resetKey={session?.key}
+              resetKey={`${session?.key}:${sourceGen}`}
               dragging={dragging}
               frameCache={frameCache}
               frameBucket={frameBucket}

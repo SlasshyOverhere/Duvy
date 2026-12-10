@@ -72,7 +72,7 @@ export function findSkip(
     at != null && at > after + 2 && at < duration - 1 ? at : null;
   // IntroDB only files post-credits for movies, so on TV the only hint that a
   // scene follows the credits is runtime left after them.
-  const marked = later(postCreditsStart, outroStart);
+  const marked = later(postCreditsStart, Math.max(outroStart, outroEnd ?? outroStart));
   const creditsEnd = later(outroEnd, outroStart);
   const scene =
     marked ??

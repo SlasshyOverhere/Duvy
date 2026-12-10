@@ -407,7 +407,7 @@ export function rememberSource(key: string | null | undefined, stream: StreamOpt
 }
 
 /** The subtitle a session used last time, so the same track comes back. */
-interface SubtitleMemory {
+export interface SubtitleMemory {
   lang: string;
   trackId?: number;
   url?: string;

@@ -40,7 +40,8 @@
 
 /* ---- top strip ---------------------------------------------------------- */
 
-.pv:not(.pv--awake) .pv-timeline {
+.pv:not(.pv--awake) .pv-timeline,
+.pv:not(.pv--awake) .pv-top {
   opacity: 0;
   transform: translateY(10px);
   /* Hidden chrome leaves the tab order too, not just the eye. */

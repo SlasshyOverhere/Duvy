@@ -1766,7 +1766,6 @@ button.pill:hover {
   background: #ffffff;
   color: #050505;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
-  transform: translateY(-1px);
 }
 
 .hero-actions .btn.btn-primary:active:not(:disabled) {
