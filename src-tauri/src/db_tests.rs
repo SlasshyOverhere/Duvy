@@ -1101,7 +1101,12 @@ fn settings_with_a_missing_credential_can_be_saved_again() {
     assert!(Settings::try_load(&conn).is_ok(), "settings read back after saving");
 
     // A credential that exists but does not decode is still protected.
-    crate::secret::store("app", "not json").expect("seal garbage");
+    let count = crate::secret::store_chunked("app", "not json").expect("seal garbage");
+    conn.execute(
+        "UPDATE settings SET value = ?1 WHERE key = 'app'",
+        rusqlite::params![crate::secret::marker_for(count)],
+    )
+    .expect("point row at garbage");
     assert!(
         Settings::default().save(&conn).is_err(),
         "defaults must not overwrite a row that could not be read"
