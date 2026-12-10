@@ -149,7 +149,7 @@ pub async fn set_key(
         return store_keys(state.inner(), &keys);
     }
 
-    let http = state.http.clone();
+    let http = crate::credential_client();
     verify_key(&http, id, &key).await?;
     // Read after the network call, with no await before the store: a snapshot
     // taken earlier would silently drop keys saved in the meantime. A read
@@ -175,7 +175,7 @@ pub async fn resolve(url: String, state: State<'_, AppState>) -> Result<String, 
         if targets.is_empty() {
             return Ok(source);
         }
-        let http = state.http.clone();
+        let http = crate::credential_client();
         let mut last = String::new();
         for (id, key) in &targets {
             match unrestrict(&http, id, key, &source).await {
@@ -193,7 +193,7 @@ pub async fn resolve(url: String, state: State<'_, AppState>) -> Result<String, 
     if accounts.is_empty() {
         return Err("No debrid account is connected. Add a key on the Debrid screen.".into());
     }
-    let http = state.http.clone();
+    let http = crate::credential_client();
 
     let magnet = to_magnet(&source);
     if !is_magnet(&magnet) {

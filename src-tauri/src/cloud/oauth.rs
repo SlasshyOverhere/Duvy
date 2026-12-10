@@ -529,7 +529,7 @@ async fn finish_flow(state: &AppState, flow: PendingFlow) -> Result<CloudDriveSt
                 return Err("Google did not return an authorization code.".into());
             }
             let tokens = exchange_code(
-                &state.http,
+                &crate::credential_client(),
                 &client_id,
                 &client_secret,
                 &redirect_uri,

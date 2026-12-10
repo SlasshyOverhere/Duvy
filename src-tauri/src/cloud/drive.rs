@@ -374,7 +374,7 @@ async fn refresh(state: &AppState, epoch: u64) -> Result<String, String> {
     if !client_secret.is_empty() {
         form.push(("client_secret", client_secret.as_str()));
     }
-    let response = state.http.post(TOKEN_URL).form(&form).send().await
+    let response = crate::credential_client().post(TOKEN_URL).form(&form).send().await
         .map_err(|error| format!("Google Drive token refresh failed: {error}"))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
