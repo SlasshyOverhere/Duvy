@@ -13,22 +13,6 @@ import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./
 import { rememberedLogo } from "./art";
 import { errorMessage, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
-import {
-  action as watchAction,
-  createWatch,
-  sample as watchSample,
-  type Sample,
-} from "./playback-watch";
-
-/** `a` is an episode that comes before `b` in the same show. */
-function wentBackwards(
-  a: { season?: number | null; episode?: number | null },
-  b: { season?: number | null; episode?: number | null },
-): boolean {
-  if (a.season == null || b.season == null || a.episode == null || b.episode == null) return false;
-  if (a.season !== b.season) return a.season < b.season;
-  return a.episode < b.episode;
-}
 import type {
   AddonInfo,
   AppInfo,
@@ -139,10 +123,9 @@ interface Store {
   resumeEntry: (entry: ProgressItem) => Promise<void>;
   buildSession: (details: Details, video: Video | null) => PlaybackSession;
   resolveStream: (stream: StreamOption) => Promise<string>;
-  /** Resolves a Google Drive picker row; null when the row is not one. */
-  resolveCloudStream: (
+  resolveStreamFull: (
     stream: StreamOption,
-  ) => Promise<{ url: string; startAt: number; cloudId: number } | null>;
+  ) => Promise<{ url: string; startAt?: number; cloudId?: number }>;
   /** The source behind what is playing now; the next episode prefers its pack. */
   playingSource: StreamOption | null;
   /** The exact link mpv opened, after debrid or the local engine resolved it. */
@@ -205,7 +188,16 @@ function validRoute(value: unknown): value is Route {
   const route = value as Route;
   if (!ROUTE_NAMES.has(route.name)) return false;
   if (route.name === "person") return Number.isFinite(route.id) && route.id > 0;
-  return route.name !== "details" || (Boolean(route.id) && Boolean(route.type));
+  if (route.name === "details")
+    return (
+      typeof route.id === "string" &&
+      route.id.length > 0 &&
+      (route.type === "movie" || route.type === "series")
+    );
+  if (route.name === "search") return route.query == null || typeof route.query === "string";
+  if (route.name === "settings" || route.name === "cloud")
+    return route.section == null || typeof route.section === "string";
+  return true;
 }
 
 /** The same screen with the same params: a second visit is not a new stop. */
@@ -225,28 +217,6 @@ const FINISHED_SHARE = 0.9;
 
 /** Info hashes arrive as 40 hex or 32 base32 chars; anything else never becomes a magnet. */
 const INFO_HASH = /^(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})$/;
-
-/** Controls the watchdog checks for effect; style pushes are not actions. */
-const WATCHED_CONTROLS = new Set(["pause", "seek", "speed", "volume"]);
-
-/** A snapshot in the shape the playback rules read. */
-function toSample(snap: PlayerSnapshot): Sample {
-  return {
-    at: Date.now(),
-    position: snap.position,
-    duration: snap.duration,
-    buffered: snap.buffered ?? 0,
-    playing: snap.playing,
-    paused: snap.paused,
-    ended: snap.ended,
-    // Missing track lists are unknown, not empty: only a real zero is a bug.
-    audio: snap.audioTracks?.length ?? -1,
-    subs: snap.subTracks?.length ?? -1,
-    speed: snap.speed,
-    volume: snap.volume,
-  };
-}
-
 
 /** A finished title restarts instead of resuming its last few seconds. */
 function resumePosition(position: number, duration: number): number {
@@ -363,13 +333,29 @@ export function rememberedSource(key: string | null | undefined): SourceMemory |
   const found = readSourceMemory()[key];
   // Stored rows outlive the build that wrote them: only the shapes the play
   // path reads are trusted.
-  return found &&
-    typeof found.addon === "string" &&
-    typeof found.quality === "string" &&
-    (found.infoHash == null || typeof found.infoHash === "string") &&
-    (found.url == null || typeof found.url === "string")
-    ? found
-    : null;
+  if (
+    !found ||
+    typeof found.addon !== "string" ||
+    typeof found.quality !== "string" ||
+    (found.infoHash != null && typeof found.infoHash !== "string") ||
+    (found.url != null && typeof found.url !== "string")
+  ) {
+    return null;
+  }
+  // The play path reads these fields without re-validating: coerce them here.
+  return {
+    ...found,
+    playable: found.playable === true,
+    fileIdx: Number.isInteger(found.fileIdx) ? found.fileIdx : undefined,
+    languages: Array.isArray(found.languages)
+      ? found.languages.filter((lang): lang is string => typeof lang === "string")
+      : [],
+    badges: Array.isArray(found.badges)
+      ? found.badges.filter((badge): badge is string => typeof badge === "string")
+      : [],
+    score:
+      typeof found.score === "number" && Number.isFinite(found.score) ? found.score : 0,
+  };
 }
 
 /** The pack this season played from last time, whatever episode that was. */
@@ -506,6 +492,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // say what it is waiting for instead of dying silently.
   const pending = useRef<{ id: string; name: string } | null>(null);
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  // Bumped by every settings write, so a boot snapshot that lands late can
+  // never overwrite a save the user already made.
+  const settingsGen = useRef(0);
   const toggling = useRef(new Set<string>());
   const progressFails = useRef(0);
   // Only the newest read may land: refreshes fire from marks, both player
@@ -524,14 +513,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       (error) => notify(errorMessage(error, "Could not change fullscreen."), "error"),
     );
   }
-  // Watchdog for an open that never paints, which is otherwise invisible.
-  const openStartedAt = useRef(0);
-  const openedAt = useRef(0);
-  const firstFrame = useRef(false);
   const stopRequested = useRef(false);
-  const frameTimer = useRef<number | null>(null);
-  // The playback watchdog: rules over the snapshot stream, one set per open.
-  const watch = useRef(createWatch(0));
   const playerRef = useRef<PlayerSnapshot | null>(null);
   const lastTick = useRef<{
     key: string;
@@ -552,7 +534,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     (text: string, tone: ToastTone = "info", detail?: string) => {
       // Every failure the user is told about is also a failure we could fix.
       const id = toastId.current++;
-      setToasts((current) => [...current.slice(-4), { id, text, tone, detail }]);
+      setToasts((current) => {
+        // Evicted toasts lose their timers too, not just their slot.
+        for (const dropped of current.slice(0, Math.max(0, current.length - 4))) {
+          const timer = toastTimers.current.get(dropped.id);
+          if (timer !== undefined) {
+            window.clearTimeout(timer);
+            toastTimers.current.delete(dropped.id);
+          }
+        }
+        return [...current.slice(-4), { id, text, tone, detail }];
+      });
       toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), 4200));
     },
     [dismissToast],
@@ -576,8 +568,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setFullscreen = useCallback((on: boolean) => {
-    fullscreenController.current?.sync(on);
-    setFullscreenRaw(on);
+    const controller = fullscreenController.current;
+    // sync() notifies onChange, which sets the raw state exactly once.
+    if (controller) controller.sync(on);
+    else setFullscreenRaw(on);
   }, []);
 
   const requestFullscreen = useCallback((on: boolean) => {
@@ -585,12 +579,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return controller ? controller.request(on) : Promise.resolve(false);
   }, []);
 
-  // A pending dismiss must not outlive the provider (or fire into a new toast).
+  // A pending dismiss must not outlive the provider (or fire into a new toast),
+  // and neither must a confirm nobody is left to answer.
   useEffect(() => {
     const timers = toastTimers.current;
     return () => {
       timers.forEach((timer) => window.clearTimeout(timer));
       timers.clear();
+      confirmResolver.current?.(false);
+      confirmResolver.current = null;
     };
   }, []);
 
@@ -599,14 +596,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (fullscreen) document.documentElement.dataset.fullscreen = "on";
     else delete document.documentElement.dataset.fullscreen;
   }, [fullscreen]);
-
-  const clearFrameWatchdog = useCallback(() => {
-    if (frameTimer.current !== null) window.clearTimeout(frameTimer.current);
-    frameTimer.current = null;
-  }, []);
-
-  // A provider swap (or a quit) must not leave the watchdog armed.
-  useEffect(() => clearFrameWatchdog, [clearFrameWatchdog]);
 
   const navigate = useCallback((next: Route, options?: { replace?: boolean }) => {
     const current = routeRef.current;
@@ -651,9 +640,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         (target.name === "details" && base.id === target.id && base.type === target.type));
     if (sameScreen && depth.current > 0) {
       // The entry underneath is already the right screen: pop to it. Show it
-      // now, so no screen navigates a second time while the pop lands.
+      // now, so no screen navigates a second time while the pop lands. The
+      // popstate handler owns the depth bookkeeping from here.
       routeRef.current = target;
-      depth.current -= 1;
       setRoute(target);
       window.history.back();
       return;
@@ -667,6 +656,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (depth.current > 0) window.history.back();
     else {
       routeRef.current = { name: "home" };
+      window.history.replaceState({ route: { name: "home" }, depth: 0 }, "");
       setRoute({ name: "home" });
     }
   }, []);
@@ -737,31 +727,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let alive = true;
+    const bootGen = settingsGen.current;
     (async () => {
       try {
         // One failing slice (a broken addon store, a locked progress file) must
         // not cost the whole app: apply what loaded, then say what did not.
-        const [
-          info,
-          loadedSettings,
-          loadedAddons,
-          loadedLibrary,
-          loadedProgress,
-          loadedWatched,
-          loadedKeys,
-        ] = await Promise.allSettled([
-          api.appInfo(),
-          api.settings.get(),
+        // The rest fires now but settles behind the first paint.
+        const restPromise = Promise.allSettled([
           api.addons.list(),
           api.library.list(),
           api.progress.list(),
           api.watched.list(),
           api.watched.keys(),
         ]);
+        const [info, loadedSettings] = await Promise.allSettled([
+          api.appInfo(),
+          api.settings.get(),
+        ]);
         if (!alive) return;
         if (info.status === "rejected") throw info.reason;
         setAppInfo(info.value);
-        if (loadedSettings.status === "fulfilled") setSettings(loadedSettings.value);
+        if (loadedSettings.status === "fulfilled" && settingsGen.current === bootGen)
+          setSettings(loadedSettings.value);
+        // First paint no longer waits on the slowest of seven reads.
+        if (alive) setBooting(false);
+        const [loadedAddons, loadedLibrary, loadedProgress, loadedWatched, loadedKeys] =
+          await restPromise;
+        if (!alive) return;
         if (loadedAddons.status === "fulfilled") setAddons(loadedAddons.value);
         if (loadedLibrary.status === "fulfilled") setLibrary(loadedLibrary.value);
         if (loadedProgress.status === "fulfilled") setProgress(loadedProgress.value);
@@ -888,9 +880,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       else unlisteners.push(stop);
     };
     const attach = async () => {
-      try {
-        keep(
-          await listen<PlayerSnapshot>("player:tick", (event) => {
+      const attachOne = async (register: () => Promise<() => void>) => {
+        try {
+          keep(await register());
+        } catch {
+          // A failed listener must not strand the ones that attached.
+        }
+      };
+      await attachOne(() =>
+        listen<PlayerSnapshot>("player:tick", (event) => {
             if (!event.payload) return;
             const generation = event.payload.generation ?? 0;
             // A dead player's last tick can land after the next one is stored.
@@ -898,10 +896,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             playerGen.current = Math.max(playerGen.current, generation);
             setPlayer(event.payload);
             const snap = event.payload;
-            if (!firstFrame.current && (snap.started === true || snap.position > 0)) {
-              firstFrame.current = true;
-              clearFrameWatchdog();
-            }
+
             playerRef.current = snap;
             if (snap.session?.key) {
               lastTick.current = {
@@ -912,43 +907,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 kind: snap.session.type,
               };
             }
-            // Frozen playhead, dead controls, silent tracks: all state, no error.
-            watchSample(watch.current, toSample(snap));
           }),
         );
-        keep(
-          await listen<number>("player:closed", (event) => {
+      await attachOne(() =>
+        listen<number>("player:closed", (event) => {
             const generation = event.payload ?? 0;
             // Stopping takes a moment to report; a player started in that gap wins.
             if (generation !== 0 && generation < playerGen.current) return;
             // Any tick still in flight from this player is now stale.
             playerGen.current = Math.max(playerGen.current, generation + 1);
-            clearFrameWatchdog();
             setPlayer(null);
             setPlayingUrl(null);
+            setPlayingSource(null);
             playerRef.current = null;
-            const last = lastTick.current;
             lastTick.current = null;
-            if (settings?.trackProgress && last && last.position > 60 && !last.ended) {
-              // The ticker writes the playhead itself; a missing row or a stale
-              // one is lost progress, which looks like "it forgot where I was".
-              void api.progress
-                .forKey(last.key)
-                .then((row) => {
-                  const saved = row?.position ?? null;
-                  if (saved == null || Math.abs(saved - last.position) > 120) {
-                  }
-                })
-                .catch(() => {
-                  // Reading it back is diagnostic only.
-                });
-            }
             leavePlayer();
             void refreshProgress();
           }),
         );
-        keep(
-          await listen("player:ended", () => {
+      await attachOne(() =>
+        listen("player:ended", () => {
             // The ticker's final save lands after this event, so reading now
             // would cache the previous checkpoint without the watched mark.
             window.setTimeout(() => {
@@ -956,22 +934,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             }, 750);
           }),
         );
-      } catch {
-        // Without the event bridge the player still works through polling.
-        unlisteners.splice(0).forEach((unlisten) => unlisten());
-      }
     };
     void attach();
     return () => {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [clearFrameWatchdog, leavePlayer, refreshProgress, settings?.trackProgress]);
+  }, [leavePlayer, refreshProgress]);
 
   const saveSettings = useCallback(
     (patch: Partial<Settings>) => {
       // One write at a time: a slow earlier patch must not land after a newer
       // one and put the old value back on screen.
+      settingsGen.current += 1;
       const next = saveQueue.current.catch(() => {}).then(() => api.settings.set(patch));
       saveQueue.current = next;
       return next.then((saved) => {
@@ -1023,25 +998,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Marking a title watched, and noticing when that leaves a worse row behind.
   const markWatched = useCallback(
     async (key: string, metaId: string, watched: boolean) => {
-      await api.progress.setWatched(key, metaId, watched);
-      if (watched) {
-        const rows = progress.filter((row) => row.metaId === metaId);
-        const marked = rows.find((row) => row.key === key);
-        const newest = rows.reduce<ProgressItem | null>(
-          (best, row) => (best == null || row.updatedAt > best.updatedAt ? row : best),
-          null,
-        );
-        const older = rows
-          .filter((row) => row.key !== key && row.updatedAt < (marked?.updatedAt ?? 0))
-          .sort((a, b) => b.updatedAt - a.updatedAt)[0];
-        // Finishing the newest episode used to leave an older one as the card
-        // to resume, so the show appeared to jump backwards.
-        if (marked && newest?.key === key && older && wentBackwards(older, marked)) {
-        }
+      try {
+        await api.progress.setWatched(key, metaId, watched);
+      } finally {
+        await refreshProgress();
       }
-      await refreshProgress();
     },
-    [progress, refreshProgress],
+    [refreshProgress],
   );
 
   /** Catch-up marking: one refresh for the whole batch, not one per episode. */
@@ -1060,21 +1023,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /** The user asked to stop: a close that follows is not a failure. */
   const stopPlayer = useCallback(() => {
     stopRequested.current = true;
-    clearFrameWatchdog();
     void api.player.stop().catch(() => undefined);
-  }, [clearFrameWatchdog]);
-
-  /** Send control, but remember it: a control that lands nowhere is a bug. */
-  const playerControl = useCallback((kind: string, value?: number | string | boolean | null) => {
-    // A control aimed at a player the user just stopped has no target: dropping
-    // it is expected, not a dropped-control failure.
-    if (stopRequested.current) return Promise.resolve();
-    const snap = playerRef.current;
-    if (snap && WATCHED_CONTROLS.has(kind)) {
-      watchAction(watch.current, kind, toSample(snap), typeof value === "number" ? value : 0);
-    }
-    return api.player.control(kind, value).catch(() => undefined);
   }, []);
+
+  /** Send a control; a failure to land is told once, not swallowed. */
+  const playerControl = useCallback(
+    (kind: string, value?: number | string | boolean | null) => {
+      // A control aimed at a player the user just stopped has no target: dropping
+      // it is expected, not a failure.
+      if (stopRequested.current) return Promise.resolve();
+      return api.player.control(kind, value).catch((error: unknown) => {
+        const message = errorMessage(error, "Player command failed");
+        if (/nothing is playing|no player|not playing/i.test(message)) return undefined;
+        notify(message, "error");
+        return undefined;
+      });
+    },
+    [notify],
+  );
 
   const libraryIds = useMemo(() => new Set(library.map((item) => item.id)), [library]);
   const progressByKey = useMemo(
@@ -1153,7 +1119,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     playerBase.current = null;
     if (base && depth.current > 0) {
       routeRef.current = base;
-      depth.current -= 1;
       setRoute(base);
       window.history.back();
       return;
@@ -1173,25 +1138,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // A double click used to start two players; the last one won, but both
       // sessions were spawned and both were pushed onto history.
       if (opening.current) {
-        // A second click within a moment is a double click. Long after that,
-        // an open that never settled is why nothing plays.
-        const waited = Date.now() - openStartedAt.current;
-        if (waited > 3000) {
-        }
+        // A second click while an open is in flight is a double click.
         return false;
       }
       opening.current = true;
-      openStartedAt.current = Date.now();
       try {
         const snapshot = await api.player.open(request);
         playerGen.current = Math.max(playerGen.current, snapshot.generation ?? 0);
         setPlayer(snapshot);
         setPlayingUrl(request.url);
         playerRef.current = snapshot;
-        watch.current = createWatch(Date.now());
         lastTick.current = null;
-        openedAt.current = Date.now();
-        firstFrame.current = false;
         stopRequested.current = false;
 
         // The screen is already up while the source resolves.
@@ -1218,15 +1175,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
    * through (debrid accounts may still need to unrestrict them), and torrent
    * rows are resolved by the connected debrid provider.
    */
-  const resolveStream = useCallback(
-    async (stream: StreamOption): Promise<string> => {
+  const resolveStreamFull = useCallback(
+    async (
+      stream: StreamOption,
+    ): Promise<{ url: string; startAt?: number; cloudId?: number }> => {
       // A Google Drive row carries a duvy-cloud:// handle, resolved to the
       // loopback proxy the player can open.
       const cloudId = cloudIdFromUrl(stream.url);
       if (cloudId !== null) {
         const resolved = await api.cloud.streamUrl(cloudId);
         setPlayingSource(stream);
-        return resolved.url;
+        return { url: resolved.url, startAt: resolved.startAt, cloudId };
       }
       // Some addons put a magnet or a bare hash in `url`; both are torrents.
       const raw = stream.url ?? "";
@@ -1244,7 +1203,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ? await api.debrid.resolve(direct)
           : direct;
         setPlayingSource(stream);
-        return url;
+        return { url };
       }
 
       const hashFromUrl = magnetUrl
@@ -1268,22 +1227,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       const url = await api.debrid.resolve(magnet);
       setPlayingSource(stream);
-      return url;
+      return { url };
     },
     [],
   );
 
-  const resolveCloudStream = useCallback(
-    async (
-      stream: StreamOption,
-    ): Promise<{ url: string; startAt: number; cloudId: number } | null> => {
-      const cloudId = cloudIdFromUrl(stream.url);
-      if (cloudId === null) return null;
-      const resolved = await api.cloud.streamUrl(cloudId);
-      setPlayingSource(stream);
-      return { url: resolved.url, startAt: resolved.startAt, cloudId };
-    },
-    [],
+  // String form for callers that only need the playable link (the player
+  // source switch); the play paths use resolveStreamFull so a Drive row's
+  // proxy starts exactly once.
+  const resolveStream = useCallback(
+    async (stream: StreamOption): Promise<string> =>
+      (await resolveStreamFull(stream)).url,
+    [resolveStreamFull],
   );
 
   /** Resolve metadata, resume point, and the best playable source in one go. */
@@ -1381,15 +1336,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             rememberedPack(session.key),
           );
           if (!found) throw noSourceError(allOptions);
-          url = await resolveStream(found);
+          const resolved = await resolveStreamFull(found);
+          url = resolved.url;
           source = found;
-        }
-        if (source) {
-          const cloud = await resolveCloudStream(source);
-          if (cloud) {
-            url = cloud.url;
-            session = { ...session, cloudId: cloud.cloudId };
-            if (!fromStart && settings?.autoResume) resume = cloud.startAt;
+          if (resolved.cloudId != null) {
+            session = { ...session, cloudId: resolved.cloudId };
+            if (!fromStart && settings?.autoResume && resolved.startAt != null)
+              resume = resolved.startAt;
           }
         }
         if (!url || !source) {
@@ -1423,7 +1376,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       progress,
       progressFor,
       resolveStream,
-      resolveCloudStream,
+      resolveStreamFull,
       settings?.autoResume,
       settings?.preferredQuality,
       playingSource,
@@ -1462,6 +1415,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const memory = liveMemory(rememberedSource(session.key), addons);
         let source: StreamOption | null = null;
         let url: string | null = null;
+        let pendingCloudStart: number | undefined;
         // A remembered Drive row names the previous episode's file, so it can
         // only steer the hunt (below), never play directly.
         if (memory && cloudIdFromUrl(memory.url) === null) {
@@ -1509,20 +1463,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             rememberedPack(session.key),
           );
           if (!found) throw noSourceError(allSources);
-          url = await resolveStream(found);
+          const resolved = await resolveStreamFull(found);
+          url = resolved.url;
           source = found;
+          if (resolved.cloudId != null) {
+            session = { ...session, cloudId: resolved.cloudId };
+          }
+          pendingCloudStart = resolved.startAt;
         }
         if (!url || !source) {
           return;
         }
         if (startToken.current !== token) return;
         let startAt = resumePosition(entry.position, entry.duration);
-        const cloud = await resolveCloudStream(source);
-        if (cloud) {
-          url = cloud.url;
-          session = { ...session, cloudId: cloud.cloudId };
-          startAt = cloud.startAt;
-        }
+        if (pendingCloudStart != null) startAt = pendingCloudStart;
         const opened = await playRequest({
           url,
           title:
@@ -1553,7 +1507,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       notify,
       playRequest,
       resolveStream,
-      resolveCloudStream,
+      resolveStreamFull,
       settings?.preferredQuality,
       playingSource,
     ],
@@ -1606,7 +1560,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       resumeEntry,
       buildSession,
       resolveStream,
-      resolveCloudStream,
+      resolveStreamFull,
       playingSource,
       playingUrl,
     }),
@@ -1656,7 +1610,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       resumeEntry,
       buildSession,
       resolveStream,
-      resolveCloudStream,
+      resolveStreamFull,
       playingSource,
       playingUrl,
     ],

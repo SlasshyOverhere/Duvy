@@ -148,8 +148,7 @@ export function DetailsView({
     watched,
     notify,
     buildSession,
-    resolveStream,
-    resolveCloudStream,
+    resolveStreamFull,
     settings,
   } = useApp();
 
@@ -535,14 +534,11 @@ export function DetailsView({
       ? `${details.name} · ${episodeCode(drawer.video)}`
       : details.name;
     try {
-      const cloud = await resolveCloudStream(stream);
-      let url: string;
-      if (cloud) {
-        session = { ...session, cloudId: cloud.cloudId };
-        if (settings?.autoResume) resume = cloud.startAt;
-        url = cloud.url;
-      } else {
-        url = await resolveStream(stream);
+      const resolved = await resolveStreamFull(stream);
+      let url = resolved.url;
+      if (resolved.cloudId != null) {
+        session = { ...session, cloudId: resolved.cloudId };
+        if (settings?.autoResume && resolved.startAt != null) resume = resolved.startAt;
       }
       const opened = await playRequest({ url, title, startAt: resume, session });
       if (!opened) return;
