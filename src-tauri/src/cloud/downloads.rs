@@ -558,7 +558,7 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
                         "Extracting this entry from a direct link is not supported yet.".into(),
                     );
                 }
-                let parsed = parse::parse_file_name(&entry_path).unwrap_or_else(|| {
+                let parsed = parse::parse_entry_path(&entry_path).unwrap_or_else(|| {
                     parse::ParsedMedia {
                         kind: parse::MediaKind::Movie,
                         title: entry_path.clone(),

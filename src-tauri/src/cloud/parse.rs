@@ -75,6 +75,19 @@ pub(crate) fn parse_file_name(name: &str) -> Option<ParsedMedia> {
     parse_with_folders(name, &[])
 }
 
+/// Parses an archive entry path: the folders above the file are context, so
+/// "Show/Season 02/07.mkv" inside an archive reads as S02E07, not a movie.
+pub(crate) fn parse_entry_path(path: &str) -> Option<ParsedMedia> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let file = parts.pop()?;
+    let folders: Vec<String> = parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect();
+    parse_with_folders(file, &folders)
+}
+
 pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<ParsedMedia> {
     let stem = strip_extension(name);
     // Provider tags, a leading fansub group and daily airdates are blanked

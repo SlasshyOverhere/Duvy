@@ -156,7 +156,7 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
             continue;
         }
         let name = entry::entry_name(&path).to_string();
-        let Some(parsed) = parse::parse_file_name(&name) else {
+        let Some(parsed) = parse::parse_entry_path(&path) else {
             rejected.push(RejectedEntry {
                 path,
                 reason: SkipReason::UnreadableName,

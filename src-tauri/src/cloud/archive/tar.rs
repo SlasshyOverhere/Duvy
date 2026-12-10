@@ -110,7 +110,7 @@ async fn analyze_with<R: RangeReader>(
             continue;
         }
         let name = entry::entry_name(&record.path).to_string();
-        let Some(parsed) = parse::parse_file_name(&name) else {
+        let Some(parsed) = parse::parse_entry_path(&record.path) else {
             skipped.push(entry::RejectedEntry {
                 path: record.path,
                 reason: entry::SkipReason::UnreadableName,

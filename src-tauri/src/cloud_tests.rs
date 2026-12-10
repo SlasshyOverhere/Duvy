@@ -423,7 +423,8 @@ fn adaptive_window_grows_on_success_streaks_and_halves_on_failure() {
 async fn adaptive_map_preserves_order_and_bounds_concurrency() {
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let (results, stats) = scan::bounded_map_adaptive((0..64usize).collect(), {
+    let cancel = AtomicBool::new(false);
+    let (results, stats) = scan::bounded_map_adaptive((0..64usize).collect(), &cancel, {
         let live = live.clone();
         let peak = peak.clone();
         move |index, item| {
@@ -457,8 +458,9 @@ async fn adaptive_map_preserves_order_and_bounds_concurrency() {
 
 #[tokio::test]
 async fn adaptive_map_grows_its_window_after_every_eight_successes() {
+    let cancel = AtomicBool::new(false);
     let (results, stats) =
-        scan::bounded_map_adaptive((0..64usize).collect(), |index, item| async move {
+        scan::bounded_map_adaptive((0..64usize).collect(), &cancel, |index, item| async move {
             tokio::task::yield_now().await;
             (index, item, true)
         })

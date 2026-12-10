@@ -305,7 +305,7 @@ fn plan_listing(
             continue;
         }
         let name = entry::entry_name(&header.path).to_string();
-        let Some(parsed) = parse::parse_file_name(&name) else {
+        let Some(parsed) = parse::parse_entry_path(&header.path) else {
             rejected.push(RejectedEntry {
                 path: header.path.clone(),
                 reason: SkipReason::UnreadableName,

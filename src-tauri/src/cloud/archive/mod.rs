@@ -300,7 +300,7 @@ pub(crate) async fn analyze_with<R: RangeReader>(
             }
         };
 
-        let Some(parsed_media) = parse::parse_file_name(&plan.name) else {
+        let Some(parsed_media) = parse::parse_entry_path(&plan.path) else {
             skipped.push(entry::RejectedEntry {
                 path: plan.path,
                 reason: entry::SkipReason::UnreadableName,

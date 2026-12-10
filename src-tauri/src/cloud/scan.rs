@@ -112,6 +112,10 @@ impl ScanState {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn token(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
     pub fn is_background(&self) -> bool {
         self.background.load(Ordering::SeqCst)
     }
@@ -227,9 +231,10 @@ async fn walk(
     folder_id: &str,
     out: &mut Vec<DriveEntry>,
     seen: &mut HashSet<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut complete = true;
     if out.len() >= MAX_FILES {
-        return Ok(());
+        return Ok(false);
     }
     seen.insert(folder_id.to_string());
     // (folder id, names from the tracked root to this folder, depth)
@@ -237,21 +242,30 @@ async fn walk(
     queue.push_back((folder_id.to_string(), Vec::new(), 0));
     while !queue.is_empty() {
         if state.cloud.scan.cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         let batch: Vec<(String, Vec<String>, usize)> = queue.drain(..).collect();
         let (listings, _stats) =
-            bounded_map_adaptive(batch, move |index, (id, path, depth)| async move {
+            bounded_map_adaptive(batch, state.cloud.scan.token(), move |index, (id, path, depth)| async move {
                 let result = drive::list_folder(state, &id).await;
                 let success = result.is_ok();
                 (index, (result, path, depth), success)
             })
             .await;
         for (result, path, depth) in listings {
-            let children = result?;
+            // One unreadable folder must not abort the whole walk or mark
+            // the folder fully scanned.
+            let children = match result {
+                Ok(children) => children,
+                Err(error) => {
+                    eprintln!("[cloud scan] folder listing failed: {error}");
+                    complete = false;
+                    continue;
+                }
+            };
             for child in children {
                 if out.len() >= MAX_FILES || state.cloud.scan.cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if !seen.insert(child.id.clone()) {
                     continue;
@@ -271,7 +285,7 @@ async fn walk(
             }
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 #[derive(Debug, Clone)]
@@ -485,7 +499,7 @@ async fn scan_folder(
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    walk(state, &folder.folder_id, &mut entries, &mut seen).await?;
+    let complete = walk(state, &folder.folder_id, &mut entries, &mut seen).await?;
     report.scanned = entries.len() as i64;
 
     let mut fresh_candidates = Vec::new();
@@ -558,6 +572,8 @@ async fn scan_folder(
         library::pending_failures(&conn, FAILURE_RETRY_LIMIT)?
     };
     let mut retry_candidates = Vec::new();
+    let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+        std::collections::HashMap::new();
     for failure in failures {
         if state.cloud.scan.cancelled() {
             break;
@@ -574,11 +590,10 @@ async fn scan_folder(
             }
             .unwrap_or_else(|| folder.folder_id.clone());
             report.scanned += 1;
-            retry_candidates.push(Candidate {
-                file,
-                folders: vec![folder.folder_name.clone()],
-                root,
-            });
+            let tracked_root: HashSet<String> =
+                [folder.folder_id.clone()].into_iter().collect();
+            let folders = ancestor_names(state, &file, &tracked_root, &mut names_cache).await;
+            retry_candidates.push(Candidate { file, folders, root });
         }
     }
     retry_candidates.append(&mut fresh_candidates);
@@ -587,12 +602,15 @@ async fn scan_folder(
     index_candidates(app, state, candidates, &mut report, force_repair).await?;
     repair_pass(app, state, &mut report, force_repair).await?;
 
-    if !state.cloud.scan.cancelled() {
+    if complete && !state.cloud.scan.cancelled() {
         let conn = state.db.conn();
         library::mark_folder_scanned(&conn, folder.id, crate::db::now())
             .map_err(|error| error.to_string())?;
     }
     report.message = summary(&report);
+    if !complete && !state.cloud.scan.cancelled() {
+        report.message.push_str(" Some folders could not be read in full; scan again to finish.");
+    }
     if state.cloud.scan.cancelled() {
         report.message = format!("Scan cancelled. {}", report.message);
     }
@@ -688,6 +706,7 @@ pub(crate) struct AdaptiveStats {
 /// polled locally in this one loop, so callers may borrow non-'static state.
 pub(crate) async fn bounded_map_adaptive<I, O, F, Fut>(
     items: Vec<I>,
+    cancel: &AtomicBool,
     make: F,
 ) -> (Vec<O>, AdaptiveStats)
 where
@@ -699,7 +718,10 @@ where
     let mut inflight: Vec<Pin<Box<Fut>>> = Vec::new();
     let mut window = AdaptiveWindow::new();
     std::future::poll_fn(|cx: &mut Context<'_>| loop {
-        while inflight.len() < window.window {
+        // Stop launching new work on cancel; in-flight futures drain so
+        // finished slots stay aligned for the caller.
+        let cancelled = cancel.load(Ordering::SeqCst);
+        while !cancelled && inflight.len() < window.window {
             let Some((index, item)) = pending.next() else {
                 break;
             };
@@ -906,7 +928,7 @@ async fn index_candidates(
             show_requests.push((key, media.title.clone(), media.year));
         }
     }
-    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -949,7 +971,7 @@ async fn index_candidates(
         cached
     };
 
-    let (enriched, _stats) = bounded_map_adaptive(parsed, {
+    let (enriched, _stats) = bounded_map_adaptive(parsed, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
@@ -1059,6 +1081,8 @@ async fn repair_pass(
         &format!("Repairing {} titles", rows.len()),
     );
     let mut candidates = Vec::new();
+    let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+        std::collections::HashMap::new();
     let mut archives: Vec<(drive::DriveFile, String)> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for row in rows {
@@ -1091,11 +1115,12 @@ async fn repair_pass(
         if let Ok(file) = drive::file_meta(state, &file_id).await {
             let root = row.folder_id.unwrap_or_else(|| "root".to_string());
             match classify(&file) {
-                FileKind::Video => candidates.push(Candidate {
-                    file,
-                    folders: Vec::new(),
-                    root,
-                }),
+                FileKind::Video => {
+                    let tracked_root: HashSet<String> = [root.clone()].into_iter().collect();
+                    let folders =
+                        ancestor_names(state, &file, &tracked_root, &mut names_cache).await;
+                    candidates.push(Candidate { file, folders, root });
+                }
                 FileKind::Archive => archives.push((file, root)),
                 FileKind::Other => {}
             }
@@ -1349,7 +1374,7 @@ async fn index_archive(
     let client = state.http.clone();
     let tmdb_key = settings::tmdb_key_for(state);
 
-    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -1392,7 +1417,7 @@ async fn index_archive(
         cached
     };
 
-    let (enriched, _stats) = bounded_map_adaptive(entries, {
+    let (enriched, _stats) = bounded_map_adaptive(entries, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
@@ -1507,6 +1532,43 @@ async fn index_archive(
 // Change sync
 // ---------------------------------------------------------------------------
 
+/// Folder names from just below the tracked root down to the file's parent,
+/// for parsers that read season/show context out of folder names. Walking
+/// parents upward (Drive folders form a near-chain) with a per-scan cache.
+async fn ancestor_names(
+    state: &AppState,
+    file: &drive::DriveFile,
+    tracked: &HashSet<String>,
+    cache: &mut std::collections::HashMap<String, (String, Vec<String>)>,
+) -> Vec<String> {
+    let mut upward: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current: Option<String> = file.parents.first().cloned();
+    while let Some(id) = current {
+        if tracked.contains(&id) || !seen.insert(id.clone()) {
+            break;
+        }
+        let (name, parents) = match cache.get(&id) {
+            Some(hit) => hit.clone(),
+            None => match drive::file_meta(state, &id).await {
+                Ok(meta) => {
+                    let hit = (meta.name.clone(), meta.parents.clone());
+                    cache.insert(id.clone(), hit.clone());
+                    hit
+                }
+                Err(_) => break,
+            },
+        };
+        upward.push(name);
+        current = parents.first().cloned();
+        if upward.len() > MAX_DEPTH {
+            break;
+        }
+    }
+    upward.reverse();
+    upward
+}
+
 async fn under_tracked(
     state: &AppState,
     file: &drive::DriveFile,
@@ -1619,6 +1681,8 @@ async fn sync_changes(
                 }
             }
             let mut cache = HashMap::new();
+            let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+                std::collections::HashMap::new();
             let mut candidates = Vec::new();
             let mut pending_archives: Vec<(drive::DriveFile, String)> = Vec::new();
             let mut deleted_any = false;
@@ -1675,11 +1739,8 @@ async fn sync_changes(
                     }
                     continue;
                 }
-                candidates.push(Candidate {
-                    file,
-                    folders: Vec::new(),
-                    root,
-                });
+                let folders = ancestor_names(state, &file, &tracked, &mut names_cache).await;
+                candidates.push(Candidate { file, folders, root });
             }
             if deleted_any {
                 emit_library(app);

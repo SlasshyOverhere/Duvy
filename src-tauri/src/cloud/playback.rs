@@ -501,7 +501,7 @@ async fn prepare_extract_only(
     let prepare = state.cloud.cache.begin(&config, &key).await?;
     let total = entry.uncompressed_size;
 
-    let parsed = parse::parse_file_name(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {
+    let parsed = parse::parse_entry_path(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {
         kind: parse::MediaKind::Movie,
         title: entry.entry_path.clone(),
         year: None,
