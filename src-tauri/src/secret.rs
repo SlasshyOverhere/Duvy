@@ -12,6 +12,9 @@ use std::fmt;
 
 const MARKER: &str = "keyring:1";
 const LEGACY_PREFIX: &str = "enc1:";
+/// Windows Credential Manager rejects blobs over 2560 bytes, so values are
+/// split across entries of at most this many chars (<=2000 UTF-16 units).
+const CHUNK_CHARS: usize = 1000;
 
 #[derive(Debug)]
 pub enum SecretError {
@@ -52,7 +55,96 @@ pub fn marker() -> &'static str {
 }
 
 pub fn is_protected(stored: &str) -> bool {
-    stored == MARKER
+    stored == MARKER || chunk_count(stored).is_some()
+}
+
+/// The keyring:2 marker for a value stored as count chunks.
+pub fn marker_for(count: usize) -> String {
+    format!("keyring:2:{count}")
+}
+
+/// Chunk count encoded in a keyring:2 marker, if present.
+pub fn chunk_count(stored: &str) -> Option<usize> {
+    stored
+        .strip_prefix("keyring:2:")
+        .and_then(|count| count.parse().ok())
+        .filter(|count| *count > 0)
+}
+
+fn chunk_key(key: &str, index: usize) -> String {
+    format!("{key}#{index}")
+}
+
+fn split_chunks(plain: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut length = 0;
+    for ch in plain.chars() {
+        current.push(ch);
+        length += 1;
+        if length == CHUNK_CHARS {
+            chunks.push(std::mem::take(&mut current));
+            length = 0;
+        }
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Stores a value chunked across entries; returns the chunk count for
+/// marker_for. Any previous single-entry value under key is left for the
+/// caller to remove via remove_surplus.
+pub fn store_chunked(key: &str, plain: &str) -> Result<usize, SecretError> {
+    let chunks = split_chunks(plain);
+    for (index, chunk) in chunks.iter().enumerate() {
+        store(&chunk_key(key, index), chunk)?;
+    }
+    Ok(chunks.len())
+}
+
+/// Loads a sealed value given the marker stored in its row: chunked for a
+/// keyring:2 marker, the plain entry for legacy keyring:1.
+pub fn load_sealed(key: &str, stored: &str) -> Result<String, SecretError> {
+    match chunk_count(stored) {
+        Some(count) => {
+            let mut plain = String::new();
+            for index in 0..count {
+                plain.push_str(&load(&chunk_key(key, index))?);
+            }
+            Ok(plain)
+        }
+        None => load(key),
+    }
+}
+
+/// Removes every entry belonging to a sealed value.
+pub fn remove_sealed(key: &str, stored: &str) -> Result<(), SecretError> {
+    if let Some(count) = chunk_count(stored) {
+        for index in 0..count {
+            remove(&chunk_key(key, index))?;
+        }
+    }
+    remove(key)
+}
+
+/// After a rewrite with fewer chunks, drops the surplus chunk entries (and
+/// the legacy single entry when the old marker was keyring:1).
+pub fn remove_surplus(key: &str, old_stored: &str, keep: usize) -> Result<(), SecretError> {
+    match chunk_count(old_stored) {
+        Some(old) => {
+            for index in keep..old {
+                remove(&chunk_key(key, index))?;
+            }
+        }
+        None => {
+            if is_protected(old_stored) {
+                remove(key)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn is_legacy(stored: &str) -> bool {
@@ -276,6 +368,26 @@ mod tests {
             decode_legacy("enc1:zz"),
             Err(SecretError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn chunked_values_round_trip_past_the_platform_limit() {
+        let big = "x".repeat(4500);
+        let count = store_chunked("test:chunked", &big).expect("store chunks");
+        assert!(count > 1, "4500 chars must split into several entries");
+        assert_eq!(
+            load_sealed("test:chunked", &marker_for(count)).unwrap(),
+            big
+        );
+        remove_surplus("test:chunked", &marker_for(count), 1).expect("surplus");
+        assert!(matches!(
+            load_sealed("test:chunked", &marker_for(count)),
+            Err(SecretError::Absent)
+        ));
+        remove_sealed("test:chunked", &marker_for(count)).expect("cleanup");
+        // Exact multiples and empty values stay one chunk.
+        assert_eq!(split_chunks(&"y".repeat(CHUNK_CHARS)).len(), 1);
+        assert_eq!(split_chunks("").len(), 1);
     }
 
     #[test]

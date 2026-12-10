@@ -1043,7 +1043,7 @@ pub fn read_kv(conn: &Connection, key: &str) -> Result<Option<Value>, SecretErro
         return Ok(None);
     };
     let json = if secret::is_protected(&raw) {
-        secret::load(key)?
+        secret::load_sealed(key, &raw)?
     } else if secret::is_legacy(&raw) {
         secret::decode_legacy(&raw)?
     } else {
@@ -1059,7 +1059,7 @@ pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, Sec
         return Ok(None);
     };
     if secret::is_protected(&raw) {
-        return parse(key, secret::load(key)?);
+        return parse(key, secret::load_sealed(key, &raw)?);
     }
     let plain = if secret::is_legacy(&raw) {
         secret::decode_legacy(&raw)?
@@ -1069,10 +1069,10 @@ pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, Sec
     // Parse before sealing: a corrupt row stays inspectable instead of being
     // cemented into the protected store and failing every future read.
     let parsed = parse(key, plain.clone())?;
-    secret::store(key, &plain)?;
+    let count = secret::store_chunked(key, &plain)?;
     conn.execute(
         "UPDATE settings SET value = ?2 WHERE key = ?1",
-        params![key, secret::marker()],
+        params![key, secret::marker_for(count)],
     )?;
     Ok(parsed)
 }
@@ -1103,12 +1103,16 @@ pub fn write_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), Secre
 }
 
 pub fn write_secret_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), SecretError> {
-    secret::store(key, &value.to_string())?;
+    let old = read_row(conn, key)?;
+    let count = secret::store_chunked(key, &value.to_string())?;
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![key, secret::marker()],
+        params![key, secret::marker_for(count)],
     )?;
+    if let Some(old) = old.as_deref().filter(|old| secret::is_protected(old)) {
+        secret::remove_surplus(key, old, count)?;
+    }
     Ok(())
 }
 
@@ -1118,8 +1122,12 @@ pub fn delete_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
 }
 
 pub fn delete_secret_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
+    let old = read_row(conn, key)?;
     delete_kv(conn, key)?;
-    secret::remove(key)
+    match old.as_deref() {
+        Some(marker) if secret::is_protected(marker) => secret::remove_sealed(key, marker),
+        _ => secret::remove(key),
+    }
 }
 
 /// `Ok(None)` is a fresh install; an error means the row exists but its value

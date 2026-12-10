@@ -1131,6 +1131,26 @@ fn a_corrupt_plaintext_row_is_not_sealed_into_the_store() {
 }
 
 #[test]
+fn a_secret_blob_larger_than_one_credential_round_trips() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    // Far past the single-entry platform ceiling; also shrinks afterwards so
+    // surplus chunks from the larger value cannot leak into the read.
+    let big = json!({ "blob": "x".repeat(6000), "n": 1 });
+    db::write_secret_kv(&conn, "big", &big).expect("big write");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), Some(big));
+    let small = json!({ "blob": "y", "n": 2 });
+    db::write_secret_kv(&conn, "big", &small).expect("small write");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), Some(small));
+    db::delete_secret_kv(&conn, "big").expect("delete");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), None);
+    assert!(matches!(
+        crate::secret::load("big#0"),
+        Err(crate::secret::SecretError::Absent)
+    ));
+}
+
+#[test]
 fn a_fresh_install_is_not_an_unreadable_row() {
     let temp = TempDb::new();
     let conn = temp.open();
