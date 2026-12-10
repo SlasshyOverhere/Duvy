@@ -151,6 +151,7 @@ export function CloudDeleteShowModal({
       setDeleteError(result.failed.join("\n"));
       const fresh = await fetchEpisodes(show.id);
       if (fresh !== null) setEpisodes(fresh);
+      else setLoadError(true);
       setSelected(new Set());
     } finally {
       setBusy(false);

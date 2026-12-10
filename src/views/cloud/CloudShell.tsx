@@ -122,6 +122,7 @@ export function CloudShell({
     closeMedia,
     error,
     refreshLibrary,
+    loadFolders,
   } = useCloud();
 
   const acctEmail = account?.email ?? drive.email ?? "Google Drive";
@@ -260,7 +261,12 @@ export function CloudShell({
                                     })}
                                   </p>
                                 </div>
-                                {!note.isRead ? <span className="cloud-notif-dot" /> : null}
+                                {!note.isRead ? (
+                                  <>
+                                    <span className="cloud-notif-dot" aria-hidden="true" />
+                                    <span className="sr-only">unread</span>
+                                  </>
+                                ) : null}
                               </li>
                             ))}
                           </ul>
@@ -352,7 +358,13 @@ export function CloudShell({
             <div className="cloud-banner" role="alert">
               <Icon name="alert" size={16} />
               <p>{error}</p>
-              <Button variant="text" onClick={() => void refreshLibrary()}>
+              <Button
+                variant="text"
+                onClick={() => {
+                  void refreshLibrary();
+                  void loadFolders();
+                }}
+              >
                 Retry
               </Button>
             </div>

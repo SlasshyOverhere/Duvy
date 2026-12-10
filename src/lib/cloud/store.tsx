@@ -555,6 +555,7 @@ export interface CloudStore {
   cancelScan: () => Promise<void>;
   /** Reloads the library grid, stats and both home rows. */
   refreshLibrary: () => Promise<void>;
+  loadFolders: () => Promise<void>;
   /** Opens a show (and closes any open details panel). */
   loadShow: (showId: number, seed?: CloudMedia) => Promise<void>;
   closeShow: () => void;
@@ -1279,15 +1280,20 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       // A silent background poll may be mid-flight (every few seconds); let
       // it finish instead of silently swallowing the user's Scan click.
       if (scanRunningRef.current && scanBackgroundRef.current) {
+        // Claim the wait immediately: a second click must not start a
+        // duplicate wait loop polling the same status.
+        scanPendingRef.current = true;
         if (mounted.current) setScanPending(true);
         const deadline = Date.now() + 30_000;
         while (mounted.current && scanRunningRef.current && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 250));
           await loadScanStatus();
         }
+        scanPendingRef.current = false;
         if (mounted.current) setScanPending(false);
+        if (!mounted.current) return;
       }
-      if (scanPendingRef.current || scanRunningRef.current) return;
+      if (scanRunningRef.current) return;
       scanPendingRef.current = true;
       if (mounted.current) setScanPending(true);
       try {
@@ -1371,7 +1377,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const loadShowEpisodes = useCallback(
     async (id: number, readHeader: boolean): Promise<void> => {
       const run = ++showGen.current;
-      if (mounted.current) setShowLoading(true);
+      if (mounted.current) {
+        setShowLoading(true);
+        setError(null);
+      }
       const [episodesResult, infoResult] = await Promise.allSettled([
         api.cloud.episodes(id),
         readHeader ? api.cloud.mediaInfo(id) : Promise.resolve(null),
@@ -1438,6 +1447,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         setMediaId(id);
         setSelectedMedia((current) => seed ?? (current?.id === id ? current : null));
         setMediaLoading(true);
+        setError(null);
       }
       try {
         const next = normalizeMedia(await api.cloud.mediaInfo(id));
@@ -2288,6 +2298,18 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     }
     reloadRunning.current = true;
     try {
+      // Stamp the signature BEFORE the jobs run: a change landing during
+      // them must surface again on the next tick, not be absorbed here.
+      let stamp: string | null = null;
+      try {
+        const [statsRaw, recentRaw] = await Promise.all([
+          api.cloud.stats(),
+          api.cloud.recentlyAdded(ROW_LIMIT),
+        ]);
+        stamp = librarySignature(statsRaw, recentRaw);
+      } catch {
+        // Advisory: the next tick reconciles.
+      }
       const jobs: Promise<unknown>[] = [refreshLibrary(), loadFolders()];
       if (showIdRef.current !== null) {
         jobs.push(loadShowEpisodes(showIdRef.current, false));
@@ -2296,17 +2318,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         jobs.push(loadMedia(mediaIdRef.current));
       }
       await Promise.allSettled(jobs);
-      // Re-stamp the poll signature so the 2s tick does not reload again for
-      // the same change the event already delivered.
-      try {
-        const [statsRaw, recentRaw] = await Promise.all([
-          api.cloud.stats(),
-          api.cloud.recentlyAdded(ROW_LIMIT),
-        ]);
-        librarySigRef.current = librarySignature(statsRaw, recentRaw);
-      } catch {
-        // Advisory: the next tick reconciles.
-      }
+      if (stamp !== null) librarySigRef.current = stamp;
     } finally {
       reloadRunning.current = false;
       if (reloadQueued.current) {
@@ -2604,6 +2616,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       checkChanges,
       cancelScan,
       refreshLibrary,
+      loadFolders,
       loadShow,
       closeShow,
       loadMedia,
@@ -2703,6 +2716,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       checkChanges,
       cancelScan,
       refreshLibrary,
+      loadFolders,
       loadShow,
       closeShow,
       loadMedia,

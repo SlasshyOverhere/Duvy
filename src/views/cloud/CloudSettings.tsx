@@ -145,11 +145,11 @@ export function CloudSettings() {
 
   const problem = (): string | null => {
     const maxGb = Number(draft.archiveCacheMaxGb);
-    if (!Number.isInteger(maxGb) || maxGb < 0)
-      return "Archive cache size must be a whole number of GB.";
+    if (!Number.isInteger(maxGb) || maxGb < 1)
+      return "Archive cache size must be a whole number of GB (at least 1).";
     const expiry = Number(draft.archiveCacheExpiryDays);
-    if (!Number.isInteger(expiry) || expiry < 0)
-      return "Cache expiry must be a whole number of days.";
+    if (!Number.isInteger(expiry) || expiry < 1)
+      return "Cache expiry must be a whole number of days (at least 1).";
     return null;
   };
 
@@ -683,7 +683,7 @@ export function CloudSettings() {
               type="password"
               value={draft.driveClientSecret}
               onChange={(event) => setField("driveClientSecret", event.target.value)}
-              placeholder="Leave blank to keep the saved secret"
+              placeholder="Saved secret stays unless you type a new one"
               autoComplete="off"
               spellCheck={false}
             />

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
 import {
   MAX_COLLECTIONS,
@@ -203,11 +203,15 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
     setPins(capped);
   }, []);
 
+  const pinsRef = useRef(pins);
+  useEffect(() => {
+    pinsRef.current = pins;
+  }, [pins]);
   const togglePinFor = useCallback(
     (media: CloudMedia) => {
-      savePins(togglePin(pins, cloudMediaKey(media)));
+      savePins(togglePin(pinsRef.current, cloudMediaKey(media)));
     },
-    [pins, savePins],
+    [savePins],
   );
 
   const open = useCallback(
@@ -351,7 +355,7 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
           {isSearching ? "Searching…" : ""}
         </p>
 
-        {stats && !debounced && stats.movies + stats.shows > library.length ? (
+        {stats && kind === "all" && !debounced && stats.movies + stats.shows > library.length ? (
           <p className="cloud-hint">
             Showing the first {library.length.toLocaleString()} of{" "}
             {(stats.movies + stats.shows).toLocaleString()} titles. Use search to find the rest.

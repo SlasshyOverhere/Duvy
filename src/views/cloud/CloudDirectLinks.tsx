@@ -63,6 +63,14 @@ function DdlEntries({ source }: { source: DdlSource }) {
   }
   return (
     <div className="cloud-ddl-entries">
+      {loadError ? (
+        <p className="cloud-ddl-entries-note" role="alert">
+          {loadError}{" "}
+          <Button variant="text" onClick={() => void cloud.loadDdlMedia(source.id)}>
+            Try again
+          </Button>
+        </p>
+      ) : null}
       {entries.map((entry) => (
         <DdlEntry
           key={entry.id}
