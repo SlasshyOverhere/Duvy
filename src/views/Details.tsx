@@ -174,12 +174,12 @@ export function DetailsView({
   // let the rest of the page fill in behind it.
   const details =
     loaded?.key === cacheKey ? loaded.details : preview ? seededDetails(preview) : null;
-  // A later, working backdrop/logo replaces a seeded one that 404ed: reset.
-  useEffect(() => setImageFailed(false), [details?.background]);
-  useEffect(() => setLogoFailed(false), [details?.logo]);
-  useEffect(() => setBrokenSeasons(new Set()), [details]);
   // A TMDB id and its IMDb twin are the same title, so one id owns its rows.
   const metaId = details?.imdbId ?? id;
+  // A later, working backdrop/logo replaces a seeded one that 404ed: reset.
+  useEffect(() => setImageFailed(false), [details?.background]);
+  useEffect(() => setLogoFailed(false), [details?.logo, metaId]);
+  useEffect(() => setBrokenSeasons(new Set()), [details]);
   const episodeRail = useRef<HTMLDivElement>(null);
   const castRail = useRef<HTMLDivElement>(null);
   useDragScroll(episodeRail, details);
@@ -190,9 +190,11 @@ export function DetailsView({
     const hit = DETAILS_CACHE.get(cacheKey);
     setError(null);
     setImageFailed(false);
+    setLogoFailed(false);
     setPhotos({});
     setBrokenPhotos({});
     setSimilar([]);
+    if (hit) setLoaded({ key: cacheKey, details: hit });
     api
       .details(id, type)
       .then((result) => {

@@ -47,7 +47,6 @@ export function TraktView() {
       // no cancel, so the UI must not resurrect it).
       if (!next.connected && next.userCode && next.userCode !== cancelledCode.current) {
         setCode(next.userCode);
-        setError(null);
       }
     } catch (e) {
       setError(errorMessage(e));

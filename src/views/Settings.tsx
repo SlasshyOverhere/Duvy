@@ -542,7 +542,7 @@ export function SettingsView({ section }: { section?: string }) {
                 if (event.key === "Enter" && visible.length > 0) {
                   setTab(visible[0].id);
                   requestAnimationFrame(() => {
-                    const heading = document.querySelector<HTMLElement>(".settings-panel h2");
+                    const heading = document.querySelector<HTMLElement>(".settings-body-head h2");
                     if (heading) {
                       heading.tabIndex = -1;
                       heading.focus({ preventScroll: true });
