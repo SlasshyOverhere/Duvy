@@ -47,7 +47,9 @@ export function findSkip(
   // A stale marker past the end would otherwise land on the credits.
   const endOf = (start?: number | null, end?: number | null) =>
     start != null &&
+    Number.isFinite(start) &&
     end != null &&
+    Number.isFinite(end) &&
     end < duration - 2 &&
     end > start + 2 &&
     position >= start - 0.5 &&
@@ -61,7 +63,7 @@ export function findSkip(
   const intro = endOf(introStart, introEnd);
   if (intro != null) return { kind: "intro", at: intro, label: "Skip intro" };
 
-  if (outroStart == null || outroStart <= 0 || outroStart >= duration - 2) {
+  if (outroStart == null || !Number.isFinite(outroStart) || outroStart <= 0 || outroStart >= duration - 2) {
     return null;
   }
   if (position < outroStart - 0.5) return null;
@@ -69,7 +71,7 @@ export function findSkip(
   const { outroEnd, postCreditsStart, postCreditsEnd } = entry;
   // A marker behind the credits would rewind the playhead.
   const later = (at: number | null | undefined, after: number) =>
-    at != null && at > after + 2 && at < duration - 1 ? at : null;
+    at != null && Number.isFinite(at) && at > after + 2 && at < duration - 1 ? at : null;
   // IntroDB only files post-credits for movies, so on TV the only hint that a
   // scene follows the credits is runtime left after them.
   const marked = later(postCreditsStart, Math.max(outroStart, outroEnd ?? outroStart));

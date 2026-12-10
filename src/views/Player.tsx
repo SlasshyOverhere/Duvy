@@ -1112,6 +1112,7 @@ export function PlayerView() {
   const subSeq = useRef(0);
   const wasExternalSub = useRef(false);
   const manualSub = useRef<string | null>(null);
+  const pendingAudio = useRef<{ key: string; lang: string } | null>(null);
   // Subtitle loads and picks run one at a time, so a late addon cannot undo a
   // newer pick.
   const subQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -1690,6 +1691,8 @@ export function PlayerView() {
       if (scrubTimer.current) window.clearTimeout(scrubTimer.current);
       if (volFrame.current) {
         window.cancelAnimationFrame(volFrame.current);
+        volFrame.current = 0;
+        void send("volume", volRef.current).catch(() => undefined);
         // The last level change inside one frame must not vanish with the
         // cancelled frame: persist it synchronously on the way out.
         try {
@@ -1791,10 +1794,17 @@ export function PlayerView() {
     if (!keepsAddon) setLoadedSub(null);
     setSelectedLang(track ? langLabel(track.lang, track.label) : OFF);
     void queueSub(() => send("sub", track?.id ?? null));
+    rememberSubtitle(
+      sessionRef.current?.key,
+      track
+        ? { lang: langLabel(track.lang, track.label), trackId: track.id }
+        : { lang: "", off: true },
+    );
   }, [loadedSub?.label, local?.activeSub, queueSub, send, subTracks]);
 
   const cycleAudio = useCallback(() => {
     if (audioTracks.length === 0) return;
+    pendingAudio.current = null;
     const from =
       local?.activeAudio != null
         ? audioTracks.findIndex((track) => track.id === local.activeAudio)
@@ -1955,7 +1965,8 @@ export function PlayerView() {
           startAt: posRef.current,
           session,
         });
-        if (opened) rememberSource(session.key, stream);
+        if (!opened) return;
+        rememberSource(session.key, stream);
         if (!alive.current) return;
         // The same session object is reused, so nothing else re-applies the
         // settings to the new mpv, which also has no addon subtitle track.
@@ -1966,26 +1977,37 @@ export function PlayerView() {
         pushPlaybackPrefs();
         setSurface(null);
         setSourceGen((value) => value + 1);
-        // Re-apply the subtitle choice to the new file: an addon track is
-        // re-added, an off choice stays off, and an embedded pick waits for
-        // the new file's track list (matched by lang, not the stale id).
+        // Re-apply choices through the pending-restore paths: they wait for
+        // the new file's tracks, so nothing races its FileLoaded. The live
+        // selection (not just the remembered one) is what carries over.
         const saved = rememberedSubtitle(session.key);
         if (priorLoaded?.url) {
-          const prior = priorLoaded;
-          void queueSub(() =>
-            api.player.subtitle(prior.url, prior.label ?? prior.lang),
-          )
-            .then(() => {
-              if (!alive.current) return;
-              setLoadedSub(prior);
-              setSelectedLang(priorLang);
-            })
-            .catch(() => undefined);
-        } else if (saved?.off) {
-          setSelectedLang(OFF);
-          void queueSub(() => send("sub", null));
+          pendingRestore.current = {
+            key: session.key,
+            saved: {
+              lang: priorLoaded.lang,
+              label: priorLoaded.label,
+              url: priorLoaded.url,
+              addon: priorLoaded.addon,
+            },
+          };
+        } else if (priorLang === OFF || saved?.off) {
+          pendingRestore.current = { key: session.key, saved: { lang: "", off: true } };
+        } else if (priorLang) {
+          const active = subTracks.find((track) => track.selected);
+          pendingRestore.current = {
+            key: session.key,
+            saved: { lang: priorLang, trackId: active?.id },
+          };
         } else if (saved && saved.trackId != null && !saved.url) {
           pendingRestore.current = { key: session.key, saved };
+        }
+        const activeAudio = audioTracks.find((track) => track.selected);
+        if (activeAudio) {
+          pendingAudio.current = {
+            key: session.key,
+            lang: langLabel(activeAudio.lang, activeAudio.label),
+          };
         }
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e), "error");
@@ -1994,6 +2016,7 @@ export function PlayerView() {
       }
     },
     [
+      audioTracks,
       loadedSub,
       local?.title,
       notify,
@@ -2003,6 +2026,7 @@ export function PlayerView() {
       resolveStream,
       selectedLang,
       send,
+      subTracks,
     ],
   );
 
@@ -2014,6 +2038,8 @@ export function PlayerView() {
   const resumeDropped = useCallback(async () => {
     const session = sessionRef.current;
     const source = playingSource;
+    const priorLoaded = loadedSub;
+    const priorLang = selectedLang;
     if (!session || !source) return false;
     try {
       const url = await resolveStream(source);
@@ -2025,15 +2051,51 @@ export function PlayerView() {
         session,
       });
       if (ok) {
-        // The dead player's addon track is gone with it.
+        // The dead player's addon track is gone with it; restore the live
+        // subtitle/audio choices onto the reopened file like a source switch.
         setLoadedSub(null);
         setSourceGen((value) => value + 1);
+        if (priorLoaded?.url) {
+          pendingRestore.current = {
+            key: session.key,
+            saved: {
+              lang: priorLoaded.lang,
+              label: priorLoaded.label,
+              url: priorLoaded.url,
+              addon: priorLoaded.addon,
+            },
+          };
+        } else if (priorLang === OFF) {
+          pendingRestore.current = { key: session.key, saved: { lang: "", off: true } };
+        } else if (priorLang) {
+          const active = subTracks.find((track) => track.selected);
+          pendingRestore.current = {
+            key: session.key,
+            saved: { lang: priorLang, trackId: active?.id },
+          };
+        }
+        const activeAudio = audioTracks.find((track) => track.selected);
+        if (activeAudio) {
+          pendingAudio.current = {
+            key: session.key,
+            lang: langLabel(activeAudio.lang, activeAudio.label),
+          };
+        }
       }
       return ok;
     } catch {
       return false;
     }
-  }, [local?.title, playRequest, playingSource, resolveStream]);
+  }, [
+    audioTracks,
+    local?.title,
+    loadedSub,
+    playRequest,
+    playingSource,
+    resolveStream,
+    selectedLang,
+    subTracks,
+  ]);
 
   useEffect(() => {
     if ((!dropped && !dead) || retrying.current) return;
@@ -2312,25 +2374,86 @@ export function PlayerView() {
   const subRestored = useRef<string | null>(null);
   const pendingRestore = useRef<{ key: string; saved: SubtitleMemory } | null>(null);
 
-  // After a source switch the new file's tracks arrive over a few ticks:
-  // apply the remembered embedded pick once a matching track exists (by id,
-  // else by language), never by blindly re-sending the old file's id.
+  // After a source switch (or a dropped-stream resume) the new file's tracks
+  // arrive over a few ticks: apply the pending choice once they land.
+  // Embedded picks match by language first, never by blindly re-sending the
+  // old file's numeric id; nothing may race the new file's FileLoaded, so
+  // addon/off restores also wait for playback to be live. A pending entry
+  // expires on session change, on a manual pick, or once settled tracks
+  // hold no match, so it can never fire stale over a later choice.
   useEffect(() => {
     const pending = pendingRestore.current;
+    if (!pending) return;
     const key = session?.key;
-    if (!pending || !key || pending.key !== key) return;
+    if (!key || pending.key !== key) {
+      pendingRestore.current = null;
+      return;
+    }
+    if (manualSub.current === key) {
+      pendingRestore.current = null;
+      return;
+    }
     const saved = pending.saved;
-    const track =
-      subTracks.find((candidate) => !candidate.external && candidate.id === saved.trackId) ??
-      subTracks.find(
-        (candidate) => !candidate.external && langLabel(candidate.lang) === saved.lang,
+    if (saved.url) {
+      if (!local?.playing) return;
+      pendingRestore.current = null;
+      const choice: LoadedSub = {
+        lang: saved.lang,
+        label: saved.label,
+        url: saved.url,
+        addon: saved.addon,
+      };
+      setLoadedSub(choice);
+      setSelectedLang(saved.lang);
+      void queueSub(() => api.player.subtitle(saved.url as string, saved.label ?? saved.lang)).catch(
+        () => {
+          if (alive.current) setLoadedSub(null);
+        },
       );
-    if (!track) return;
+      return;
+    }
+    if (saved.off) {
+      if (!local?.playing) return;
+      pendingRestore.current = null;
+      setLoadedSub(null);
+      setSelectedLang(OFF);
+      void queueSub(() => send("sub", null));
+      return;
+    }
+    if (subTracks.length === 0) return;
+    const track =
+      subTracks.find(
+        (candidate) =>
+          !candidate.external && saved.lang && langLabel(candidate.lang, candidate.label) === saved.lang,
+      ) ??
+      subTracks.find(
+        (candidate) =>
+          !candidate.external && !saved.lang && saved.trackId != null && candidate.id === saved.trackId,
+      );
     pendingRestore.current = null;
+    if (!track) return;
     setLoadedSub(null);
     setSelectedLang(langLabel(track.lang, track.label));
     void queueSub(() => send("sub", track.id));
-  }, [session?.key, subTracks, queueSub, send]);
+  }, [session?.key, subTracks, local?.playing, queueSub, send]);
+
+  // The audio counterpart: re-pick the live audio language on the new file.
+  useEffect(() => {
+    const pending = pendingAudio.current;
+    if (!pending) return;
+    const key = session?.key;
+    if (!key || pending.key !== key) {
+      pendingAudio.current = null;
+      return;
+    }
+    if (audioTracks.length === 0 || !local?.playing) return;
+    const matches = (candidate: (typeof audioTracks)[number]) =>
+      langLabel(candidate.lang, candidate.label) === pending.lang;
+    const track = audioTracks.find(matches);
+    const already = audioTracks.some((candidate) => candidate.selected && matches(candidate));
+    pendingAudio.current = null;
+    if (track && !already) void send("audio", track.id);
+  }, [session?.key, audioTracks, local?.playing, send]);
   const playerReady = Boolean(local);
   useEffect(() => {
     const key = session?.key;
@@ -2346,9 +2469,19 @@ export function PlayerView() {
     }
     setSelectedLang(langLabel(saved.lang));
     if (saved.trackId != null) {
-      const id = saved.trackId;
+      if (subTracks.length === 0) {
+        // Tracks have not landed yet: sending the old file's id now would be
+        // rejected (or pick a different language). Wait for them instead.
+        pendingRestore.current = { key, saved };
+        return;
+      }
+      const track =
+        subTracks.find(
+          (candidate) =>
+            !candidate.external && saved.lang && langLabel(candidate.lang, candidate.label) === saved.lang,
+        ) ?? subTracks.find((candidate) => candidate.id === saved.trackId);
       setLoadedSub(null);
-      void queueSub(() => send("sub", id));
+      void queueSub(() => send("sub", track?.id ?? saved.trackId));
       return;
     }
     if (!saved.url) return;
@@ -2358,7 +2491,7 @@ export function PlayerView() {
       // A failed restore must not keep claiming the track is loaded.
       setLoadedSub(null);
     });
-  }, [session?.key, playerReady, queueSub, send]);
+  }, [session?.key, playerReady, queueSub, send, subTracks]);
 
   // The addon hunt runs beside the stream, so the track it found is handed over
   // as the file opens. mpv turns away a track until a file is live, so each
@@ -2460,6 +2593,9 @@ export function PlayerView() {
           (["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName) &&
             !(target instanceof HTMLInputElement && target.type === "range")));
       if (typing) return;
+      // Any key wakes the chrome, even one with no shortcut: Tab/Shift from
+      // body focus never reach the player root's own key handler.
+      bump();
       const key = event.key;
       // A focused range input owns its arrows; seeking from here would fight it.
       if (target instanceof HTMLInputElement && target.type === "range") {
@@ -2626,8 +2762,9 @@ export function PlayerView() {
       await queueSub(() => api.player.subtitle(selected, name));
       if (!alive.current || seq !== subSeq.current) return;
       if (session !== (sessionRef.current?.key ?? null)) return;
-      setLoadedSub(null);
-      setSelectedLang(null);
+      setLoadedSub({ lang: name, label: name, url: selected, addon: "File" });
+      setSelectedLang(name);
+      rememberSubtitle(session, { lang: name, url: selected, label: name });
       notify(`Loaded ${name}`, "success");
     } catch (e) {
       // The picker can outlive the screen, and its failure is then expected.
