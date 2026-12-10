@@ -244,9 +244,15 @@ fn tmdb_kind(media_type: &str) -> &'static str {
 async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) -> Vec<MetaPreview> {
     let count = items.len();
     let mut set = tokio::task::JoinSet::new();
+    // Bounded fan-out: home rows enrich in parallel, so cap total detail calls.
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     for (slot, item) in items.into_iter().enumerate() {
         let (client, key) = (client.clone(), key.to_string());
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            continue;
+        };
         set.spawn(async move {
+            let _permit = permit;
             let Some((kind, tmdb_id)) = item
                 .id
                 .strip_prefix("tmdb:")
@@ -383,6 +389,7 @@ async fn logo_for(
 /// TMDB list payloads carry no title art, so the row on screen asks for it.
 async fn attach_logos(client: &reqwest::Client, key: &str, items: &mut [MetaPreview]) {
     let mut set = tokio::task::JoinSet::new();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     for (slot, item) in items.iter().enumerate() {
         let Some((kind, tmdb_id)) = item.id.strip_prefix("tmdb:").and_then(|r| r.split_once(':'))
         else {
@@ -390,7 +397,11 @@ async fn attach_logos(client: &reqwest::Client, key: &str, items: &mut [MetaPrev
         };
         let (kind, tmdb_id) = (kind.to_string(), tmdb_id.to_string());
         let (client, key) = (client.clone(), key.to_string());
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            continue;
+        };
         set.spawn(async move {
+            let _permit = permit;
             (slot, logo_for(&client, &key, &kind, &tmdb_id).await)
         });
     }

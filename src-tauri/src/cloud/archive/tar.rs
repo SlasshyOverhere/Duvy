@@ -915,6 +915,9 @@ impl<'a, R: RangeReader> ChunkedReader<'a, R> {
         if bytes.is_empty() {
             return Err("the archive ended early".into());
         }
+        if bytes.len() as u64 > end - self.position + 1 {
+            return Err("the archive read returned more bytes than requested".into());
+        }
         self.position += bytes.len() as u64;
         Ok(Some(bytes))
     }
@@ -934,6 +937,13 @@ async fn read_archive<R: RangeReader>(reader: &R, size: u64) -> Result<Vec<u8>, 
             .map_err(|error| format!("Could not read the archive: {error}"))?;
         if chunk.is_empty() {
             return Err("the archive ended early".into());
+        }
+        if chunk.len() as u64 != end - position + 1 {
+            return Err(format!(
+                "the archive read returned {} of {} bytes",
+                chunk.len(),
+                end - position + 1
+            ));
         }
         bytes.extend_from_slice(&chunk);
         position += chunk.len() as u64;
@@ -956,6 +966,9 @@ async fn read_to_eof<R: RangeReader>(reader: &R, limit: u64) -> Result<Vec<u8>, 
             .map_err(|error| format!("Could not read the archive: {error}"))?;
         if chunk.is_empty() {
             return Ok(bytes);
+        }
+        if chunk.len() as u64 > CHUNK {
+            return Err("the archive read returned more bytes than requested".into());
         }
         let short = (chunk.len() as u64) < CHUNK;
         bytes.extend_from_slice(&chunk);

@@ -842,7 +842,14 @@ pub fn run() {
             // SlasshyVault parity: poll Drive for new files in the background.
             tauri::async_runtime::spawn(cloud::scan::background_poll(app.handle().clone()));
             // Orphan `.part` files and week-old finished download jobs.
-            cloud::downloads::startup_cleanup(app.handle(), &data_dir);
+            // Off the setup path: the sweep reads directories and the database.
+            {
+                let handle = app.handle().clone();
+                let dir = data_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    cloud::downloads::startup_cleanup(&handle, &dir);
+                });
+            }
             // Cinemeta ships by default, the way Stremio and Nuvio do it.
             tauri::async_runtime::spawn(commands::seed_default_addons(app.handle().clone()));
 

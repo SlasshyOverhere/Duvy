@@ -40,9 +40,31 @@ const DEFAULT_ADDONS: &[&str] = &["https://v3-cinemeta.strem.io"];
 // ---------------------------------------------------------------------------
 
 fn parse_manifest(addon: &StoredAddon) -> Manifest {
-    // Deserialized straight from the stored value: cloning the whole manifest
-    // per catalog row would copy the entire JSON tree on every home load.
-    Manifest::deserialize(&addon.manifest).unwrap_or_default()
+    // Deserialized straight from the stored value, cached by content hash:
+    // hot commands re-read every manifest per keystroke otherwise.
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Manifest>>> = OnceLock::new();
+    let text = addon.manifest.to_string();
+    let mut hasher = DefaultHasher::new();
+    addon.url.hash(&mut hasher);
+    text.hash(&mut hasher);
+    let key = format!("{}:{:x}", addon.url, hasher.finish());
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(manifest) = map.get(&key)
+    {
+        return manifest.clone();
+    }
+    let manifest = Manifest::deserialize(&addon.manifest).unwrap_or_default();
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, manifest.clone());
+    }
+    manifest
 }
 
 pub(crate) fn load_settings(state: &AppState) -> Settings {
