@@ -95,10 +95,15 @@ pub fn mark(label: impl AsRef<str>) {
     if state.bytes > LIMIT
         && let Some(path) = &state.file
     {
-        let _ = std::fs::remove_file(path);
-        // Re-created owner-only, not with the umask default.
-        crate::owner_only(path);
-        state.bytes = 0;
+        if std::fs::remove_file(path).is_ok() {
+            // Re-created owner-only, not with the umask default.
+            crate::owner_only(path);
+            state.bytes = 0;
+        } else {
+            // File locked (AV tailing it): retry rotation on the next mark
+            // instead of pretending the file is empty.
+            state.bytes = LIMIT;
+        }
     }
 }
 

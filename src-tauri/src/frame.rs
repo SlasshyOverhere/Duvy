@@ -112,6 +112,7 @@ pub fn base64(bytes: &[u8]) -> String {
 pub async fn preview(source: &str, seconds: f64) -> Result<String, String> {
     // The scratch decoder must obey the same source policy as the player.
     crate::player::validate_media_url(source)?;
+    sweep_stale_dirs();
     let key = frame_key(source, seconds);
     if let Some(hit) = cached(key) {
         return Ok(hit);
@@ -198,6 +199,38 @@ impl Drop for Slot {
     }
 }
 
+/// A crash or kill mid-preview orphans its temp folder (Drop never runs).
+/// Sweep other processes' leftovers older than an hour.
+fn sweep_stale_dirs() {
+    let ours = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("duvy-frame-") else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next() else {
+            continue;
+        };
+        if pid == ours {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .is_some_and(|modified| {
+                modified.elapsed().is_ok_and(|age| age.as_secs() > 3600)
+            });
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Removes the folder once the core is torn down, including on an error path.
 struct Cleanup(PathBuf);
 
@@ -217,9 +250,14 @@ async fn decode(source: &str, at: f64) -> Result<String, String> {
     };
 
     let source = source.to_owned();
+    // The permit moves into the blocking task: a timeout cannot cancel the
+    // decode, so its slot is held until the scratch core actually exits.
     match tokio::time::timeout(
         DECODE_TIMEOUT,
-        tokio::task::spawn_blocking(move || grab(&source, at)),
+        tokio::task::spawn_blocking(move || {
+            let _slot = _slot;
+            grab(&source, at)
+        }),
     )
     .await
     {

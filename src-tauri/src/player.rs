@@ -1644,6 +1644,7 @@ fn spawn_ticker(args: TickerArgs) {
             let mut send: Option<Snapshot> = None;
             let state;
             let mut stalled = false;
+            let mut first_frame: Option<f64> = None;
             let tick = match snapshot.lock() {
                 Ok(mut snap) => {
                     // The first tick with a real position is the moment the
@@ -1651,7 +1652,7 @@ fn spawn_ticker(args: TickerArgs) {
                     if !started && snap.position > 0.0 {
                         started = true;
                         snap.started = true;
-                        crate::playback_log::mark(format!("first frame at {:.2}s", snap.position));
+                        first_frame = Some(snap.position);
                     }
                     let now = Instant::now();
                     if !snap.playing || snap.paused || snap.ended {
@@ -1679,6 +1680,10 @@ fn spawn_ticker(args: TickerArgs) {
                 }
                 Err(_) => break,
             };
+            // Logged after the snapshot guard drops: mark does file IO.
+            if let Some(at) = first_frame {
+                crate::playback_log::mark(format!("first frame at {at:.2}s"));
+            }
             if stalled {
                 if reopen(&recovery, &mpv, &snapshot, &url) {
                     crate::playback_log::mark("picture frozen, reopened the stream");

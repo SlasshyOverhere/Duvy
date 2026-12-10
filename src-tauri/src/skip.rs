@@ -94,7 +94,10 @@ pub async fn skip_lookup(
     episode: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Option<SkipEntry>, String> {
-    if !imdb_id.starts_with("tt") || !imdb_id[2..].bytes().all(|b| b.is_ascii_digit()) {
+    if !imdb_id.starts_with("tt")
+        || imdb_id[2..].is_empty()
+        || !imdb_id[2..].bytes().all(|b| b.is_ascii_digit())
+    {
         return Ok(None);
     }
     let mut url = format!("{INTRODB}?imdb_id={imdb_id}");
@@ -102,7 +105,9 @@ pub async fn skip_lookup(
         (Some(season), Some(episode)) => {
             url.push_str(&format!("&season={season}&episode={episode}"))
         }
-        _ => url.push_str("&is_movie=true"),
+        (None, None) => url.push_str("&is_movie=true"),
+        // Half an episode address is not a movie either.
+        _ => return Ok(None),
     }
     let response = state
         .http
@@ -126,10 +131,12 @@ pub async fn skip_lookup(
 fn from_segments(value: &serde_json::Value) -> SkipEntry {
     let seg = |key: &str| -> Option<(f64, f64)> {
         let seg = value.get(key)?;
-        Some((
-            seg.get("start_sec")?.as_f64()?,
-            seg.get("end_sec")?.as_f64()?,
-        ))
+        let start = seg.get("start_sec")?.as_f64()?;
+        let end = seg.get("end_sec")?.as_f64()?;
+        // Community data is untrusted: backwards or non-finite windows would
+        // seek the viewer to nowhere.
+        (start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
+            .then_some((start, end))
     };
     let mut entry = SkipEntry::default();
     if let Some((start, end)) = seg("recap") {
