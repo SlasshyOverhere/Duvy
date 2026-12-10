@@ -1108,6 +1108,28 @@ fn unreadable_settings_are_not_replaced_by_defaults() {
 }
 
 #[test]
+fn a_corrupt_plaintext_row_is_not_sealed_into_the_store() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('broken', 'not json')",
+        [],
+    )
+    .expect("plaintext row");
+
+    assert!(matches!(
+        db::read_secret_kv(&conn, "broken"),
+        Err(crate::secret::SecretError::Decode(_))
+    ));
+    let raw: String = conn
+        .query_row("SELECT value FROM settings WHERE key = 'broken'", [], |row| {
+            row.get(0)
+        })
+        .expect("row survives");
+    assert_eq!(raw, "not json", "corrupt row is left untouched, not sealed");
+}
+
+#[test]
 fn a_fresh_install_is_not_an_unreadable_row() {
     let temp = TempDb::new();
     let conn = temp.open();

@@ -128,7 +128,7 @@ mod backend {
         match entry(key)?.get_password() {
             Ok(value) => Ok(value),
             Err(keyring::Error::NoEntry) => Err(SecretError::Absent),
-            Err(error) => Err(SecretError::Decode(error.to_string())),
+            Err(error) => Err(SecretError::Store(error.to_string())),
         }
     }
 

@@ -1066,12 +1066,15 @@ pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, Sec
     } else {
         raw
     };
+    // Parse before sealing: a corrupt row stays inspectable instead of being
+    // cemented into the protected store and failing every future read.
+    let parsed = parse(key, plain.clone())?;
     secret::store(key, &plain)?;
     conn.execute(
         "UPDATE settings SET value = ?2 WHERE key = ?1",
         params![key, secret::marker()],
     )?;
-    parse(key, plain)
+    Ok(parsed)
 }
 
 fn read_row(conn: &Connection, key: &str) -> Result<Option<String>, SecretError> {
