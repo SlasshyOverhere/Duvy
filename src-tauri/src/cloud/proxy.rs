@@ -344,6 +344,9 @@ async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
             return Ok(buffer);
         }
         buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > MAX_HEAD {
+            return Err(());
+        }
         if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
             return Ok(buffer);
         }
@@ -521,7 +524,7 @@ async fn serve(
                 status,
                 reason,
                 &[("Content-Type".into(), "text/plain".into())],
-                error.as_bytes(),
+                if head { b"" } else { error.as_bytes() },
             )
             .await;
             return;
@@ -552,7 +555,9 @@ async fn serve(
             };
             headers.push(("Content-Length".into(), length.to_string()));
         }
-        if requested {
+        // An open-ended unknown span has no end to report; u64::MAX here
+        // would be a lie the player parses as a real offset.
+        if requested && span.end != OPEN_END {
             let total = total
                 .map(|total| total.to_string())
                 .unwrap_or_else(|| "*".into());
@@ -668,11 +673,12 @@ async fn fetch_range(
     end: u64,
 ) -> Result<reqwest::Response, String> {
     if let Some(url) = &upstream.url {
-        return super::ddl::url_range_response(state, url, start, end).await;
+        let response = super::ddl::url_range_response(state, url, start, end).await?;
+        return check_upstream_range(response, start);
     }
     let file_id = &upstream.source;
     match drive::get_range_response(state, file_id, start, end).await {
-        Ok(response) => Ok(response),
+        Ok(response) => check_upstream_range(response, start),
         Err(error) if error.contains(" 401 ") => {
             // P0 exposes no forced refresh: re-reading the token refreshes it
             // only if it aged out, and a second 401 becomes a clear 502.
@@ -681,12 +687,42 @@ async fn fetch_range(
                     "Drive refused the stream and the token could not be refreshed: {error}"
                 ));
             }
-            drive::get_range_response(state, file_id, start, end)
+            let response = drive::get_range_response(state, file_id, start, end)
                 .await
-                .map_err(|error| format!("Drive refused the stream after a token retry: {error}"))
+                .map_err(|error| format!("Drive refused the stream after a token retry: {error}"))?;
+            check_upstream_range(response, start)
         }
         Err(error) => Err(error),
     }
+}
+
+/// The synthesized response assumes the body starts at start. A 200 for a
+/// nonzero start (or a 206 starting elsewhere) would stream the wrong
+/// bytes under the right label, so refuse it instead.
+fn check_upstream_range(
+    response: reqwest::Response,
+    start: u64,
+) -> Result<reqwest::Response, String> {
+    let status = response.status().as_u16();
+    if status == 200 {
+        if start != 0 {
+            return Err("The upstream ignored the requested range.".into());
+        }
+        return Ok(response);
+    }
+    if status == 206 {
+        if let Some(range) = upstream_header(&response, "content-range") {
+            let range_start = range
+                .strip_prefix("bytes ")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|first| first.trim().parse::<u64>().ok());
+            if range_start != Some(start) {
+                return Err("The upstream answered a different range.".into());
+            }
+        }
+        return Ok(response);
+    }
+    Err(format!("The upstream answered {status} for that byte range."))
 }
 
 fn upstream_header(response: &reqwest::Response, name: &str) -> Option<String> {

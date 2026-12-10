@@ -440,6 +440,9 @@ impl<'a> TarParser<'a> {
                     ));
                 }
                 let name = if let Some(path) = self.pending_pax_path.take() {
+                    // A pax path wins over a GNU long name for this entry;
+                    // drop the loser instead of leaking it to the next one.
+                    self.pending_long_name = None;
                     path
                 } else if let Some(name) = self.pending_long_name.take() {
                     name
@@ -688,7 +691,7 @@ fn parse_pax_records(data: &[u8]) -> Vec<(String, String)> {
         let Some(end) = start.checked_add(length) else {
             break;
         };
-        if length == 0 || end > data.len() {
+        if length == 0 || end > data.len() || end < index + 1 {
             break;
         }
         let mut record = &data[index + 1..end];

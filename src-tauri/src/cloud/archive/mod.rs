@@ -200,8 +200,10 @@ impl<W: std::io::Write, F: FnMut() -> bool> CancelWriter<W, F> {
 impl<W: std::io::Write, F: FnMut() -> bool> std::io::Write for CancelWriter<W, F> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if (self.cancelled)() {
+            // BrokenPipe, not Interrupted: write_all retries the latter
+            // forever, which would busy-loop instead of stopping.
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::BrokenPipe,
                 "cancelled",
             ));
         }
@@ -209,12 +211,8 @@ impl<W: std::io::Write, F: FnMut() -> bool> std::io::Write for CancelWriter<W, F
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if (self.cancelled)() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "cancelled",
-            ));
-        }
+        // Bytes already written still flush cleanly after a cancel; callers
+        // poll the cancel flag for the outcome.
         self.inner.flush()
     }
 }

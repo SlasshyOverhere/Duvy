@@ -265,9 +265,32 @@ pub(crate) async fn url_range_bytes(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let wanted = (end - start + 1) as usize;
-    let bytes = crate::read_capped(response, wanted).await.map_err(|error| {
-        format!("The direct link sent an unreadable byte range: {error}")
-    })?;
+    // A 200 reply carries the whole file: take only the wanted window and
+    // stop instead of rejecting (or reading) the rest.
+    let bytes = if status == 200 {
+        let mut response = response;
+        let mut buf = Vec::with_capacity(wanted.min(1 << 20));
+        while buf.len() < wanted {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (wanted - buf.len()).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(format!(
+                        "The direct link sent an unreadable byte range: {}",
+                        crate::redact::text(&error.without_url().to_string())
+                    ));
+                }
+            }
+        }
+        buf
+    } else {
+        crate::read_capped(response, wanted).await.map_err(|error| {
+            format!("The direct link sent an unreadable byte range: {error}")
+        })?
+    };
     validate_range(status, content_range.as_deref(), start, end, bytes.len())?;
     Ok(bytes[..wanted].to_vec())
 }
