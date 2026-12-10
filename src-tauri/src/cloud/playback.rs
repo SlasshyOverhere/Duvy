@@ -374,7 +374,7 @@ async fn prepare_deflate(
         state.cloud.cache.pin(&path);
         return Ok(path);
     }
-    let prepare = state.cloud.cache.begin(&config, &key)?;
+    let prepare = state.cloud.cache.begin(&config, &key).await?;
     let path = download_and_extract(app, state, id, entry, ddl_url, prepare).await?;
     // Bound the cache after the new entry is in place.
     if let Err(error) = state.cloud.cache.enforce(&config) {
@@ -498,7 +498,7 @@ async fn prepare_extract_only(
         state.cloud.cache.pin(&path);
         return Ok(path);
     }
-    let prepare = state.cloud.cache.begin(&config, &key)?;
+    let prepare = state.cloud.cache.begin(&config, &key).await?;
     let total = entry.uncompressed_size;
 
     let parsed = parse::parse_file_name(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {

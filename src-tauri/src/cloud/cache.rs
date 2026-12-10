@@ -45,8 +45,8 @@ impl CacheConfig {
         };
         Self {
             directory,
-            max_bytes: settings.archive_cache_max_gb.max(1) as u64 * GIB,
-            expiry_seconds: settings.archive_cache_expiry_days.max(1) as u64 * 86_400,
+            max_bytes: settings.archive_cache_max_gb.clamp(1, 1024) as u64 * GIB,
+            expiry_seconds: settings.archive_cache_expiry_days.clamp(1, 3650) as u64 * 86_400,
         }
     }
 }
@@ -167,10 +167,26 @@ struct CacheEntry {
 /// the eviction policy.
 #[derive(Clone, Default)]
 pub(crate) struct ArchiveCache {
-    active: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Refcounted pins: two holders of one file must not unpin each other.
+    active: Arc<Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    /// One in-flight prepare per cache key: a second begin removes the
+    /// first's temp files and corrupts its extraction.
+    key_locks: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>>,
     /// Bumped to cancel the prepare in flight.
     cancel: Arc<AtomicU64>,
     policy: Arc<Mutex<()>>,
+}
+
+fn bump_pin(active: &mut std::collections::HashMap<PathBuf, usize>, path: &Path, up: bool) {
+    let count = active.entry(path.to_path_buf()).or_insert(0);
+    if up {
+        *count += 1;
+    } else if *count <= 1 {
+        active.remove(path);
+        return;
+    } else {
+        *count -= 1;
+    }
 }
 
 impl ArchiveCache {
@@ -187,21 +203,38 @@ impl ArchiveCache {
 
     /// Reserves the temp and final paths for one extraction. The returned guard
     /// removes a partial file on failure and pins the final file on success.
-    pub(crate) fn begin(&self, config: &CacheConfig, key: &CacheKey) -> Result<Prepare, String> {
+    pub(crate) async fn begin(
+        &self,
+        config: &CacheConfig,
+        key: &CacheKey,
+    ) -> Result<Prepare, String> {
         std::fs::create_dir_all(&config.directory).map_err(|error| {
             format!(
                 "The Cloud cache directory could not be created ({}): {error}",
                 config.directory.display()
             )
         })?;
+        // Serialize prepares for the same entry: the second begin must not
+        // delete the first one's temp files mid-download.
+        let lock = {
+            let mut locks = super::lock(&self.key_locks);
+            locks
+                .entry(key.file_name())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+                .clone()
+        };
+        let commit = lock
+            .acquire_owned()
+            .await
+            .map_err(|_| "The cache prepare lock is closed.".to_string())?;
         let paths = CachePaths::for_key(config, key);
         // A leftover temp file from a crash is not in use.
         let _ = std::fs::remove_file(&paths.part);
         let _ = std::fs::remove_file(&paths.download);
         {
             let mut active = super::lock(&self.active);
-            active.insert(paths.part.clone());
-            active.insert(paths.media.clone());
+            bump_pin(&mut active, &paths.part, true);
+            bump_pin(&mut active, &paths.media, true);
         }
         Ok(Prepare {
             paths,
@@ -209,12 +242,18 @@ impl ArchiveCache {
             cancel: Arc::clone(&self.cancel),
             generation: self.cancel.load(Ordering::SeqCst),
             finished: false,
+            _commit: Some(commit),
         })
     }
 
     /// Keeps an already-cached path from being evicted while it plays.
     pub(crate) fn pin(&self, path: &Path) {
-        super::lock(&self.active).insert(path.to_path_buf());
+        bump_pin(&mut super::lock(&self.active), path, true);
+    }
+
+    /// Drops one pin; the file becomes evictable when the last one goes.
+    pub(crate) fn release(&self, path: &Path) {
+        bump_pin(&mut super::lock(&self.active), path, false);
     }
 
     /// Releases every pin: called when playback stops.
@@ -295,7 +334,7 @@ impl ArchiveCache {
     }
 
     fn is_active(&self, path: &Path) -> bool {
-        super::lock(&self.active).contains(path)
+        super::lock(&self.active).contains_key(path)
     }
 
     fn clean_orphans(&self, config: &CacheConfig) {
@@ -313,7 +352,7 @@ impl ArchiveCache {
             let is_temp = (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
                 && is_cache_media_name(&name);
             if is_temp {
-                if !active.contains(&path) {
+                if !active.contains_key(&path) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
@@ -334,10 +373,12 @@ impl ArchiveCache {
 /// The guard around one extraction: `.part` in, atomic rename out.
 pub(crate) struct Prepare {
     paths: CachePaths,
-    active: Arc<Mutex<HashSet<PathBuf>>>,
+    active: Arc<Mutex<std::collections::HashMap<PathBuf, usize>>>,
     cancel: Arc<AtomicU64>,
     generation: u64,
     finished: bool,
+    /// Held for the whole prepare: one extraction per cache key at a time.
+    _commit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Prepare {
@@ -362,6 +403,8 @@ impl Prepare {
             size_bytes: size,
         };
         write_meta(&self.paths.meta, &meta)?;
+        // Windows rename will not replace an existing destination.
+        let _ = std::fs::remove_file(&self.paths.media);
         std::fs::rename(&self.paths.part, &self.paths.media).map_err(|error| {
             format!(
                 "The extracted entry could not be moved into the cache: {error}"
@@ -377,9 +420,9 @@ impl Drop for Prepare {
         let _ = std::fs::remove_file(&self.paths.download);
         {
             let mut active = super::lock(&self.active);
-            active.remove(&self.paths.part);
+            bump_pin(&mut active, &self.paths.part, false);
             if !self.finished {
-                active.remove(&self.paths.media);
+                bump_pin(&mut active, &self.paths.media, false);
             }
         }
         if !self.finished {
@@ -451,7 +494,12 @@ fn read_meta(path: &Path) -> Option<CacheMeta> {
 
 fn write_meta(path: &Path, meta: &CacheMeta) -> Result<(), String> {
     let json = serde_json::to_vec(meta).map_err(|error| error.to_string())?;
-    std::fs::write(path, json)
+    // Temp-then-rename: a concurrent reader never sees a partial sidecar.
+    let tmp = with_suffix(path, ".tmp");
+    std::fs::write(&tmp, json)
+        .map_err(|error| format!("The Cloud cache metadata could not be written: {error}"))?;
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)
         .map_err(|error| format!("The Cloud cache metadata could not be written: {error}"))
 }
 
@@ -530,6 +578,15 @@ mod tests {
         }
     }
 
+    fn begin(cache: &ArchiveCache, config: &CacheConfig, key: &CacheKey) -> Prepare {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(cache.begin(config, key))
+            .unwrap()
+    }
+
     fn key(path: &str) -> CacheKey {
         CacheKey::new("archive-1", path, 0x1234_5678, 100, "mkv")
     }
@@ -585,7 +642,7 @@ mod tests {
         let cache = ArchiveCache::default();
         let key = key("Show/S01E01.mkv");
 
-        let prepare = cache.begin(&config, &key).unwrap();
+        let prepare = begin(&cache, &config, &key);
         std::fs::write(prepare.part_path(), b"extracted").unwrap();
         let path = prepare.finalize(9).unwrap();
 
@@ -606,7 +663,7 @@ mod tests {
         let cache = ArchiveCache::default();
         let key = key("Show/S01E01.mkv");
 
-        let prepare = cache.begin(&config, &key).unwrap();
+        let prepare = begin(&cache, &config, &key);
         std::fs::write(prepare.part_path(), b"half").unwrap();
         std::fs::write(prepare.download_path(), b"compressed").unwrap();
         let part = prepare.part_path().to_path_buf();
@@ -624,13 +681,13 @@ mod tests {
         let config = temp.config(GIB, 86_400);
         let cache = ArchiveCache::default();
 
-        let prepare = cache.begin(&config, &key("a.mkv")).unwrap();
+        let prepare = begin(&cache, &config, &key("a.mkv"));
         assert!(!prepare.is_cancelled());
         cache.cancel();
         assert!(prepare.is_cancelled());
         drop(prepare);
         // A new prepare starts uncancelled.
-        let next = cache.begin(&config, &key("b.mkv")).unwrap();
+        let next = begin(&cache, &config, &key("b.mkv"));
         assert!(!next.is_cancelled());
     }
 
