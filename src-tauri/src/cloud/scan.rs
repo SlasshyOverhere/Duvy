@@ -1721,12 +1721,54 @@ async fn ancestor_names(
     tracked: &HashSet<String>,
     cache: &mut std::collections::HashMap<String, (String, Vec<String>)>,
 ) -> Vec<String> {
-    let mut upward: Vec<String> = Vec::new();
+    // First-parent chain as the fallback when no tracked ancestor is
+    // reachable (the repair path passes row folders that may not be Drive
+    // ancestors of the file at all).
+    let mut fallback: Vec<String> = Vec::new();
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut current: Option<String> = file.parents.first().cloned();
+        while let Some(id) = current {
+            if tracked.contains(&id) || !seen.insert(id.clone()) {
+                break;
+            }
+            let (name, parents) = match cache.get(&id) {
+                Some(hit) => hit.clone(),
+                None => match drive::file_meta(state, &id).await {
+                    Ok(meta) => {
+                        let hit = (meta.name.clone(), meta.parents.clone());
+                        cache.insert(id.clone(), hit.clone());
+                        hit
+                    }
+                    Err(_) => break,
+                },
+            };
+            fallback.push(name);
+            current = parents.first().cloned();
+            if fallback.len() > MAX_DEPTH {
+                break;
+            }
+        }
+        fallback.reverse();
+    }
+
+    // Multi-parent files: search every parent chain for the tracked root
+    // instead of trusting parents.first() to lead there.
+    use std::collections::VecDeque;
+    let mut queue: VecDeque<(String, Vec<String>)> = file
+        .parents
+        .iter()
+        .cloned()
+        .map(|id| (id, Vec::new()))
+        .collect();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut current: Option<String> = file.parents.first().cloned();
-    while let Some(id) = current {
-        if tracked.contains(&id) || !seen.insert(id.clone()) {
-            break;
+    while let Some((id, mut upward)) = queue.pop_front() {
+        if tracked.contains(&id) {
+            upward.reverse();
+            return upward;
+        }
+        if !seen.insert(id.clone()) || upward.len() > MAX_DEPTH {
+            continue;
         }
         let (name, parents) = match cache.get(&id) {
             Some(hit) => hit.clone(),
@@ -1736,17 +1778,15 @@ async fn ancestor_names(
                     cache.insert(id.clone(), hit.clone());
                     hit
                 }
-                Err(_) => break,
+                Err(_) => continue,
             },
         };
         upward.push(name);
-        current = parents.first().cloned();
-        if upward.len() > MAX_DEPTH {
-            break;
+        for parent in parents {
+            queue.push_back((parent, upward.clone()));
         }
     }
-    upward.reverse();
-    upward
+    fallback
 }
 
 async fn under_tracked(
