@@ -1936,7 +1936,8 @@ pub async fn stremio_sign_out(app: AppHandle) -> Result<(), String> {
     ) {
         return Err("Sign out cancelled".into());
     }
-    crate::db_blocking(app, crate::stremio_sync::sign_out).await
+    let state = app.state::<AppState>();
+    crate::stremio_sync::sign_out(&state).await
 }
 
 #[tauri::command]

@@ -78,6 +78,17 @@ fn canonical(provider: &str) -> Option<&'static str> {
         .find(|known| *known == id)
 }
 
+fn load_keys_strict(state: &AppState) -> Result<serde_json::Map<String, Value>, String> {
+    let conn = state.db.conn();
+    let Some(value) = db::read_secret_kv(&conn, KEY_BLOB).map_err(|e| e.to_string())? else {
+        return Ok(Default::default());
+    };
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "the stored debrid keys could not be read".to_string())
+}
+
 fn load_keys(state: &AppState) -> serde_json::Map<String, Value> {
     let conn = state.db.conn();
     db::read_secret_kv(&conn, KEY_BLOB)
@@ -132,14 +143,18 @@ pub async fn set_key(
     let id = canonical(&provider).ok_or("Unknown debrid provider.")?;
     let key = key.trim().to_string();
 
-    let mut keys = load_keys(state.inner());
     if key.is_empty() {
+        let mut keys = load_keys_strict(state.inner())?;
         keys.remove(id);
         return store_keys(state.inner(), &keys);
     }
 
     let http = state.http.clone();
     verify_key(&http, id, &key).await?;
+    // Read after the network call, with no await before the store: a snapshot
+    // taken earlier would silently drop keys saved in the meantime. A read
+    // failure aborts instead of overwriting every key with an empty map.
+    let mut keys = load_keys_strict(state.inner())?;
     keys.insert(id.to_string(), Value::String(key));
     store_keys(state.inner(), &keys)
 }
@@ -827,9 +842,27 @@ async fn rd_resolve(
         let state = parse_rd_info(&info);
         match state.status.as_str() {
             "downloaded" => {
-                let link = state.links.first().ok_or_else(|| {
-                    "Real-Debrid marked the torrent ready but returned no link.".to_string()
-                })?;
+                // Honor the requested file: links line up with the files (or
+                // with its video files), positionally.
+                let picked = pick_video(&state.files, hint);
+                let link = picked
+                    .and_then(|file| {
+                        let pos = state.files.iter().position(|f| f.key == file.key)?;
+                        if state.links.len() == state.files.len() {
+                            state.links.get(pos)
+                        } else {
+                            let vpos = state
+                                .files
+                                .iter()
+                                .filter(|f| is_video(&f.name))
+                                .position(|f| f.key == file.key)?;
+                            state.links.get(vpos).or_else(|| state.links.first())
+                        }
+                    })
+                    .or_else(|| state.links.first())
+                    .ok_or_else(|| {
+                        "Real-Debrid marked the torrent ready but returned no link.".to_string()
+                    })?;
                 return rd_unrestrict(http, key, link).await;
             }
             "waiting_files_selection" if !selected => {
@@ -1021,7 +1054,6 @@ async fn tb_request(
     let value = reply(
         post(http, "torbox", key, &format!("{TB_API}/torrents/requestdl"))
             .query(&[
-                ("token", key),
                 ("torrent_id", torrent),
                 ("file_id", file),
                 ("zip_link", "false"),

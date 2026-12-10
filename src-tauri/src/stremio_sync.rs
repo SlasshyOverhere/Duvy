@@ -139,6 +139,8 @@ async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value
 // ---------------------------------------------------------------------------
 
 pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<Status, String> {
+    // Serialized with syncs: an account switch must not race a push.
+    let _sync = SYNC.lock().await;
     let email = email.trim();
     if email.is_empty() || password.is_empty() {
         return Err("Email and password are required.".into());
@@ -157,6 +159,7 @@ pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<St
     let auth_key = result
         .get("authKey")
         .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
         .ok_or("Stremio login returned no auth key")?;
     let user = result.get("user");
     let session = Session {
@@ -174,11 +177,24 @@ pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<St
         last_sync: 0,
     };
     let conn = state.db.conn();
+    // A different account must not inherit (and re-push) the last one's rows.
+    let previous = load_session(&conn);
+    if previous.signed_in() {
+        let same = if !previous.user_id.is_empty() && !session.user_id.is_empty() {
+            previous.user_id == session.user_id
+        } else {
+            previous.email.eq_ignore_ascii_case(&session.email)
+        };
+        if !same {
+            db::clear_history(&conn).map_err(|e| e.to_string())?;
+        }
+    }
     save_session(&conn, &session)?;
     Ok(status(&conn))
 }
 
-pub fn sign_out(state: &AppState) -> Result<(), String> {
+pub async fn sign_out(state: &AppState) -> Result<(), String> {
+    let _sync = SYNC.lock().await;
     let conn = state.db.conn();
     db::delete_secret_kv(&conn, SESSION_KEY).map_err(|e| e.to_string())
 }
@@ -213,7 +229,7 @@ fn episode_key(meta_id: &str, video_id: &str) -> (String, Option<i64>, Option<i6
             parts[parts.len() - 2].parse::<i64>(),
             parts[parts.len() - 1].parse::<i64>(),
         )
-        && season > 0
+        && season >= 0
         && episode > 0
     {
         return (
@@ -494,10 +510,15 @@ pub async fn sync_now(state: &AppState) -> Result<SyncReport, String> {
     .await?;
     report.pushed = pushed;
 
-    let mut session = session;
-    session.last_sync = db::now();
+    // Reload before writing back: a sign-out or account switch that landed
+    // mid-sync must not be overwritten with this sync's stale session.
     let conn = state.db.conn();
-    save_session(&conn, &session)?;
+    let current = load_session(&conn);
+    if current.auth_key == session.auth_key {
+        let mut current = current;
+        current.last_sync = db::now();
+        save_session(&conn, &current)?;
+    }
     Ok(report)
 }
 
@@ -753,16 +774,19 @@ fn library_record(
             }
         })
     });
+    if in_library
+        && let Some(object) = record.as_object_mut()
+    {
+        // A locally kept title must not stay tombstoned on Stremio, even
+        // when there is no progress row to revive it with.
+        object.insert("removed".into(), Value::Bool(false));
+        object.insert("temp".into(), Value::Bool(false));
+    }
     let Some(progress) = progress else {
         return record;
     };
     let updated = iso8601(progress.updated_at);
     if let Some(object) = record.as_object_mut() {
-        if in_library {
-            // A locally kept title must not stay tombstoned on Stremio.
-            object.insert("removed".into(), Value::Bool(false));
-            object.insert("temp".into(), Value::Bool(false));
-        }
         object.insert("_mtime".into(), Value::String(updated.clone()));
         if !progress.name.is_empty() {
             object.insert("name".into(), Value::String(progress.name.clone()));

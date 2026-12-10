@@ -50,6 +50,9 @@ struct Store {
     device_code: String,
     user_code: String,
     verification_url: String,
+    /// Keys Trakt held at the last successful sync. A local row absent from
+    /// both Trakt and this snapshot was deleted on Trakt: never re-push it.
+    synced_keys: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +80,7 @@ static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Records that a sync finished without rewriting the tokens this call started
 /// with: another command may have rotated them while the sync ran.
-async fn mark_synced(state: &AppState) -> Result<(), String> {
+async fn mark_synced(state: &AppState, snapshot: &[String]) -> Result<(), String> {
     let _guard = REFRESH.lock().await;
     let mut store = load(state)?;
     // A disconnect that landed mid-sync must not get a timestamp back.
@@ -85,6 +88,7 @@ async fn mark_synced(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
     store.last_sync = db::now();
+    store.synced_keys = snapshot.to_vec();
     save(state, &store)
 }
 
@@ -242,6 +246,11 @@ async fn get_all(
             Value::Null => {}
             _ => return Err("Trakt returned a response the sync cannot read.".into()),
         }
+        // No pagination header on a sync endpoint means the answer cannot be
+        // trusted as complete; reading it as empty would re-push history.
+        if page == 1 && pages.is_none() {
+            return Err("Trakt did not report pagination for a sync list.".into());
+        }
         // A library past this many pages is not real; stop rather than loop.
         if pages.is_none_or(|total| page >= total) || page >= MAX_PAGES {
             if pages.is_some_and(|total| page < total) {
@@ -305,6 +314,10 @@ async fn refresh_token(state: &AppState, store: &mut Store) -> Result<String, St
         return Ok(store.access_token.clone());
     }
     if store.refresh_token.is_empty() {
+        // Dead session: clear it so the UI offers a reconnect, not "connected".
+        store.access_token.clear();
+        store.expires_at = 0;
+        let _ = save(state, store);
         return Err("The Trakt session expired. Connect again.".into());
     }
     let body = json!({
@@ -822,7 +835,10 @@ fn merge_watched(
         let Some(meta_id) = local_for(&ids, index).or_else(|| canonical_local(&ids)) else {
             continue;
         };
-        let watched_at = parse_iso(&text(row, "last_watched_at")).unwrap_or_else(db::now);
+        let Some(watched_at) = parse_iso(&text(row, "last_watched_at")).filter(|at| *at > 0)
+        else {
+            continue;
+        };
         keys.insert(meta_id.clone());
         if upsert_watched(conn, &meta_id, &meta_id, watched_at)? {
             applied += 1;
@@ -845,12 +861,15 @@ fn merge_watched(
             {
                 let number_in_season = episode.get("number").and_then(Value::as_i64).unwrap_or(0);
                 let plays = episode.get("plays").and_then(Value::as_i64).unwrap_or(0);
-                if number <= 0 || number_in_season <= 0 || plays <= 0 {
+                if number < 0 || number_in_season <= 0 || plays <= 0 {
                     continue;
                 }
-                let watched_at = parse_iso(&text(episode, "last_watched_at"))
-                    .or_else(|| parse_iso(&text(row, "last_watched_at")))
-                    .unwrap_or_else(db::now);
+                let Some(watched_at) = parse_iso(&text(episode, "last_watched_at"))
+                    .filter(|at| *at > 0)
+                    .or_else(|| parse_iso(&text(row, "last_watched_at")).filter(|at| *at > 0))
+                else {
+                    continue;
+                };
                 let key = local_key(&meta_id, number, number_in_season);
                 keys.insert(key.clone());
                 if upsert_watched(conn, &key, &meta_id, watched_at)? {
@@ -930,7 +949,8 @@ fn merge_playback(
 fn pending_history(
     conn: &Connection,
     remote: &HashSet<String>,
-) -> Result<(Vec<Value>, Vec<Value>), String> {
+    synced: &HashSet<String>,
+) -> Result<(Vec<Value>, Vec<Value>, Vec<String>), String> {
     let mut stmt = conn
         .prepare("SELECT key, meta_id, updated_at FROM watched WHERE watched = 1")
         .map_err(|e| e.to_string())?;
@@ -946,9 +966,12 @@ fn pending_history(
 
     let mut movies = Vec::new();
     let mut episodes = Vec::new();
+    let mut pushed_keys = Vec::new();
     for row in rows {
         let (key, meta_id, watched_at) = row.map_err(|e| e.to_string())?;
-        if remote.contains(&key) {
+        // Absent from Trakt AND from the last sync's snapshot: deleted on
+        // Trakt since. Only genuinely new local rows are pushed.
+        if remote.contains(&key) || synced.contains(&key) {
             continue;
         }
         let (_, season, episode) = split_key(&key);
@@ -957,15 +980,18 @@ fn pending_history(
             continue;
         }
         match (season, episode) {
-            (Some(season), Some(episode)) => {
-                if season > 0 && episode > 0 {
-                    episodes.push(episode_entry(&ids, season, episode, watched_at));
-                }
+            (Some(season), Some(episode)) if season >= 0 && episode > 0 => {
+                episodes.push(episode_entry(&ids, season, episode, watched_at));
+                pushed_keys.push(key);
             }
-            _ => movies.push(movie_entry(&ids, watched_at)),
+            (Some(_), Some(_)) => {}
+            _ => {
+                movies.push(movie_entry(&ids, watched_at));
+                pushed_keys.push(key);
+            }
         }
     }
-    Ok((movies, episodes))
+    Ok((movies, episodes, pushed_keys))
 }
 
 /// Two-way sync: pull Trakt history/progress into SQLite, then push local rows
@@ -998,13 +1024,18 @@ pub async fn sync(state: State<'_, AppState>) -> Result<Value, String> {
     .await?;
     let playback = get_all(&state.http, "/sync/playback", "", &store.client_id, &token).await?;
 
-    let (pulled, pending) = {
+    let synced: HashSet<String> = store.synced_keys.iter().cloned().collect();
+    let (pulled, pending, snapshot) = {
         let conn = state.db.conn();
         let index = library_index(&conn)?;
         let (mut pulled, remote_keys) = merge_watched(&conn, &movies, &shows, &index)?;
         pulled += merge_playback(&conn, &playback, &index)?;
-        let pending = pending_history(&conn, &remote_keys)?;
-        (pulled, pending)
+        let (movies, episodes, pushed_keys) = pending_history(&conn, &remote_keys, &synced)?;
+        let mut snapshot: Vec<String> = remote_keys.into_iter().collect();
+        snapshot.extend(pushed_keys);
+        snapshot.sort();
+        snapshot.dedup();
+        (pulled, (movies, episodes), snapshot)
     };
 
     let pushed = (pending.0.len() + pending.1.len()) as i64;
@@ -1023,7 +1054,7 @@ pub async fn sync(state: State<'_, AppState>) -> Result<Value, String> {
         )?;
     }
 
-    mark_synced(&state).await?;
+    mark_synced(&state, &snapshot).await?;
     Ok(json!({ "pulled": pulled, "pushed": pushed }))
 }
 
@@ -1072,7 +1103,7 @@ pub async fn scrobble(
 
     let progress = progress.clamp(0.0, 100.0);
     let body = match (season, episode) {
-        (Some(season), Some(episode)) if season > 0 && episode > 0 => json!({
+        (Some(season), Some(episode)) if season >= 0 && episode > 0 => json!({
             "show": { "ids": ids.to_json() },
             "episode": { "season": season, "number": episode },
             "progress": progress,

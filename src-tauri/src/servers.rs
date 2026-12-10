@@ -122,6 +122,9 @@ fn normalize_url(raw: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Remove the username and password from the address.".into());
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Remove the query or fragment from the address.".into());
+    }
     let host = parsed.host_str().ok_or("That address has no host.")?;
     if crate::addons::is_blocked_host(host) {
         return Err("That address is not a media server.".into());
@@ -212,6 +215,9 @@ fn parse_items(base: &str, value: &Value) -> Vec<ServerItem> {
                 .iter()
                 .filter_map(|item| {
                     let id = item.get("Id").and_then(Value::as_str)?.to_string();
+                    if id.trim().is_empty() {
+                        return None;
+                    }
                     Some(ServerItem {
                         image: item_image(base, &id),
                         name: item
@@ -533,6 +539,7 @@ async fn collect_items(
     base: &str,
 ) -> Result<Vec<ServerItem>, String> {
     let mut items = Vec::new();
+    let mut seen = 0usize;
     let mut start = 0;
     loop {
         let url = format!("{base}&StartIndex={start}&Limit={PAGE}");
@@ -551,7 +558,11 @@ async fn collect_items(
         let value = reply_json(reply, &server.kind).await?;
         let page = item_count(&value);
         items.extend(parse_items(&server.url, &value));
-        if page < PAGE || items.len() >= MAX_ITEMS {
+        // Termination counts raw rows seen, not parsed ones: a page of
+        // id-less items must not page forever.
+        seen += page;
+        if page < PAGE || seen >= MAX_ITEMS {
+            items.truncate(MAX_ITEMS);
             return Ok(items);
         }
         start += page;

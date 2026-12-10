@@ -347,7 +347,9 @@ fn best_logo(value: &Value) -> Option<String> {
         })
         .max_by_key(|(rank, _)| *rank)
         .map(|(_, path)| path)?;
-    Some(format!("{IMG}/original{best}"))
+    // w780 is plenty for a title logo at any hero size and far lighter than
+    // the full-resolution original most logos ship as.
+    Some(format!("{IMG}/w780{best}"))
 }
 
 async fn logo_for(
@@ -356,6 +358,9 @@ async fn logo_for(
     kind: &str,
     tmdb_id: &str,
 ) -> Option<String> {
+    if !valid_tmdb_id(tmdb_id) {
+        return None;
+    }
     let kind = tmdb_kind(kind);
     let value = match get(
         client,
@@ -468,12 +473,21 @@ async fn cinemeta_search(client: &reqwest::Client, query: &str) -> Vec<MetaPrevi
     movies.into_iter().chain(series).collect()
 }
 
+/// TMDB ids are short digit strings; anything else would move the request
+/// to a different endpoint when interpolated into a path.
+fn valid_tmdb_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 async fn get(
     client: &reqwest::Client,
     key: &str,
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<Value, String> {
+    if path.contains("..") || path.contains('?') || path.contains('#') {
+        return Err("invalid TMDB path".into());
+    }
     let (base, key) = route(key).ok_or("TMDB is not configured")?;
     let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| e.to_string())?;
     {
@@ -1005,6 +1019,9 @@ pub async fn details(
     media_type: &str,
     tmdb_id: &str,
 ) -> Result<MetaDetails, String> {
+    if !valid_tmdb_id(tmdb_id) {
+        return Err("invalid TMDB id".into());
+    }
     let kind = tmdb_kind(media_type);
     // Shows keep one row per actor with every season's role under
     // `aggregate_credits`, so the cast list is the whole company. Ratings live
@@ -1275,7 +1292,7 @@ mod catalog_tests {
         });
         assert_eq!(
             best_logo(&payload).as_deref(),
-            Some("https://image.tmdb.org/t/p/original/en-high.png")
+            Some("https://image.tmdb.org/t/p/w780/en-high.png")
         );
         assert_eq!(best_logo(&serde_json::json!({})), None);
     }
@@ -1328,7 +1345,7 @@ mod catalog_tests {
         );
         assert_eq!(
             filled.logo.as_deref(),
-            Some("https://image.tmdb.org/t/p/original/en.png")
+            Some("https://image.tmdb.org/t/p/w780/en.png")
         );
     }
 
