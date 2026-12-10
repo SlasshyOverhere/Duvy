@@ -44,13 +44,19 @@ checkout into `src-tauri/libmpv/`, and the build bundles both with the installer
 src/views/            Home, Search, Details, Person, Library, Watched, Addons, Debrid,
                       Trakt, Onboarding, Player, Settings
 src/views/settings/   media servers, sync panels, updates
-src/components/       shell, app menu, title bar, update prompt, consent gate,
+src/components/       shell, app menu, title bar, update prompt, confirm dialog,
                       poster and continue cards, context menu, stream drawer, player HUD
+src/views/cloud/      Cloud section views (home, library, show, details, direct links,
+                      downloads, collections, settings)
+src/lib/cloud/        Cloud store, types and smart-collection rules
 src/components/player/ HUD styles and skip helpers
 src/lib/bridge.ts     typed invoke() wrappers (mock fallback in browser)
 src/lib/store.tsx     routing, settings, library, progress, playback and sync orchestration
 src/lib/feed.ts       last home feed kept for an instant paint
 src/lib/art.ts        title logo cache
+src/lib/format.ts     time/size/episode formatting helpers
+src/lib/fullscreen.ts serialized fullscreen request controller
+src/lib/mock.ts       in-browser preview backend (dev only)
 ```
 
 ## Modules
@@ -66,19 +72,20 @@ src/lib/art.ts        title logo cache
 | `trakt.rs` | Device-code auth, scrobbling, watched/progress pull and push. Tested merge helpers. |
 | `*_sync.rs` | `nuvio_sync.rs` and `stremio_sync.rs`: sign-in and pull/merge/push of profiles, progress, watched, library and addon collections against each provider's own backend, merged by timestamp and deduped by normalised manifest URL. Tested helpers. |
 | `servers.rs` | Jellyfin and Emby sign-in, library browsing, artwork and direct stream URLs. Tested URL builders. |
-| `skip.rs` | IntroDB lookup, per-show manual intro/outro markers and the skip decision, including the post-credits tail. Tested. |
+| `skip.rs` | IntroDB lookup, stored per-episode markers and the skip decision, including the post-credits tail. Tested. |
 | `parental.rs` | IMDb parents guide per title, cached and capped, with severe categories ranked first. Tested parsers. |
 | `playback_log.rs` | Playback timeline written to `playback.log` beside the database (capped), exposed in Settings. Tested. |
 | `updates.rs` | Launch and 5-minute release checks, a cached answer for an instant corner card, signature-verified download and install on request. |
 | `frame.rs` | Seek-bar previews from a scratch in-process libmpv into the system temp folder, bucketed and capped. |
 | `db.rs` | SQLite schema, migrations, WAL, queries for addons, library, progress, watched, settings, people. Tested. |
 | `settings.rs` | Defaults, JSON merge patch (`null` resets a field), persistence and the in-memory settings cache. |
-| `secret.rs` | OS keyring storage (Windows Credential Manager, Keychain, Secret Service) with a `keyring:1` marker in the database and migration of legacy `enc1:` DPAPI rows. |
+| `secret.rs` | OS keyring storage (Windows Credential Manager, Keychain, Secret Service) with chunked entries (`keyring:2:<n>` markers, so no single credential exceeds the platform blob ceiling) and migration of legacy `enc1:` DPAPI rows. |
 | `redact.rs` | Credential-safe URLs for logs and error text: a URL reduces to scheme and host. Tested. |
 | `json.rs` | Small readers for untrusted JSON returned by account APIs. |
 | `commands.rs` | All `#[tauri::command]` entry points, target validation, concurrent addon fan-out with budgets, source resolution, metadata merge. |
 | `models.rs` | Serde shapes shared by commands and events. |
-| `lib.rs` | State wiring, HTTP client with a guarded DNS resolver, redirect checks and a bounded body, window helpers, background jobs (updates, Cinemeta seeding), single-instance guard, command registration. |
+| `cloud/` | The Google Drive section: OAuth (direct loopback PKCE by default, hosted broker opt-in), Drive change polling and scanning, archive formats (ZIP/RAR/TAR/TGZ/7z) behind one dispatcher, direct-download links, the download engine, a loopback playback proxy, library/enrichment and its own settings and keyring entries. Cloud tables are separate from Duvy's library/progress/watched. |
+| `lib.rs` | State wiring, HTTP client with a guarded DNS resolver, redirect checks and a bounded body, window helpers, background jobs (updates, Cinemeta seeding, Cloud Drive poll, download cleanup), single-instance guard, command registration. |
 
 ## Addon and metadata flow
 
@@ -135,6 +142,8 @@ The UI turns a stream row into a playable URL in this order:
 - **Media servers:** Jellyfin and Emby items resolve to a direct `/Videos/{id}/stream` URL with
   the stored token.
 - **Local files:** a path is handed to the player directly.
+- **Cloud (Drive/DDL):** a `duvy-cloud://` handle resolves through the Cloud loopback proxy
+  (ephemeral port, unguessable path token) or a materialized cache file for archive entries.
 
 ## Playback lifecycle
 
@@ -145,7 +154,7 @@ The UI turns a stream row into a playable URL in this order:
    `tone-mapping=bt.2390`, `cache=yes`, `demuxer-max-bytes` / `demuxer-max-back-bytes` from the
    buffer settings, `network-timeout=60`, `stream-lavf-o` HTTP reconnect, `cache-pause-wait=5`,
    `sub-auto=fuzzy`, subtitle/audio language preferences, and `wid=<app window>` on Windows. Logs
-   go to the app data directory (`mpv.log`, `mpv-stderr.log`).
+   go to the app data directory (`mpv.log`; the redacted `playback.log` alongside it).
 3. The handle is opened with a short retry loop. `observe_property` covers `time-pos`,
    `duration`, `demuxer-cache-time`, `paused-for-cache`, `pause`, `volume`, `mute`, `speed`,
    `track-list`, `eof-reached`, `media-title` and related fields. The snapshot reports `started`
@@ -188,7 +197,10 @@ settings(key PK, value)
 ```
 
 `settings` stores the app settings under `app`, plus one JSON value each for `debrid`, `servers`,
-`trakt`, the sync accounts and `skip`. WAL and `synchronous=NORMAL`; one connection behind a
+`trakt`, the sync accounts and `skip`. Cloud adds its own tables (`cloud_media`,
+`cloud_zip_archives`, `cloud_download_jobs`, `cloud_ddl_sources`, `cloud_folders`,
+`cloud_notifications`, `cloud_kv`); Cloud settings and Drive tokens live in the keyring, not a
+table. WAL and `synchronous=NORMAL`; one connection behind a
 mutex. Every query touches a small number of rows, so a pool would add latency, not remove it.
 Migrations are versioned with `PRAGMA user_version` and run in a transaction. Playheads older than
 a year are pruned; a finished row stays because the Watched list reads its name and art from it.
@@ -201,8 +213,9 @@ not read SQLite per call.
   playback or failures. `playback.log` is a local diagnostic file on this machine only
   (Settings -> Privacy -> Local log), and a Rust panic lands there rather than leaving the device.
 - Credential values go to the OS protected store (Windows Credential Manager) through `keyring`;
-  the settings table holds only a `keyring:1` marker. Rows written by older builds (`enc1:`,
-  DPAPI) are migrated on first read, so a copied database carries no secret values.
+  the settings table holds only a chunked-storage marker (`keyring:2:<n>`; legacy `keyring:1`
+  rows still read). Rows written by older builds (`enc1:`, DPAPI) are migrated on first read
+  after parsing, so a copied database carries no secret values.
 - Disconnecting Trakt revokes the token best effort and clears it locally, keeping the API app
   credentials so a reconnect does not need a re-paste. Signing out of an account session clears
   the stored tokens; the cloud sync keeps a non-secret account id so a later sign-in can tell
@@ -257,10 +270,9 @@ have.
 - Windows is the supported platform. The in-window player path is Windows-specific; other
   platforms fall back to libmpv's own window and are untested.
 - One player session at a time.
-- No downloads/offline library, local profiles or PIN, translations, app icon packs or a
-  dedicated Discover browser.
-- Crash reports need a release build with a Sentry DSN; a local build has no endpoint and sends
-  nothing even when reports are switched on.
+- No main-app downloads/offline library (Cloud downloads exist), local profiles or PIN,
+  translations, app icon packs or a dedicated Discover browser.
+- There is no telemetry or crash reporting in any build; `playback.log` is local only.
 - Intro/outro skipping is a button, never automatic, and only recap, intro, outro, credits and
   post-credits segments are understood. There is no auto-skip setting.
 - The parents guide comes from IMDb's keyless GraphQL, which only answers browser-shaped

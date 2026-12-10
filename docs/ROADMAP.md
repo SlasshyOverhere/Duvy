@@ -1,6 +1,6 @@
 # Roadmap
 
-Planned work for Duvy, audited November 2026. Shipped features live in
+Planned work for Duvy, audited November 2026, revised December 2026. Shipped features live in
 [`FEATURES.md`](./FEATURES.md); this file is only the work queue.
 
 Effort is a rough single-developer estimate, not a promise:
@@ -11,6 +11,10 @@ Effort is a rough single-developer estimate, not a promise:
 | Change |
 | --- |
 | Local P2P engine removed: torrent rows now play through a debrid account only |
+| Cloud section shipped (PR #50): Drive library, archive indexing, direct links, downloads, smart collections |
+| All telemetry, analytics and crash reporting removed; local `playback.log` only |
+| Cloud section shipped (PR #50): Drive library, archive indexing, direct links, downloads, smart collections |
+| All telemetry, analytics and crash reporting removed; local `playback.log` only |
 | Startup, playback and network latency pass: parallel fan-out with budgets, cached settings, merged progress writes, lighter Home |
 | Player runs in-process on libmpv; the external `mpv.exe` download is gone |
 | Subtitle choice remembered per episode; ASS tracks keep their styling until edited |
@@ -42,7 +46,7 @@ Effort is a rough single-developer estimate, not a promise:
 
 The five highest value-per-effort items, in order:
 
-1. **DL-01 downloads + offline** - the biggest real capability hole.
+1. **DL-01 downloads + offline** (main-app streams) - the biggest real capability hole. Cloud downloads already shipped.
 2. **PF-01 profiles + PIN** - every per-profile feature is blocked behind it.
 3. **PL-01 subtitle auto-sync + PL-07 next-episode rules** - the player polish users still feel.
 4. **RG-07 deep links + RG-08 window restore** - small, and they unblock party and trailer links.
@@ -101,9 +105,11 @@ The five highest value-per-effort items, in order:
 
 ## Downloads and offline
 
+Cloud (Drive) downloads shipped separately; the rows below are scoped to main-app stream downloads.
+
 | # | Gap | What is missing | Effort | Notes |
 | --- | --- | --- | --- | --- |
-| DL-01 | Download engine | Queue, pause, resume with HTTP range, retry, cancel, progress | XL | No Rust command, no view, no queue exists |
+| DL-01 | Download engine | Queue, pause, resume with HTTP range, retry, cancel, progress | XL | Main-app downloads still missing; Cloud downloads shipped separately |
 | DL-02 | Downloads screen | Grouped active / movies / shows | M | |
 | DL-03 | Enqueue from stream picker | Per-row download action | S | Blocked by DL-01 |
 | DL-04 | Subtitles alongside | Download the chosen subtitle with the video | S | |
@@ -166,7 +172,7 @@ The five highest value-per-effort items, in order:
 | CT-09 | Library custom lists | Create, rename, delete, privacy, membership filter | L | One flat list |
 | CT-10 | Library sort + layout | 7 sorts (needs a released-date column), layout modes, per-type sections | M | 2 sorts today |
 | CT-11 | Library source tabs | Trakt, Simkl, MDBList, servers, cloud | L | Blocked by PF-12 / PF-21 / PF-22 |
-| CL-01 | Collections | Folder builder, cover/emoji/shape, addon + TMDB + Trakt sources, discover filters, home rows | XL | Nothing exists |
+| CL-01 | Collections | Folder builder, cover/emoji/shape, addon + TMDB + Trakt sources, discover filters, home rows | XL | Nothing exists in the main library (Cloud-only smart collections/pins shipped) |
 | DT-01 | Details section control | Hide and reorder 9 sections | M | |
 | DT-02 | Details presentation | Episode card style, blur unwatched, tabbed layout, background mode | M | |
 | DT-03 | Season view mode | Poster grid vs text, season posters | S | |
@@ -222,7 +228,7 @@ feature.
 | --- | --- | --- | --- | --- |
 | RG-01 | Update channels | Stable/beta selection | S | Signed updater, skip-version and 5-minute checks shipped; single channel only |
 | RG-03 | Delta updates | zsync metadata | M | |
-| RG-04 | Crash reporting | Sentry (or equivalent), DSN, opt-out, PII scrubbing | M | Shipped: opt-in Sentry reports in release builds with a DSN, scrubbed and capped; off by default |
+| RG-04 | Crash reporting | Sentry (or equivalent), DSN, opt-out, PII scrubbing | M | Removed: no telemetry or crash reporting ships; re-adding would need explicit opt-in, a DSN/key decision and scrubbing tests |
 | RG-06 | Installer signing | Authenticode certificate | M | Updater bundles are signed in CI; the installer itself is unsigned |
 | RG-07 | Deep links | `duvy://` registration, launch args, routing to meta / downloads / party | M | Nothing registered |
 | RG-08 | Window state restore | Geometry, maximized, fullscreen on relaunch | S | Recreates 1440x920 every launch |
@@ -248,9 +254,9 @@ Deliberately out of scope. Do not reopen these without a specific reason:
 
 ## Suggested milestones
 
-1. **Playback polish** - PL-01, PL-03, PL-05, PL-06, PL-08, PL-10, PL-12, PL-16, PL-17, PL-18, PL-20, PL-21.
+1. **Playback polish** - PL-01, PL-03, PL-05, PL-06, PL-08, PL-17, PL-18, PL-20, PL-21.
 2. **Sources** - SP-01..03, SP-06..13, SP-23.
-3. **Downloads** - DL-01..09.
+3. **Downloads** - DL-01..08.
 4. **Profiles** - PF-01..07, then UI-09.
 5. **Platform basics** - RG-03, RG-06, RG-07, RG-08.
 6. **Tracking** - PF-09..20, then PF-21, PF-22.
