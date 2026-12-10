@@ -840,9 +840,14 @@ async fn index_candidates(
                     .unwrap_or(0)
             };
             // A user-pressed scan forces one more enrichment attempt even
-            // after the background repair budget (3) is spent.
+            // after the background repair budget (3) is spent. A movie row
+            // still carrying season/episode numbers from a misparse is not
+            // unchanged either: let the rewrite clear them.
+            let kind_fields_match = media.kind != parse::MediaKind::Movie
+                || (stored.season.is_none() && stored.episode.is_none());
             let unchanged = size_same
                 && identity_match
+                && kind_fields_match
                 && (complete || (!force_repair && retries >= MAX_REPAIR_ATTEMPTS));
             if unchanged {
                 report.skipped += 1;

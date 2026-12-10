@@ -449,10 +449,10 @@ pub(crate) fn upsert_media(conn: &Connection, row: &MediaRow) -> Result<i64, Str
            cast_names = COALESCE(excluded.cast_names, cloud_media.cast_names),
            director = COALESCE(excluded.director, cloud_media.director),
            poster_path = COALESCE(excluded.poster_path, cloud_media.poster_path),
-           season_number = COALESCE(excluded.season_number, cloud_media.season_number),
-           episode_number = COALESCE(excluded.episode_number, cloud_media.episode_number),
-           episode_title = COALESCE(excluded.episode_title, cloud_media.episode_title),
-           still_path = COALESCE(excluded.still_path, cloud_media.still_path),
+           season_number = CASE WHEN excluded.media_type = 'movie' THEN NULL ELSE COALESCE(excluded.season_number, cloud_media.season_number) END,
+           episode_number = CASE WHEN excluded.media_type = 'movie' THEN NULL ELSE COALESCE(excluded.episode_number, cloud_media.episode_number) END,
+           episode_title = CASE WHEN excluded.media_type = 'movie' THEN NULL ELSE COALESCE(excluded.episode_title, cloud_media.episode_title) END,
+           still_path = CASE WHEN excluded.media_type = 'movie' THEN excluded.still_path ELSE COALESCE(excluded.still_path, cloud_media.still_path) END,
            duration_seconds = COALESCE(cloud_media.duration_seconds, excluded.duration_seconds),
            tmdb_id = COALESCE(excluded.tmdb_id, cloud_media.tmdb_id),
            imdb_id = COALESCE(excluded.imdb_id, cloud_media.imdb_id),
@@ -773,7 +773,7 @@ pub(crate) fn archive_id_for_media(
 /// indexing. Bump when title parsing changes so old archives re-index once
 /// instead of keeping titles parsed by the old rules forever.
 pub(crate) const PARSE_VERSION_KEY: &str = "parse_version";
-pub(crate) const PARSE_VERSION: &str = "6";
+pub(crate) const PARSE_VERSION: &str = "7";
 
 pub(crate) fn archive_indexed_current(
     conn: &Connection,
