@@ -90,6 +90,32 @@ pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<Parse
     let text = blank_spaced_resolutions(&text);
     let context = folder_context(folders);
 
+    // Extras are not library items (Jellyfin attaches them to a parent):
+    // a trailing -sample/-trailer/etc. suffix, or a file under an extras
+    // folder, never indexes.
+    const EXTRA_SUFFIXES: &[&str] = &[
+        "trailer", "sample", "scene", "clip", "interview", "featurette", "behindthescenes",
+        "deleted", "deletedscene", "short", "extra", "other",
+    ];
+    const EXTRA_FOLDERS: &[&str] = &[
+        "trailers", "trailer", "samples", "sample", "extras", "extra", "featurettes",
+        "behind the scenes", "deleted scenes", "interviews", "clips", "shorts", "scenes",
+        "other",
+    ];
+    if folders.iter().any(|folder| {
+        let name = folder.trim().to_ascii_lowercase();
+        EXTRA_FOLDERS.contains(&name.as_str())
+    }) {
+        return None;
+    }
+    let folded_words = words(&text);
+    if folded_words.len() >= 2
+        && let Some((_, _, last)) = folded_words.last()
+        && EXTRA_SUFFIXES.contains(&last.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+
     let marker = find_se_marker(&text)
         .or_else(|| find_x_marker(&text))
         .or_else(|| find_word_marker(&text))
@@ -131,13 +157,12 @@ pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<Parse
                 && !movie_title.is_empty()
                 && movie_title.split_whitespace().count() >= 2;
             if !movie_shaped
-                && let Some(season) = context.season
-                && let Some(episode) = find_standalone_episode(&text)
+                && let Some((season, episode, number_start)) = find_standalone(&text, &context)
             {
                 let title = context
                     .show
                     .clone()
-                    .unwrap_or_else(|| clean_title(&text));
+                    .unwrap_or_else(|| clean_title(&text[..number_start]));
                 return Some(ParsedMedia {
                     kind: MediaKind::Episode,
                     title,
@@ -212,20 +237,40 @@ fn find_se_marker(text: &str) -> Option<Marker> {
             continue;
         }
         let season_start = skip_separators(bytes, i + 1, 3);
-        let Some((season, after_season)) = read_digits(bytes, season_start, 1, 2) else {
+        let Some((season, after_season)) = read_digits(bytes, season_start, 1, 4) else {
             continue;
         };
+        // Daily shows number seasons by year (`S2017E368`); a 3-digit run is
+        // neither a season nor a year, so it cannot be this marker.
+        let season_len = after_season - season_start;
+        if season_len == 3 || (season_len == 4 && !looks_like_year(season)) {
+            continue;
+        }
         let mut j = after_season;
         while j < bytes.len() && !bytes[j].is_ascii_alphanumeric() {
             j += 1;
         }
-        if j >= bytes.len() || !matches!(bytes[j], b'e' | b'E') {
+        // `S01x01` / `S01xE02`: x itself can separate season and episode,
+        // with or without a following E.
+        let mut x_sep = false;
+        if j < bytes.len() && matches!(bytes[j], b'x' | b'X') {
+            x_sep = true;
+            j += 1;
+            while j < bytes.len() && !bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+        }
+        let mut j = if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
+            let mut k = skip_separators(bytes, j + 1, 3);
+            if k < bytes.len() && matches!(bytes[k], b'p' | b'P') {
+                k = skip_separators(bytes, k + 1, 3);
+            }
+            k
+        } else if x_sep {
+            j
+        } else {
             continue;
-        }
-        let mut j = skip_separators(bytes, j + 1, 3);
-        if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
-            j = skip_separators(bytes, j + 1, 3);
-        }
+        };
         let Some((episode, end)) = read_digits(bytes, j, 1, 4) else {
             continue;
         };
@@ -488,9 +533,16 @@ fn find_loose_marker(text: &str) -> Option<Marker> {
     None
 }
 
-fn find_standalone_episode(text: &str) -> Option<i64> {
+/// A bare number as the episode index, Jellyfin-style, in folder context:
+/// `Part 2` wins, then a 3-digit optimistic split (`anything_102` in a
+/// Season 1 folder is S01E02), then the first bare number in a season
+/// folder, then a trailing number in a matching show folder (`Foo Bar 889`
+/// inside `Foo Bar/`), then the optimistic split on its own. Returns
+/// (season, episode, byte offset of the number token).
+fn find_standalone(text: &str, context: &FolderContext) -> Option<(i64, i64, usize)> {
     let tokens = words(text);
-    for (index, (_, _, word)) in tokens.iter().enumerate() {
+    let mut numerics: Vec<(usize, usize, i64)> = Vec::new();
+    for (index, (start, _, word)) in tokens.iter().enumerate() {
         if word.len() > 4 || !word.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -510,7 +562,65 @@ fn find_standalone_episode(text: &str) -> Option<i64> {
             && !looks_like_year(number)
             && !is_resolution_value(number)
         {
-            return Some(number);
+            numerics.push((index, *start, number));
+        }
+    }
+    if numerics.is_empty() {
+        return None;
+    }
+    let part = tokens
+        .iter()
+        .position(|(_, _, word)| {
+            word.eq_ignore_ascii_case("part") || word.eq_ignore_ascii_case("pt")
+        })
+        .and_then(|idx| {
+            numerics
+                .iter()
+                .find(|(token_index, _, _)| *token_index == idx + 1)
+        });
+
+    if let Some(season) = context.season {
+        if let Some((_, start, value)) = part {
+            return Some((season, *value, *start));
+        }
+        if let Some((_, start, value)) = numerics
+            .iter()
+            .find(|(_, _, value)| (100..=999).contains(value))
+        {
+            let (split_season, split_episode) = (value / 100, value % 100);
+            if split_season == season && split_episode >= 1 {
+                return Some((season, split_episode, *start));
+            }
+        }
+        let (_, start, value) = numerics[0];
+        return Some((season, value, start));
+    }
+
+    // Named form first (`Foo Bar 889` inside `Foo Bar/`): the whole number
+    // is the episode. The optimistic 3-digit split is only a fallback.
+    let named_ok = context.show.as_deref().is_some_and(|show| {
+        let show_norm = normalize_title(show);
+        let (_, first_start, _) = numerics[0];
+        let before = normalize_title(&clean_title(&text[..first_start]));
+        !show_norm.is_empty() && !before.is_empty() && before.starts_with(&show_norm)
+    });
+    if named_ok {
+        if let Some((_, start, value)) = part {
+            return Some((1, *value, *start));
+        }
+        let (_, start, value) = *numerics.last().unwrap();
+        return Some((1, value, start));
+    }
+    // Optimistic split (`anything_102` -> S01E02), season 1 only: a split
+    // claiming season 2+ from a bare trailing number is a codec/resolution
+    // artefact far more often than an absolute episode.
+    if let Some((_, start, value)) = numerics
+        .iter()
+        .find(|(_, _, value)| (100..=199).contains(value))
+    {
+        let split_episode = value % 100;
+        if split_episode >= 1 {
+            return Some((1, split_episode, *start));
         }
     }
     None
@@ -1350,6 +1460,98 @@ mod tests {
         assert_eq!(parsed.kind, MediaKind::Movie);
         assert_eq!(parsed.title, "A Call To Spy");
         assert_eq!(parsed.year, Some(2019));
+    }
+
+    #[test]
+    fn jellyfin_style_battery() {
+        use MediaKind::{Episode, Movie};
+        // (name, folders, kind, title, year, season, episode); None kind = not indexable.
+        #[allow(clippy::type_complexity)]
+        let cases: &[(
+            &str,
+            &[&str],
+            Option<MediaKind>,
+            &str,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        )] = &[
+            // Movies
+            ("1917.2019.1080p.WEB-DL.H.264.mkv", &[], Some(Movie), "1917", Some(2019), None, None),
+            ("2001.A.Space.Odyssey.1968.1080p.BluRay.x264.mkv", &[], Some(Movie), "2001 A Space Odyssey", Some(1968), None, None),
+            ("Blade.Runner.2049.2017.2160p.UHD.BluRay.x265.mkv", &[], Some(Movie), "Blade Runner 2049", Some(2017), None, None),
+            ("Movie.Title.2024.2160p.WEB.H.265.10bit.DV.HDR.mkv", &[], Some(Movie), "Movie Title", Some(2024), None, None),
+            ("Spider-Man.No.Way.Home.2021.1080p.WEB-DL.H.264.mkv", &[], Some(Movie), "Spider-Man No Way Home", Some(2021), None, None),
+            ("The.Matrix.1999.1080p.BluRay.x264-EVO.mkv", &[], Some(Movie), "The Matrix", Some(1999), None, None),
+            ("Movie.2024.1920x1080.WEB.mkv", &[], Some(Movie), "Movie", Some(2024), None, None),
+            ("Series.Special.1920x1080.mkv", &["Series Special"], Some(Movie), "Series", None, None, None),
+            ("Movie.[tmdbid-589612].2020.1080p.mkv", &[], Some(Movie), "Movie", Some(2020), None, None),
+            ("Movie.Title.2020.1080p.WEB-DL.DDP5.1.Atmos.H.265.mkv", &[], Some(Movie), "Movie Title", Some(2020), None, None),
+            ("Movie.Title.2020.sample.mkv", &[], None, "", None, None, None),
+            ("Movie.Title.2020.Trailer.mkv", &[], None, "", None, None, None),
+            ("Movie-trailer.mkv", &["Movie (2020)"], None, "", None, None, None),
+            ("Some Film 265.mkv", &["Movies"], Some(Movie), "Some Film", None, None, None),
+            // Episodes
+            ("Foo.S01E01.mkv", &[], Some(Episode), "Foo", None, Some(1), Some(1)),
+            ("Foo - S04E011.mkv", &[], Some(Episode), "Foo", None, Some(4), Some(11)),
+            ("Foo s01x01.mkv", &["Foo"], Some(Episode), "Foo", None, Some(1), Some(1)),
+            ("Show.S01xE02.mkv", &[], Some(Episode), "Show", None, Some(1), Some(2)),
+            ("Running Man S2017E368.mkv", &["Running Man"], Some(Episode), "Running Man", None, Some(2017), Some(368)),
+            ("seriesname 01x02 blah.avi", &["Season 1"], Some(Episode), "seriesname", None, Some(1), Some(2)),
+            ("The.Sopranos.S03E09.1080p.mkv", &[], Some(Episode), "The Sopranos", None, Some(3), Some(9)),
+            ("The Sopranos Season 3 Episode 09 - The Telltale Moozadell.avi", &["The Sopranos", "Season 3"], Some(Episode), "The Sopranos", None, Some(3), Some(9)),
+            ("Elementary - 02x03-04-15 - Ep Name.mp4", &["Season 2"], Some(Episode), "Elementary", None, Some(2), Some(3)),
+            ("Elementary - S01E23-E24-E26 - The Woman.mp4", &[], Some(Episode), "Elementary", None, Some(1), Some(23)),
+            ("Show.S01E01E02.mkv", &[], Some(Episode), "Show", None, Some(1), Some(1)),
+            ("Show.S01E01-E02.mkv", &[], Some(Episode), "Show", None, Some(1), Some(1)),
+            ("Show.EP01.1080p.mkv", &[], Some(Episode), "Show", None, Some(1), Some(1)),
+            ("Show.E01.1080p.mkv", &[], Some(Episode), "Show", None, Some(1), Some(1)),
+            ("Show.Episode.16.1080p.mkv", &[], Some(Episode), "Show", None, Some(1), Some(16)),
+            ("[Group] Some Show - 01 [1080p].mkv", &[], Some(Episode), "Some Show", None, Some(1), Some(1)),
+            ("[Group][Some Show][04][1080p].mkv", &[], Some(Episode), "Some Show", None, Some(1), Some(4)),
+            ("Some Show.S01E05.The.Skilled.7.1080p.mkv", &[], Some(Episode), "Some Show", None, Some(1), Some(5)),
+            ("anything_102.mkv", &["anything", "Season 1"], Some(Episode), "anything", None, Some(1), Some(2)),
+            ("01.mkv", &["Some Show", "Season 02"], Some(Episode), "Some Show", None, Some(2), Some(1)),
+            ("Show - 101.mkv", &[], Some(Episode), "Show", None, Some(1), Some(101)),
+            ("Show.2024.S01E01.1080p.mkv", &[], Some(Episode), "Show", Some(2024), Some(1), Some(1)),
+            ("Show.S01E01.sample.mkv", &[], None, "", None, None, None),
+            ("Show.Part.2.1080p.mkv", &["Show", "Season 01"], Some(Episode), "Show", None, Some(1), Some(2)),
+            ("Foo Bar 889.mkv", &["Foo Bar"], Some(Episode), "Foo Bar", None, Some(1), Some(889)),
+            ("Show.1x02x03.mkv", &[], Some(Episode), "Show", None, Some(1), Some(2)),
+            ("Show.02x03.mkv", &[], Some(Episode), "Show", None, Some(2), Some(3)),
+            ("Show.S01E01.2160p.WEB-DL.DDP5.1.Atmos.H.265-GROUP.mkv", &[], Some(Episode), "Show", None, Some(1), Some(1)),
+            ("Show.07.mkv", &["Show", "Season 03"], Some(Episode), "Show", None, Some(3), Some(7)),
+        ];
+        let mut failures = Vec::new();
+        for (name, folder_list, kind, title, year, season, episode) in cases {
+            let got = parse_with_folders(name, &folders(folder_list));
+            match kind {
+                None => {
+                    if got.is_some() {
+                        failures.push(format!("{name:?} {folder_list:?}: expected unindexable, got {got:?}"));
+                    }
+                }
+                Some(want_kind) => match &got {
+                    None => failures.push(format!("{name:?} {folder_list:?}: expected {want_kind:?}, got None")),
+                    Some(parsed) => {
+                        let want = (*title, *year, *season, *episode);
+                        let have = (
+                            parsed.title.as_str(),
+                            parsed.year,
+                            parsed.season,
+                            parsed.episode,
+                        );
+                        if parsed.kind != *want_kind || have != want {
+                            failures.push(format!(
+                                "{name:?} {folder_list:?}: expected {want_kind:?} {want:?}, got {:?} {have:?}",
+                                parsed.kind
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+        assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
     }
 
     #[test]
