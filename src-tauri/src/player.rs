@@ -1175,6 +1175,7 @@ impl Drop for Player {
 
 /// The event thread owns the handle it waits on, while commands and property
 /// reads use the shared one.
+#[allow(clippy::too_many_arguments)]
 fn spawn_events(
     app: AppHandle,
     events: Mpv,

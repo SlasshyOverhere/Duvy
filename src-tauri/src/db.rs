@@ -297,13 +297,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             )),
         ));
     }
-    if version >= 0 && (version as usize) < MIGRATIONS.len() {
-        if let Some(db_path) = conn.path() {
-            let mut backup = PathBuf::from(db_path);
-            backup.set_extension("pre-migration.bak");
-            let _ = std::fs::remove_file(&backup);
-            let _ = conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]);
-        }
+    if version >= 0
+        && (version as usize) < MIGRATIONS.len()
+        && let Some(db_path) = conn.path()
+    {
+        let mut backup = PathBuf::from(db_path);
+        backup.set_extension("pre-migration.bak");
+        let _ = std::fs::remove_file(&backup);
+        let _ = conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]);
     }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = conn.unchecked_transaction()?;

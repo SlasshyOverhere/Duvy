@@ -656,26 +656,6 @@ fn resolve_verdict(
     Ok(())
 }
 
-#[cfg(test)]
-mod resolver_tests {
-    use super::resolve_verdict;
-    use std::net::SocketAddr;
-
-    fn addr(text: &str) -> SocketAddr {
-        text.parse().expect("socket addr")
-    }
-
-    #[test]
-    fn one_internal_answer_distrusts_the_whole_name() {
-        let mixed = [addr("93.184.216.34:443"), addr("10.0.0.5:443")];
-        assert!(resolve_verdict(false, &mixed).is_err());
-        assert!(resolve_verdict(false, &[]).is_err());
-        assert!(resolve_verdict(false, &[addr("93.184.216.34:443")]).is_ok());
-        // Local names keep working against their own network.
-        assert!(resolve_verdict(true, &mixed).is_ok());
-    }
-}
-
 struct GuardedResolver;
 
 impl reqwest::dns::Resolve for GuardedResolver {
@@ -1011,4 +991,24 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::resolve_verdict;
+    use std::net::SocketAddr;
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().expect("socket addr")
+    }
+
+    #[test]
+    fn one_internal_answer_distrusts_the_whole_name() {
+        let mixed = [addr("93.184.216.34:443"), addr("10.0.0.5:443")];
+        assert!(resolve_verdict(false, &mixed).is_err());
+        assert!(resolve_verdict(false, &[]).is_err());
+        assert!(resolve_verdict(false, &[addr("93.184.216.34:443")]).is_ok());
+        // Local names keep working against their own network.
+        assert!(resolve_verdict(true, &mixed).is_ok());
+    }
 }

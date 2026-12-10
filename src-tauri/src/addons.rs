@@ -349,7 +349,7 @@ pub(crate) fn outbound_url_blocked(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|parsed| {
         parsed
             .host_str()
-            .is_some_and(|host| is_blocked_host(host))
+            .is_some_and(is_blocked_host)
     })
 }
 

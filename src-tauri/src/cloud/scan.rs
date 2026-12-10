@@ -2084,10 +2084,6 @@ pub async fn cloud_cancel_scan(state: State<'_, AppState>) -> Result<(), String>
     Ok(())
 }
 
-/// Re-indexes one archive on demand. `media_id` is a `cloud_media.id` of any
-/// movie or episode that belongs to the archive; the archive's Drive id is
-/// resolved from that row.
-
 fn validate_delete_target(
     expected_id: &str,
     meta: &drive::DriveFile,

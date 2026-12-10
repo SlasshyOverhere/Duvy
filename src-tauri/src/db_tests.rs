@@ -1165,9 +1165,11 @@ fn a_fresh_install_is_not_an_unreadable_row() {
 
 #[test]
 fn settings_enums_and_patch_shapes_are_validated() {
-    let mut settings = Settings::default();
-    settings.preferred_quality = "8k".into();
-    settings.buffer_forward_unit = "secs".into();
+    let mut settings = Settings {
+        preferred_quality: "8k".into(),
+        buffer_forward_unit: "secs".into(),
+        ..Default::default()
+    };
     settings.apply_patch(json!({ "accent": "ember" })).expect("valid patch");
     assert_eq!(settings.preferred_quality, "auto");
     assert_eq!(settings.buffer_forward_unit, "mb");
@@ -1180,8 +1182,10 @@ fn settings_enums_and_patch_shapes_are_validated() {
 
 #[test]
 fn a_masked_secret_patch_keeps_the_stored_value() {
-    let mut settings = Settings::default();
-    settings.tmdb_api_key = "real-key-123".into();
+    let mut settings = Settings {
+        tmdb_api_key: "real-key-123".into(),
+        ..Default::default()
+    };
     settings
         .apply_patch(json!({ "tmdbApiKey": crate::settings::MASKED_SECRET }))
         .expect("masked patch");

@@ -166,7 +166,7 @@ impl Settings {
         // is provably lost and refusing would brick the install in onboarding.
         match db::read_settings(conn) {
             Ok(_) => {}
-            Err(error) if matches!(error, SecretError::Absent) => {}
+            Err(SecretError::Absent) => {}
             Err(error) => {
                 return Err(format!(
                     "settings were not saved: the stored settings could not be read ({error})"

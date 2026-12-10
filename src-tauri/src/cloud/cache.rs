@@ -182,7 +182,6 @@ fn bump_pin(active: &mut std::collections::HashMap<PathBuf, usize>, path: &Path,
         *count += 1;
     } else if *count <= 1 {
         active.remove(path);
-        return;
     } else {
         *count -= 1;
     }

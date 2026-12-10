@@ -949,11 +949,13 @@ fn merge_playback(
 
 /// Local watched rows Trakt does not know about yet, split into the two
 /// `/sync/history` arrays.
+type PendingHistory = (Vec<Value>, Vec<Value>, Vec<String>);
+
 fn pending_history(
     conn: &Connection,
     remote: &HashSet<String>,
     synced: &HashSet<String>,
-) -> Result<(Vec<Value>, Vec<Value>, Vec<String>), String> {
+) -> Result<PendingHistory, String> {
     let mut stmt = conn
         .prepare("SELECT key, meta_id, updated_at FROM watched WHERE watched = 1")
         .map_err(|e| e.to_string())?;
