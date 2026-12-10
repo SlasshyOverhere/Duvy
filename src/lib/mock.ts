@@ -559,8 +559,6 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
 
     case "progress_list":
       return progress;
-    case "progress_for":
-      return progress.find((entry) => entry.key === payload.key) ?? null;
     case "progress_clear": {
       const index = progress.findIndex((entry) => entry.key === payload.key);
       if (index >= 0) progress.splice(index, 1);

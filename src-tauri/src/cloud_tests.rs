@@ -1047,8 +1047,20 @@ fn orphan_parts_are_cleaned_at_startup() {
     std::fs::write(dir.path().join("a.part"), b"x").unwrap();
     std::fs::write(dir.path().join("b.download"), b"x").unwrap();
     std::fs::write(dir.path().join("c.mkv"), b"x").unwrap();
+    std::fs::write(dir.path().join("fresh.part"), b"x").unwrap();
+    // Backdate the orphans: startup cleanup runs off the setup path, so it
+    // must leave fresh parts (a download may own them) alone.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for name in ["a.part", "b.download"] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+    }
     assert_eq!(downloads::cleanup_orphans(dir.path()).unwrap(), 2);
     assert!(dir.path().join("c.mkv").exists());
+    assert!(dir.path().join("fresh.part").exists(), "a fresh part may be live");
 }
 
 

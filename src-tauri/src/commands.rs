@@ -1620,15 +1620,6 @@ pub async fn watched_keys(state: State<'_, AppState>) -> Result<Vec<String>, Str
 }
 
 #[tauri::command]
-pub async fn progress_for(key: String, app: AppHandle) -> Result<Option<ProgressItem>, String> {
-    crate::db_blocking(app, move |state| {
-        let conn = state.db.conn();
-        db::get_progress(&conn, &key).map_err(|e| e.to_string())
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn progress_clear(key: String, app: AppHandle) -> Result<(), String> {
     crate::db_blocking(app, move |state| {
         let conn = state.db.conn();

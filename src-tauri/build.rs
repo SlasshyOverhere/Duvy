@@ -29,7 +29,6 @@ const COMMANDS: &[&str] = &[
     "library_list",
     "library_toggle",
     "progress_list",
-    "progress_for",
     "progress_clear",
     "watched_set",
     "watched_list",

@@ -450,7 +450,6 @@ const readers: Record<string, (value: unknown) => unknown> = {
   subtitles: readSubtitles,
   library_list: readLibrary,
   progress_list: readProgressList,
-  progress_for: (value) => (value == null ? null : readProgress(value)),
   watched_list: readWatchedList,
   watched_keys: strings,
   update_check: validUpdate,
@@ -628,7 +627,6 @@ export const api = {
 
   progress: {
     list: () => call<ProgressItem[]>("progress_list"),
-    forKey: (key: string) => call<ProgressItem | null>("progress_for", { key }),
     clear: (key: string) => call<null>("progress_clear", { key }),
     setWatched: (key: string, metaId: string, watched: boolean) =>
       call<null>("watched_set", { key, metaId, watched }),

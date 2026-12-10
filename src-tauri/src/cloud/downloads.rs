@@ -203,9 +203,17 @@ pub(crate) fn cleanup_orphans(directory: &Path) -> Result<usize, String> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
-            && std::fs::remove_file(&path).is_ok()
-        {
+        if !(name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX)) {
+            continue;
+        }
+        // Startup cleanup runs off the setup path now: a download started in
+        // the meantime owns fresh .part files, so only sweep hour-old ones.
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified.elapsed().map(|age| age.as_secs() < 3600).unwrap_or(false))
+            .unwrap_or(false);
+        if !fresh && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }

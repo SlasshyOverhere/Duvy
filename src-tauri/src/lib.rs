@@ -874,7 +874,6 @@ pub fn run() {
             commands::library_list,
             commands::library_toggle,
             commands::progress_list,
-            commands::progress_for,
             commands::progress_clear,
             commands::watched_set,
             commands::watched_list,

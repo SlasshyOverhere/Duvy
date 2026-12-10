@@ -1438,7 +1438,7 @@ async fn index_archive(
     file: &drive::DriveFile,
     root: Option<String>,
     report: &mut CloudScanReport,
-) -> Result<archive::CloudArchiveReport, String> {
+) -> Result<(), String> {
     publish(
         app,
         &state.cloud.scan,
@@ -1697,15 +1697,7 @@ async fn index_archive(
     );
     publish(app, &state.cloud.scan, report, &summary_text);
 
-    Ok(archive::CloudArchiveReport {
-        archive_file_id: file.id.clone(),
-        filename: file.name.clone(),
-        entries: record.total_entries,
-        video_entries: record.video_entries,
-        indexed: written as i64,
-        skipped: record.skipped_entries,
-        message: summary_text,
-    })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

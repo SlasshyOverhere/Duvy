@@ -34,19 +34,6 @@ const RAR_MIME: &[&str] = &[
 const SEVENZ_MIME: &[&str] = &["application/x-7z-compressed"];
 const GZIP_MIME: &[&str] = &["application/gzip", "application/x-gzip"];
 
-/// The command result for `cloud_archive_index`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudArchiveReport {
-    pub archive_file_id: String,
-    pub filename: String,
-    pub entries: i64,
-    pub video_entries: i64,
-    pub indexed: i64,
-    pub skipped: i64,
-    pub message: String,
-}
-
 /// The facts kept in `cloud_zip_archives` for one archive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ZipArchiveRecord {
