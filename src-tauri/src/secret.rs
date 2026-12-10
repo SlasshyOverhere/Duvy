@@ -13,8 +13,8 @@ use std::fmt;
 const MARKER: &str = "keyring:1";
 const LEGACY_PREFIX: &str = "enc1:";
 /// Windows Credential Manager rejects blobs over 2560 bytes, so values are
-/// split across entries of at most this many chars (<=2000 UTF-16 units).
-const CHUNK_CHARS: usize = 1000;
+/// split across entries of at most this many bytes each.
+const CHUNK_BYTES: usize = 1000;
 
 #[derive(Debug)]
 pub enum SecretError {
@@ -50,38 +50,71 @@ impl From<rusqlite::Error> for SecretError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SealedMarker {
+    Single,
+    Chunked {
+        generation: Option<String>,
+        count: usize,
+    },
+}
+
+fn parse_marker(stored: &str) -> Option<SealedMarker> {
+    if stored == MARKER {
+        return Some(SealedMarker::Single);
+    }
+    // Rows written by the pre-generation chunking scheme.
+    if let Some(rest) = stored.strip_prefix("keyring:2:") {
+        let count: usize = rest.parse().ok()?;
+        return (count > 0).then_some(SealedMarker::Chunked {
+            generation: None,
+            count,
+        });
+    }
+    if let Some(rest) = stored.strip_prefix("keyring:3:") {
+        let (generation, count) = rest.rsplit_once(':')?;
+        if generation.is_empty() {
+            return None;
+        }
+        let count: usize = count.parse().ok()?;
+        return (count > 0).then_some(SealedMarker::Chunked {
+            generation: Some(generation.to_string()),
+            count,
+        });
+    }
+    None
+}
+
 pub fn is_protected(stored: &str) -> bool {
-    stored == MARKER || chunk_count(stored).is_some()
+    parse_marker(stored).is_some()
 }
 
-/// The keyring:2 marker for a value stored as count chunks.
-pub fn marker_for(count: usize) -> String {
-    format!("keyring:2:{count}")
+fn chunk_key(key: &str, generation: Option<&str>, index: usize) -> String {
+    match generation {
+        Some(generation) => format!("{key}#{generation}#{index}"),
+        None => format!("{key}#{index}"),
+    }
 }
 
-/// Chunk count encoded in a keyring:2 marker, if present.
-pub fn chunk_count(stored: &str) -> Option<usize> {
-    stored
-        .strip_prefix("keyring:2:")
-        .and_then(|count| count.parse().ok())
-        .filter(|count| *count > 0)
-}
-
-fn chunk_key(key: &str, index: usize) -> String {
-    format!("{key}#{index}")
+fn generation() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}{:x}{n:x}", std::process::id())
 }
 
 fn split_chunks(plain: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
-    let mut length = 0;
     for ch in plain.chars() {
-        current.push(ch);
-        length += 1;
-        if length == CHUNK_CHARS {
+        if !current.is_empty() && current.len() + ch.len_utf8() > CHUNK_BYTES {
             chunks.push(std::mem::take(&mut current));
-            length = 0;
         }
+        current.push(ch);
     }
     if !current.is_empty() || chunks.is_empty() {
         chunks.push(current);
@@ -89,56 +122,80 @@ fn split_chunks(plain: &str) -> Vec<String> {
     chunks
 }
 
-/// Stores a value chunked across entries; returns the chunk count for
-/// marker_for. Any previous single-entry value under key is left for the
-/// caller to remove via remove_surplus.
-pub fn store_chunked(key: &str, plain: &str) -> Result<usize, SecretError> {
+/// Stores a value sealed and returns the marker for its row. A value that
+/// fits one entry uses the plain keyring:1 entry (readable by older builds);
+/// larger values write a fresh generation of chunk entries, which the caller
+/// only points the row at once every chunk landed, so a failed rewrite can
+/// never mix chunks from two values under the live marker.
+pub fn store_sealed(key: &str, plain: &str) -> Result<String, SecretError> {
     let chunks = split_chunks(plain);
-    for (index, chunk) in chunks.iter().enumerate() {
-        store(&chunk_key(key, index), chunk)?;
+    if chunks.len() == 1 {
+        store(key, &chunks[0])?;
+        return Ok(MARKER.to_string());
     }
-    Ok(chunks.len())
+    let generation = generation();
+    for (index, chunk) in chunks.iter().enumerate() {
+        store(&chunk_key(key, Some(&generation), index), chunk)?;
+    }
+    Ok(format!("keyring:3:{generation}:{}", chunks.len()))
 }
 
-/// Loads a sealed value given the marker stored in its row: chunked for a
-/// keyring:2 marker, the plain entry for legacy keyring:1.
+/// Loads a sealed value given the marker stored in its row.
 pub fn load_sealed(key: &str, stored: &str) -> Result<String, SecretError> {
-    match chunk_count(stored) {
-        Some(count) => {
+    match parse_marker(stored) {
+        Some(SealedMarker::Chunked {
+            generation,
+            count,
+        }) => {
             let mut plain = String::new();
             for index in 0..count {
-                plain.push_str(&load(&chunk_key(key, index))?);
+                plain.push_str(&load(&chunk_key(key, generation.as_deref(), index))?);
             }
             Ok(plain)
         }
-        None => load(key),
+        _ => load(key),
     }
 }
 
 /// Removes every entry belonging to a sealed value.
 pub fn remove_sealed(key: &str, stored: &str) -> Result<(), SecretError> {
-    if let Some(count) = chunk_count(stored) {
+    if let Some(SealedMarker::Chunked {
+        generation,
+        count,
+    }) = parse_marker(stored)
+    {
         for index in 0..count {
-            remove(&chunk_key(key, index))?;
+            remove(&chunk_key(key, generation.as_deref(), index))?;
         }
     }
     remove(key)
 }
 
-/// After a rewrite with fewer chunks, drops the surplus chunk entries (and
-/// the legacy single entry when the old marker was keyring:1).
-pub fn remove_surplus(key: &str, old_stored: &str, keep: usize) -> Result<(), SecretError> {
-    match chunk_count(old_stored) {
-        Some(old) => {
-            for index in keep..old {
-                remove(&chunk_key(key, index))?;
+/// After a rewrite, drops entries the old marker referenced but the new one
+/// does not (old chunks, or the single entry when moving to chunked).
+pub fn remove_surplus(key: &str, old_stored: &str, new_stored: &str) -> Result<(), SecretError> {
+    if old_stored == new_stored {
+        return Ok(());
+    }
+    let new_is_single = parse_marker(new_stored) == Some(SealedMarker::Single);
+    match parse_marker(old_stored) {
+        Some(SealedMarker::Chunked {
+            generation,
+            count,
+        }) => {
+            for index in 0..count {
+                remove(&chunk_key(key, generation.as_deref(), index))?;
             }
-        }
-        None => {
-            if is_protected(old_stored) {
+            if !new_is_single {
                 remove(key)?;
             }
         }
+        Some(SealedMarker::Single) => {
+            if !new_is_single {
+                remove(key)?;
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -369,21 +426,25 @@ mod tests {
     #[test]
     fn chunked_values_round_trip_past_the_platform_limit() {
         let big = "x".repeat(4500);
-        let count = store_chunked("test:chunked", &big).expect("store chunks");
-        assert!(count > 1, "4500 chars must split into several entries");
-        assert_eq!(
-            load_sealed("test:chunked", &marker_for(count)).unwrap(),
-            big
-        );
-        remove_surplus("test:chunked", &marker_for(count), 1).expect("surplus");
+        let marker = store_sealed("test:chunked", &big).expect("store chunks");
+        assert!(marker.starts_with("keyring:3:"), "4500 bytes must chunk: {marker}");
+        assert_eq!(load_sealed("test:chunked", &marker).unwrap(), big);
+        // A rewrite to a single entry retires the old generation.
+        let small = store_sealed("test:chunked", "x").expect("store small");
+        assert_eq!(small, MARKER);
+        remove_surplus("test:chunked", &marker, &small).expect("surplus");
         assert!(matches!(
-            load_sealed("test:chunked", &marker_for(count)),
+            load_sealed("test:chunked", &marker),
             Err(SecretError::Absent)
         ));
-        remove_sealed("test:chunked", &marker_for(count)).expect("cleanup");
-        // Exact multiples and empty values stay one chunk.
-        assert_eq!(split_chunks(&"y".repeat(CHUNK_CHARS)).len(), 1);
+        assert_eq!(load_sealed("test:chunked", &small).unwrap(), "x");
+        remove_sealed("test:chunked", &small).expect("cleanup");
+        // Exact multiples and empty values stay one chunk; chunks stay
+        // byte-bounded even for astral characters.
+        assert_eq!(split_chunks(&"y".repeat(CHUNK_BYTES)).len(), 1);
         assert_eq!(split_chunks("").len(), 1);
+        let emoji = split_chunks(&"\u{1f600}".repeat(300));
+        assert!(emoji.len() > 1 && emoji.iter().all(|c| c.len() <= CHUNK_BYTES));
     }
 
     #[test]

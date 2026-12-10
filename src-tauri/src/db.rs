@@ -1133,13 +1133,15 @@ pub fn read_secret_kv(conn: &Connection, key: &str) -> Result<Option<Value>, Sec
     // Parse before sealing: a corrupt row stays inspectable instead of being
     // cemented into the protected store and failing every future read.
     let parsed = parse(key, plain.clone())?;
-    let count = secret::store_chunked(key, &plain)?;
+    let marker = secret::store_sealed(key, &plain)?;
+    // The old plaintext cell must not linger in WAL frames or the freelist.
+    // Checkpoint before the marker moves: if it fails the row stays plaintext
+    // (and retryable) instead of silently leaving frames behind.
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
     conn.execute(
         "UPDATE settings SET value = ?2 WHERE key = ?1",
-        params![key, secret::marker_for(count)],
+        params![key, marker],
     )?;
-    // The old plaintext cell must not linger in WAL frames or the freelist.
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
     Ok(parsed)
 }
 
@@ -1170,14 +1172,14 @@ pub fn write_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), Secre
 
 pub fn write_secret_kv(conn: &Connection, key: &str, value: &Value) -> Result<(), SecretError> {
     let old = read_row(conn, key)?;
-    let count = secret::store_chunked(key, &value.to_string())?;
+    let marker = secret::store_sealed(key, &value.to_string())?;
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![key, secret::marker_for(count)],
+        params![key, marker.clone()],
     )?;
     if let Some(old) = old.as_deref().filter(|old| secret::is_protected(old)) {
-        secret::remove_surplus(key, old, count)?;
+        secret::remove_surplus(key, old, &marker)?;
     }
     Ok(())
 }
@@ -1189,11 +1191,13 @@ pub fn delete_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
 
 pub fn delete_secret_kv(conn: &Connection, key: &str) -> Result<(), SecretError> {
     let old = read_row(conn, key)?;
-    delete_kv(conn, key)?;
+    // Credentials first: if removal fails the row (and its marker) survives,
+    // so a retry can still find and remove every chunk.
     match old.as_deref() {
-        Some(marker) if secret::is_protected(marker) => secret::remove_sealed(key, marker),
-        _ => secret::remove(key),
+        Some(marker) if secret::is_protected(marker) => secret::remove_sealed(key, marker)?,
+        _ => secret::remove(key)?,
     }
+    delete_kv(conn, key)
 }
 
 /// `Ok(None)` is a fresh install; an error means the row exists but its value
