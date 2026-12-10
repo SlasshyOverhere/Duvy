@@ -156,6 +156,7 @@ impl Settings {
         cap(&mut self.subtitle_language, 64);
         cap(&mut self.audio_language, 64);
         cap(&mut self.accent, 64);
+        cap(&mut self.player_window, 64);
     }
 
     pub fn save(&self, conn: &Connection) -> Result<(), String> {
@@ -215,30 +216,37 @@ impl Settings {
 
 /// Hot callers: one DB read plus a DPAPI decrypt is too much per tick.
 pub fn load_cached(state: &AppState) -> Settings {
-    let generation = {
-        let cache = state
+    loop {
+        let generation = {
+            let cache = state
+                .settings
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(settings) = cache.1.as_ref() {
+                return settings.clone();
+            }
+            cache.0
+        };
+        let loaded = {
+            let conn = state.db.conn();
+            Settings::load(&conn)
+        };
+        // Store only if no write invalidated the cache while we were reading.
+        // On a mismatch return the newer cached snapshot when there is one;
+        // with an empty cache (invalidated mid-read) loop and read fresh
+        // instead of handing the racing caller a stale snapshot.
+        let mut cache = state
             .settings
-            .read()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(settings) = cache.1.as_ref() {
-            return settings.clone();
+        if cache.0 == generation {
+            cache.1 = Some(loaded.clone());
+            return loaded;
         }
-        cache.0
-    };
-    let loaded = {
-        let conn = state.db.conn();
-        Settings::load(&conn)
-    };
-    // Store only if no write invalidated the cache while we were reading;
-    // otherwise the snapshot we just loaded is already stale.
-    let mut cache = state
-        .settings
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.0 == generation {
-        cache.1 = Some(loaded.clone());
+        if let Some(current) = cache.1.clone() {
+            return current;
+        }
     }
-    loaded
 }
 
 /// Call after any write to the settings row.

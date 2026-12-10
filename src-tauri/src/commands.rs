@@ -57,7 +57,18 @@ fn parse_manifest(addon: &StoredAddon) -> Manifest {
     {
         return manifest.clone();
     }
-    let manifest = Manifest::deserialize(&addon.manifest).unwrap_or_default();
+    let manifest = match Manifest::deserialize(&addon.manifest) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            // A structurally invalid manifest is not cached as a default:
+            // the failure stays visible until the addon actually changes.
+            eprintln!(
+                "[addons] manifest for {} does not parse: {error}",
+                crate::redact::url(&addon.url)
+            );
+            return Manifest::default();
+        }
+    };
     if let Ok(mut map) = cache.lock() {
         if map.len() > 64 {
             map.clear();
@@ -383,7 +394,6 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
 
     let mut best: Option<(usize, Meta)> = None;
     let mut done: Vec<usize> = Vec::new();
-    let mut lost_any = false;
     let drain = async {
         while let Some(joined) = set.join_next().await {
             match joined {
@@ -395,16 +405,15 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
                         best = Some((index, meta));
                     }
                 }
-                // A panicked task loses its index; settle for the best answer
-                // in hand instead of waiting out the whole budget.
-                Err(_) => lost_any = true,
+                // A panicked task loses its index; the budget timeout below
+                // settles for the best answer in hand.
+                Err(_) => {}
             }
             // Every addon ranked ahead of the winner has answered, so a slow
-            // one behind it cannot change the page.
-            if let Some((first, _)) = &best
-                && ((0..*first).all(|index| done.contains(&index))
-                    || (lost_any && done.len() >= *first))
-            {
+            // one behind it cannot change the page. A lost task's index is
+            // unknowable, so it never triggers this early exit: the budget
+            // timeout below settles that case instead.
+            if let Some((first, _)) = &best && (0..*first).all(|index| done.contains(&index)) {
                 break;
             }
         }
@@ -1045,6 +1054,12 @@ pub async fn search(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MetaPreview>, String> {
+    // A new search supersedes the previous one's background stream, even
+    // an empty one (which must still abort the run it replaces).
+    let generation = state
+        .search_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let query = query.trim().to_string();
     if query.is_empty() {
         return Ok(Vec::new());
@@ -1057,12 +1072,6 @@ pub async fn search(
             db::list_addons(&conn).map_err(|e| e.to_string())?,
         )
     };
-    // A new search supersedes the previous one's background stream.
-    let generation = state
-        .search_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
-
     let mut set: JoinSet<(String, Result<CatalogResponse, String>)> = JoinSet::new();
     let key = settings.tmdb_api_key.trim().to_string();
     let tmdb_task = if !tmdb::available(&key) {
@@ -1149,6 +1158,9 @@ pub async fn search(
         Some(task) => task.await.ok().and_then(Result::ok).unwrap_or_default(),
         None => Vec::new(),
     };
+    if state.search_gen.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        return Ok(Vec::new());
+    }
 
     let mut seen = HashSet::new();
     results.retain(|item| {
@@ -1456,7 +1468,7 @@ pub async fn streams(
         // Two files of one torrent are different streams; a bare info hash
         // would collapse them into one unreachable row.
         let key = match (&option.info_hash, &option.url) {
-            (Some(hash), _) => format!("hash:{hash}:{}", option.file_idx.unwrap_or(-1)),
+            (Some(hash), _) => format!("hash:{}:{}", hash.to_ascii_lowercase(), option.file_idx.unwrap_or(-1)),
             (None, Some(url)) => url.clone(),
             (None, None) => format!("{:?}", option.title),
         };

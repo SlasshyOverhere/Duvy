@@ -36,6 +36,9 @@ impl Drop for TempDb {
             file.push(suffix);
             let _ = std::fs::remove_file(PathBuf::from(file));
         }
+        let mut backup = self.path.clone();
+        backup.set_extension("pre-migration.bak");
+        let _ = std::fs::remove_file(backup);
     }
 }
 

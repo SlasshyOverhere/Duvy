@@ -303,8 +303,18 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     {
         let mut backup = PathBuf::from(db_path);
         backup.set_extension("pre-migration.bak");
-        let _ = std::fs::remove_file(&backup);
-        let _ = conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()]);
+        match std::fs::remove_file(&backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(1),
+                    Some(format!("could not clear the old migration backup: {error}")),
+                ));
+            }
+        }
+        conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])?;
+        crate::owner_only(&backup);
     }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = conn.unchecked_transaction()?;
@@ -957,13 +967,16 @@ fn mark_watched(conn: &Connection, key: &str, meta_id: &str) -> rusqlite::Result
     // A whole-show key has no episode suffix to infer the type from; borrow
     // it from the library (or any existing progress row) instead.
     let media_type: String = conn
-        .query_row("SELECT media_type FROM library WHERE id = ?1", params![meta_id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT media_type FROM library WHERE id = ?1 AND media_type <> ''",
+            params![meta_id],
+            |r| r.get(0),
+        )
         .optional()?
         .or_else(|| {
             conn.query_row(
-                "SELECT media_type FROM progress WHERE meta_id = ?1 LIMIT 1",
+                "SELECT media_type FROM progress WHERE meta_id = ?1 AND media_type <> '' \
+                 ORDER BY updated_at DESC LIMIT 1",
                 params![meta_id],
                 |r| r.get(0),
             )
