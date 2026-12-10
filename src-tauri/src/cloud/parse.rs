@@ -671,10 +671,36 @@ fn daily_date_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Codec tokens (`x265`, `H.264`, …). Blanked before marker search or the
+/// `1` of an audio tag (`DDP 5.1`) plus `x265` reads as season 1 episode 265.
+fn codec_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let window = &bytes[i..i + 4];
+        let lower: Vec<u8> = window.iter().map(|b| b.to_ascii_lowercase()).collect();
+        let bounded_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let bounded_after = bytes.get(i + 4).is_none_or(|b| !b.is_ascii_alphanumeric());
+        if bounded_before
+            && bounded_after
+            && (lower == b"x264" || lower == b"x265" || lower == b"h264" || lower == b"h265")
+        {
+            spans.push((i, i + 4));
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
 /// Blanked output keeps the input byte length, so offsets computed on the
 /// stem stay valid in the separator-folded text.
 fn preprocess_stem(stem: &str) -> String {
     let mut bytes = stem.as_bytes().to_vec();
+    for (start, end) in codec_spans(&bytes) {
+        blank_range(&mut bytes, start, end);
+    }
     for (start, end) in provider_tag_spans(&bytes) {
         blank_range(&mut bytes, start, end);
     }
@@ -1311,6 +1337,19 @@ mod tests {
         assert_eq!(parsed.title, "Show");
         assert_eq!(parsed.season, Some(2));
         assert_eq!(parsed.episode, Some(5));
+    }
+
+    #[test]
+    fn a_call_to_spy_is_a_movie_not_s01e265() {
+        // Regression: `DDP 5.1 ... x265` matched the `1x02` rule (season 1
+        // from the audio "1", episode 265 from the codec) at the Drive root.
+        let parsed = parse_file_name(
+            "A Call To Spy (2019) 1080p BluRay 10bit HEVC [Hindi DDP 5.1 + English DDP 5.1] x265 (WiKi-4kHDHub.com).mkv",
+        )
+        .unwrap();
+        assert_eq!(parsed.kind, MediaKind::Movie);
+        assert_eq!(parsed.title, "A Call To Spy");
+        assert_eq!(parsed.year, Some(2019));
     }
 
     #[test]

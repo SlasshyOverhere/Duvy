@@ -773,7 +773,7 @@ pub(crate) fn archive_id_for_media(
 /// indexing. Bump when title parsing changes so old archives re-index once
 /// instead of keeping titles parsed by the old rules forever.
 pub(crate) const PARSE_VERSION_KEY: &str = "parse_version";
-pub(crate) const PARSE_VERSION: &str = "5";
+pub(crate) const PARSE_VERSION: &str = "6";
 
 pub(crate) fn archive_indexed_current(
     conn: &Connection,
