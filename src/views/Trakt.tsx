@@ -37,12 +37,18 @@ export function TraktView() {
   const working = useRef(false);
   const savingPref = useRef(false);
 
+  const cancelledCode = useRef<string | null>(null);
   const refresh = useCallback(async () => {
     try {
       const next = await api.trakt.status();
       setStatus(next);
-      // A code issued before a restart is still pending: resume waiting on it.
-      if (!next.connected && next.userCode) setCode(next.userCode);
+      // A code issued before a restart is still pending: resume waiting on
+      // it, unless the viewer cancelled exactly this code (the backend has
+      // no cancel, so the UI must not resurrect it).
+      if (!next.connected && next.userCode && next.userCode !== cancelledCode.current) {
+        setCode(next.userCode);
+        setError(null);
+      }
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -126,6 +132,7 @@ export function TraktView() {
   };
 
   const cancel = () => {
+    if (code) cancelledCode.current = code;
     setCode(null);
   };
 
@@ -156,9 +163,11 @@ export function TraktView() {
     try {
       await api.trakt.disconnect();
       setCode(null);
+      cancelledCode.current = null;
       await refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      const message = errorMessage(e);
+      if (!/cancelled/i.test(message)) setError(message);
     } finally {
       working.current = false;
       setBusy(null);
@@ -276,6 +285,12 @@ export function TraktView() {
             , set its redirect URI to <code>urn:ietf:wg:oauth:2.0:oob</code>, then paste the client id
             and secret here. The device-code flow never uses the redirect.
           </p>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void connect();
+            }}
+          >
           <div className="field-grid">
             <label className="field">
               <span>Client ID</span>
@@ -300,15 +315,11 @@ export function TraktView() {
             </label>
           </div>
           <div className="field-row">
-            <Button
-              variant="primary"
-              icon="key"
-              onClick={() => void connect()}
-              disabled={busy !== null}
-            >
+            <Button variant="primary" icon="key" type="submit" disabled={busy !== null}>
               {busy === "connect" ? "Contacting Trakt…" : "Connect with a device code"}
             </Button>
           </div>
+          </form>
           <p className="settings-note">
             <Icon name="info" size={14} />
             <span>
@@ -350,7 +361,7 @@ export function TraktView() {
             {settings ? (
               <Toggle
                 checked={settings.traktScrobble}
-                onChange={(value) => void setScrobble(value)}
+                onChange={(value) => setScrobble(value)}
                 label="Scrobble playback to Trakt"
               />
             ) : null}

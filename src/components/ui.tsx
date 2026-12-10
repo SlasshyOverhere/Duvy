@@ -639,6 +639,16 @@ export function Toggle({
   label: string;
   disabled?: boolean;
 }) {
+  // A handler that returns its save promise disables the switch until the
+  // save lands, so rapid clicks cannot re-send the same value or lose intent.
+  const [busy, setBusy] = useState(false);
+  const click = () => {
+    const result: unknown = onChange(!checked);
+    if (result instanceof Promise) {
+      setBusy(true);
+      void result.finally(() => setBusy(false));
+    }
+  };
   return (
     <button
       type="button"
@@ -647,8 +657,8 @@ export function Toggle({
       aria-label={label}
       title={label}
       className={`toggle${checked ? " is-on" : ""}`}
-      onClick={() => onChange(!checked)}
-      disabled={disabled}
+      onClick={click}
+      disabled={disabled || busy}
     >
       <span className="toggle-knob" />
     </button>

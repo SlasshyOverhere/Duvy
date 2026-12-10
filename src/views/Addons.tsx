@@ -36,11 +36,17 @@ function normalizeUrl(raw: string): string {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Addon URL must start with http:// or https://");
   }
-  if (!parsed.hostname.includes(".") && parsed.hostname !== "localhost") {
-    throw new Error(`"${parsed.hostname}" is not a valid host`);
+  if (parsed.username || parsed.password) {
+    throw new Error("Remove the username and password from the addon URL");
   }
-  // The parsed form is the one that survives spaces and odd characters intact.
-  return parsed.href;
+  // Mirror the backend: query and fragment never belong in the base, the
+  // manifest suffix is appended later, and LAN hosts need no dot.
+  parsed.search = "";
+  parsed.hash = "";
+  let path = parsed.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/manifest.json")) path = path.slice(0, -"/manifest.json".length);
+  parsed.pathname = path;
+  return parsed.href.replace(/\/+$/, "");
 }
 
 function catalogCount(addon: AddonInfo): string {
@@ -89,7 +95,7 @@ export function AddonsPanel() {
   // A failed list reload must not read as a failed action, and must not reject
   // into a `void`ed call.
   const reload = () =>
-    refreshAddons().catch(() => notify("Could not reload the addon list", "error"));
+    refreshAddons().catch((e: unknown) => notify(errorMessage(e), "error"));
 
   const install = async (raw: string) => {
     setBusy(true);
@@ -265,7 +271,7 @@ export function AddonsPanel() {
                   </div>
                 ) : null}
                 <div className="addon-switch">
-                  {builtin ? null : (
+                  {builtin && addon.enabled ? null : (
                     <Toggle
                       checked={addon.enabled}
                       label={`${addon.enabled ? "Disable" : "Enable"} ${addon.name}`}
@@ -278,7 +284,9 @@ export function AddonsPanel() {
                   </span>
                   <span className="addon-switch-hint">
                     {builtin
-                      ? "Installed by default."
+                      ? addon.enabled
+                        ? "Installed by default."
+                        : "Installed by default, but switched off."
                       : addon.enabled
                         ? "Used for catalogs, metadata and streams."
                         : "Installed, but switched off."}

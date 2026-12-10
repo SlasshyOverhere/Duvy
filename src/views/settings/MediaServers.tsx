@@ -192,7 +192,8 @@ export function MediaServers() {
       setServers(await invoke<Server[]>("srv_remove", { id }));
       if (browseId === id) closeBrowse();
     } catch (e) {
-      setError(errorMessage(e));
+      const message = errorMessage(e);
+      if (!/cancelled/i.test(message)) setError(message);
     } finally {
       setBusy(null);
     }
@@ -368,6 +369,12 @@ export function MediaServers() {
           </div>
         </div>
 
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void add();
+          }}
+        >
         <div className="field-grid">
           <label className="field">
             <span>Address</span>
@@ -413,12 +420,13 @@ export function MediaServers() {
           <Button
             variant="primary"
             icon="plus"
-            onClick={() => void add()}
+            type="submit"
             disabled={busy === "add" || !url.trim() || !username.trim()}
           >
             {busy === "add" ? "Signing in…" : "Add server"}
           </Button>
         </div>
+        </form>
 
         <p className="settings-note">
           <Icon name="info" size={14} />
