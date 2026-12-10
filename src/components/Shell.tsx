@@ -33,7 +33,7 @@ function NowPlaying() {
 }
 
 export function TopBar() {
-  const { navigate, back, route, addons } = useApp();
+  const { navigate, back, route, addons, confirmRequest } = useApp();
   const dockRef = useRef<HTMLElement | null>(null);
   const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
   const activeIndex = DOCK.findIndex((item) => isActive(route, item.route));
@@ -61,14 +61,16 @@ export function TopBar() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || confirmRequest) return;
       const target = event.target as HTMLElement | null;
       const typing =
         target?.tagName === "INPUT" ||
         target?.tagName === "TEXTAREA" ||
         target?.tagName === "SELECT" ||
         target?.isContentEditable;
+      if (typing) return;
       if (
-        (event.key === "/" && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) ||
+        (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) ||
         (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey))
       ) {
         // Navigating again from search would stack an entry and drop the query.
@@ -79,13 +81,23 @@ export function TopBar() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate, route.name]);
+  }, [navigate, route.name, confirmRequest]);
 
   return (
     <header
       className={`topbar${route.name === "details" ? " topbar-detail" : ""}`}
       data-tauri-drag-region
     >
+      <a
+        className="skip-link"
+        href="#content"
+        onClick={(event) => {
+          event.preventDefault();
+          document.getElementById("content")?.focus({ preventScroll: true });
+        }}
+      >
+        Skip to content
+      </a>
       <div className="topbar-left" data-tauri-drag-region>
         {route.name !== "home" ? <IconButton icon="back" label="Back" onClick={back} /> : null}
         <button

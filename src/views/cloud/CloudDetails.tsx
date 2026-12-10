@@ -112,6 +112,17 @@ export function CloudDetails() {
         {back}
         {mediaLoading ? (
           <Loading variant="detail" label="Loading that title" />
+        ) : cloud.error ? (
+          <EmptyState
+            icon="info"
+            title="Could not load that title"
+            body={cloud.error}
+            action={
+              <Button variant="primary" icon="refresh" onClick={() => void cloud.loadMedia(mediaId)}>
+                Try again
+              </Button>
+            }
+          />
         ) : (
           <EmptyState
             icon="info"

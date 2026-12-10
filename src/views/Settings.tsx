@@ -36,7 +36,7 @@ const SECTIONS: Section[] = [
     icon: "sliders",
     group: "App",
     blurb: "Accent, motion and the language your media plays in.",
-    keywords: "accent colour color theme appearance motion animation density rows language audio subtitle",
+    keywords: "accent colour color theme appearance motion animation density rows language audio subtitle reduce",
   },
   {
     id: "playback",
@@ -45,7 +45,7 @@ const SECTIONS: Section[] = [
     group: "Playback",
     blurb: "How playback remembers your place and moves between episodes.",
     keywords:
-      "player quality 4k 1080p source order sort size biggest addon hardware decoding resume next episode skip seek buffer memory ram forward backward",
+      "player quality 4k 1080p source order sort size biggest addon hardware decoding resume next episode skip seek buffer memory ram forward backward cache auto-skip",
   },
   {
     id: "addons",
@@ -53,7 +53,7 @@ const SECTIONS: Section[] = [
     icon: "puzzle",
     group: "Connections",
     blurb: "Catalogs, metadata and streams come from the addons you install.",
-    keywords: "addon install url stremio protocol catalog stream manifest",
+    keywords: "addon install url stremio protocol catalog stream manifest enable disable remove configure refresh move reorder",
   },
   {
     id: "servers",
@@ -61,7 +61,7 @@ const SECTIONS: Section[] = [
     icon: "tv",
     group: "Connections",
     blurb: "Jellyfin and Emby libraries on your own network.",
-    keywords: "jellyfin emby server library login address",
+    keywords: "jellyfin emby server library login address username password sign in",
   },
   {
     id: "integrations",
@@ -69,7 +69,7 @@ const SECTIONS: Section[] = [
     icon: "key",
     group: "Connections",
     blurb: "TMDB artwork, Trakt history and debrid accounts.",
-    keywords: "tmdb key trakt debrid real-debrid alldebrid premiumize api account",
+    keywords: "tmdb key trakt debrid real-debrid real debrid alldebrid premiumize torbox api key api client secret client id account scrobble",
   },
   {
     id: "sync",
@@ -77,7 +77,7 @@ const SECTIONS: Section[] = [
     icon: "cloud",
     group: "Connections",
     blurb: "Keep progress and library in step across your devices.",
-    keywords: "nuvio cloud stremio account sync profile backup",
+    keywords: "nuvio cloud stremio account sync profile backup email password sign in login sign out",
   },
   {
     id: "update",
@@ -85,7 +85,7 @@ const SECTIONS: Section[] = [
     icon: "download",
     group: "System",
     blurb: "Check for a new release and install it without leaving the app.",
-    keywords: "update release version download install changelog",
+    keywords: "update release version download install changelog skip auto check",
   },
   {
     id: "privacy",
@@ -348,11 +348,17 @@ function BufferField({
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
 
-  const read = () => Math.min(65536, Math.max(1, Math.round(Number(draft)) || 1));
+  const parsed = Number(draft.trim());
+  const valid =
+    draft.trim() !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65536;
   const commit = () => {
-    const next = read();
-    setDraft(String(next));
-    if (next !== value) onChange(next, unit);
+    if (!valid) {
+      // Cleared or garbled text reverts instead of silently becoming 1.
+      setDraft(String(value));
+      return;
+    }
+    setDraft(String(parsed));
+    if (parsed !== value) onChange(parsed, unit);
   };
 
   return (
@@ -378,7 +384,10 @@ function BufferField({
       <select
         value={unit}
         aria-label={`${label} unit`}
-        onChange={(event) => onChange(read(), event.target.value)}
+        onChange={(event) => {
+          if (valid) onChange(parsed, event.target.value);
+          else setDraft(String(value));
+        }}
       >
         {BUFFER_UNITS.map(([id, text]) => (
           <option key={id} value={id}>
@@ -525,20 +534,20 @@ export function SettingsView({ section }: { section?: string }) {
             <input
               value={query}
               onChange={(event) => {
-                const value = event.target.value;
-                setQuery(value);
-                const q = value.trim().toLowerCase();
-                if (!q) return;
-                // Jump to the first section that matches, so the panel follows the query.
-                const hit = SECTIONS.find((item) =>
-                  `${item.label} ${item.keywords}`.toLowerCase().includes(q),
-                );
-                if (hit) setTab(hit.id);
+                // Typing only filters the nav list; jumping panels per
+                // keystroke would unmount drafts in the panel being edited.
+                setQuery(event.target.value);
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && visible.length > 0) {
                   setTab(visible[0].id);
-                  event.currentTarget.blur();
+                  requestAnimationFrame(() => {
+                    const heading = document.querySelector<HTMLElement>(".settings-body-head h2");
+                    if (heading) {
+                      heading.tabIndex = -1;
+                      heading.focus({ preventScroll: true });
+                    }
+                  });
                 }
                 if (event.key === "Escape") setQuery("");
               }}
@@ -796,10 +805,32 @@ export function SettingsView({ section }: { section?: string }) {
                 title="TMDB"
                 description="Discovery rows, richer artwork, cast and trailers. Built in; your own key overrides it and stays local."
               >
-                <div className="field-row settings-path">
+                <form
+                  className="field-row settings-path"
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    const key = tmdbKey.trim();
+                    const unchanged = key === (settings?.tmdbApiKey ?? "");
+                    if (unchanged) return;
+                    if (
+                      key &&
+                      !(/^[a-f0-9]{32}$/i.test(key) ||
+                        /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(key))
+                    ) {
+                      notify(
+                        "That does not look like a TMDB key (32 hex chars, or a v4 read token).",
+                        "error",
+                      );
+                      return;
+                    }
+                    if (!(await update({ tmdbApiKey: key }))) return;
+                    notify(key ? "TMDB key saved" : "TMDB key removed", "success");
+                  }}
+                >
                   <label className="field">
                     <span>API key (optional)</span>
                     <input
+                      type="password"
                       value={tmdbKey}
                       onChange={(event) => setTmdbKey(event.target.value)}
                       placeholder="Leave blank to use the built-in catalog"
@@ -810,14 +841,12 @@ export function SettingsView({ section }: { section?: string }) {
                   </label>
                   <Button
                     variant="primary"
-                    onClick={async () => {
-                      if (!(await update({ tmdbApiKey: tmdbKey.trim() }))) return;
-                      notify(tmdbKey.trim() ? "TMDB key saved" : "TMDB key removed", "success");
-                    }}
+                    type="submit"
+                    disabled={tmdbKey.trim() === (settings?.tmdbApiKey ?? "")}
                   >
                     Save
                   </Button>
-                </div>
+                </form>
                 <p className="settings-note">
                   <Icon name="info" size={14} />
                   <span>

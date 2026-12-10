@@ -38,8 +38,10 @@ pub struct AppState {
     pub db: db::Db,
     pub http: reqwest::Client,
     pub player: PlayerSlot,
-    /// Decoded settings; `None` means "read it again from the database".
-    pub settings: RwLock<Option<settings::Settings>>,
+    /// Decoded settings behind a generation counter; `None` means "read it again from the database".
+    pub settings: RwLock<(u64, Option<settings::Settings>)>,
+    /// Bumped per search: a stale stream stops emitting when it changes.
+    pub search_gen: std::sync::atomic::AtomicU64,
     pub cloud: cloud::CloudState,
 }
 
@@ -617,6 +619,7 @@ pub fn http_client() -> reqwest::Client {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .dns_resolver(GuardedResolver)
         .user_agent("Duvy/0.1 (+https://github.com/SlasshyOverhere/Duvy)")
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(8))
@@ -638,6 +641,25 @@ pub(crate) fn addon_client() -> reqwest::Client {
     CLIENT.clone()
 }
 
+/// The resolver's verdict: one internal answer distrusts the whole name,
+/// unless the name itself already means this machine or its network.
+fn resolve_verdict(
+    local_name: bool,
+    addrs: &[std::net::SocketAddr],
+) -> Result<(), &'static str> {
+    if addrs.is_empty() {
+        return Err("that host resolved to nothing");
+    }
+    // A local name waives loopback/LAN answers only; hazardous destinations
+    // (metadata, CGNAT, link-local) stay refused even for it.
+    if addrs.iter().any(|addr| crate::addons::is_hazardous_ip(addr.ip()))
+        || (!local_name && addrs.iter().any(|addr| crate::addons::is_local_ip(addr.ip())))
+    {
+        return Err("refusing to connect to an internal address");
+    }
+    Ok(())
+}
+
 struct GuardedResolver;
 
 impl reqwest::dns::Resolve for GuardedResolver {
@@ -656,22 +678,69 @@ impl reqwest::dns::Resolve for GuardedResolver {
             .await
             .map_err(|e| Box::new(e) as BoxError)?
             .map_err(|e| Box::new(e) as BoxError)?;
-            if addrs.is_empty() {
-                return Err(BoxError::from("that host resolved to nothing"));
-            }
-            // One internal answer is enough to distrust the whole name.
-            if !local_name
-                && addrs
-                    .iter()
-                    .any(|addr| crate::addons::is_blocked_ip(addr.ip()))
-            {
-                return Err(BoxError::from(
-                    "refusing to connect to an internal address",
-                ));
-            }
+            resolve_verdict(local_name, &addrs).map_err(BoxError::from)?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// Bounded body read: the length header can lie and decompression inflates
+/// before anything is handed back, so the cap is enforced while streaming.
+pub(crate) async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        return Err("the response was too large".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?
+    {
+        if body.len() + chunk.len() > cap {
+            return Err("the response was too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_capped_text(
+    response: reqwest::Response,
+    cap: usize,
+) -> Result<String, String> {
+    let bytes = read_capped(response, cap).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Client for credential-bearing calls: redirects must stay on the origin
+/// that received the secret. reqwest strips Authorization cross-host but
+/// keeps custom headers and replays bodies on 307/308.
+pub(crate) fn credential_client() -> reqwest::Client {
+    static SHARED: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        client_builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let stays = attempt.previous().last().is_some_and(|previous| {
+                    let next = attempt.url();
+                    previous.scheme() == next.scheme()
+                        && previous.host_str() == next.host_str()
+                        && previous.port_or_known_default() == next.port_or_known_default()
+                });
+                if stays && attempt.previous().len() < 3 {
+                    attempt.follow()
+                } else {
+                    attempt.error("refusing to send credentials to another host")
+                }
+            }))
+            .build()
+            .expect("the credential client should build")
+    });
+    SHARED.clone()
 }
 
 fn redirect_policy() -> reqwest::redirect::Policy {
@@ -748,7 +817,8 @@ pub fn run() {
                 db: db::Db(Mutex::new(connection)),
                 http,
                 player: PlayerSlot::new(),
-                settings: RwLock::new(None),
+                settings: RwLock::new((0, None)),
+                search_gen: std::sync::atomic::AtomicU64::new(0),
                 cloud: cloud::CloudState::new(),
             });
 
@@ -756,7 +826,14 @@ pub fn run() {
             // SlasshyVault parity: poll Drive for new files in the background.
             tauri::async_runtime::spawn(cloud::scan::background_poll(app.handle().clone()));
             // Orphan `.part` files and week-old finished download jobs.
-            cloud::downloads::startup_cleanup(app.handle(), &data_dir);
+            // Off the setup path: the sweep reads directories and the database.
+            {
+                let handle = app.handle().clone();
+                let dir = data_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    cloud::downloads::startup_cleanup(&handle, &dir);
+                });
+            }
             // Cinemeta ships by default, the way Stremio and Nuvio do it.
             tauri::async_runtime::spawn(commands::seed_default_addons(app.handle().clone()));
 
@@ -797,7 +874,6 @@ pub fn run() {
             commands::library_list,
             commands::library_toggle,
             commands::progress_list,
-            commands::progress_for,
             commands::progress_clear,
             commands::watched_set,
             commands::watched_list,
@@ -822,10 +898,8 @@ pub fn run() {
             commands::stremio_sync_now,
             commands::sync_all,
             trakt::scrobble,
-            debrid::check_cache,
             skip::skip_get,
             skip::skip_lookup,
-            skip::skip_set,
             servers::srv_list,
             servers::srv_add,
             servers::srv_remove,
@@ -860,7 +934,6 @@ pub fn run() {
             cloud::library::cloud_continue_watching,
             cloud::library::cloud_stats,
             cloud::library::cloud_search,
-            cloud::library::cloud_resume_info,
             cloud::library::cloud_update_progress,
             cloud::library::cloud_clear_progress,
             cloud::library::cloud_mark_complete,
@@ -871,7 +944,6 @@ pub fn run() {
             cloud::scan::cloud_check_changes,
             cloud::scan::cloud_scan_status,
             cloud::scan::cloud_cancel_scan,
-            cloud::scan::cloud_archive_index,
             cloud::scan::cloud_delete_from_drive,
             cloud::playback::cloud_stream_url,
             cloud::playback::cloud_streams_for,
@@ -892,12 +964,6 @@ pub fn run() {
             cloud::downloads::cloud_download_delete,
             cloud::downloads::cloud_download_clear,
             cloud::downloads::cloud_download_open,
-            cloud::tools::cloud_duplicates,
-            cloud::tools::cloud_merge_duplicates,
-            cloud::tools::cloud_sync_validate,
-            cloud::tools::cloud_sync_fix,
-            cloud::tools::cloud_cleanup_missing_metadata,
-            cloud::tools::cloud_repair_paths,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");
@@ -928,4 +994,24 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::resolve_verdict;
+    use std::net::SocketAddr;
+
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().expect("socket addr")
+    }
+
+    #[test]
+    fn one_internal_answer_distrusts_the_whole_name() {
+        let mixed = [addr("93.184.216.34:443"), addr("10.0.0.5:443")];
+        assert!(resolve_verdict(false, &mixed).is_err());
+        assert!(resolve_verdict(false, &[]).is_err());
+        assert!(resolve_verdict(false, &[addr("93.184.216.34:443")]).is_ok());
+        // Local names keep working against their own network.
+        assert!(resolve_verdict(true, &mixed).is_ok());
+    }
 }

@@ -16,8 +16,8 @@ const chipRemove: CSSProperties = {
   ...chipText,
   display: "grid",
   placeItems: "center",
-  width: 18,
-  height: 18,
+  width: 24,
+  height: 24,
   margin: "-3px -7px -3px 0",
   color: "var(--faint)",
 };
@@ -150,13 +150,19 @@ export function SearchView({ query }: { query?: string }) {
     }
     let alive = true;
     runId.current += 1;
+    const thisRun = runId.current;
     // Results always belong to the query being asked; never merge across.
     setResults([]);
     setLoading(true);
     setError(null);
     setWaiting(true);
+    // The addon stream normally ends the wait with its done event; if that
+    // event is ever missed, this closes the wait instead of spinning forever.
+    const waitTimer = window.setTimeout(() => {
+      if (alive) setWaiting(false);
+    }, 8000);
     api
-      .search(activeQuery)
+      .search(activeQuery, thisRun)
       .then((items) => {
         // Addon chunks can land first; append instead of replacing them.
         if (alive) setResults((prev) => mergeResults(items, prev));
@@ -175,6 +181,7 @@ export function SearchView({ query }: { query?: string }) {
       });
     return () => {
       alive = false;
+      window.clearTimeout(waitTimer);
     };
   }, [activeQuery, attempt]);
 
@@ -353,11 +360,13 @@ export function SearchView({ query }: { query?: string }) {
           : error && results.length === 0
             ? `Search failed for ${activeQuery}`
             : loading || waiting
-              ? `Searching for ${activeQuery}`
+              ? results.length > 0
+                ? `Searching for ${activeQuery} : ${results.length} found so far`
+                : `Searching for ${activeQuery}`
               : `${results.length} ${results.length === 1 ? "result" : "results"} for ${activeQuery}`}
       </p>
 
-      {!query && !value && recent.length > 0 ? (
+      {!activeQuery && !value && recent.length > 0 ? (
         <div
           className="season-tabs"
           style={{ marginTop: 16 }}

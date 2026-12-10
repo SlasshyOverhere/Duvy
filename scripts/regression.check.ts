@@ -726,8 +726,8 @@ run("sentinel: player errors name the command and ignore teardown", () => {
 
 run("sentinel: no native confirmation needs a missing dialog grant", () => {
   const out: string[] = [];
-  if (!capability.includes('"dialog:allow-message"')) {
-    out.push("capabilities/default.json does not grant dialog:allow-message");
+  if (capability.includes('"dialog:allow-message"')) {
+    out.push("capabilities/default.json grants an unused native dialog permission");
   }
   if (/window\.(confirm|alert|prompt)\s*\(/.test(debrid)) {
     out.push("Debrid still asks through the native dialog");

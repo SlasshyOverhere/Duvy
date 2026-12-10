@@ -52,12 +52,11 @@ pub fn init(dir: &Path) {
     }
     let path = dir.join("playback.log");
     let existing = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    // Keep only the recent history; one session is a handful of lines.
-    if existing > LIMIT {
-        let _ = std::fs::remove_file(&path);
-    }
+    // Keep only the recent history; one session is a handful of lines. The
+    // counter only resets when the removal really happened.
+    let removed = existing <= LIMIT || std::fs::remove_file(&path).is_ok();
     crate::owner_only(&path);
-    state.bytes = if existing > LIMIT { 0 } else { existing };
+    state.bytes = if removed && existing > LIMIT { 0 } else { existing };
     state.start = Some(Instant::now());
     state.file = Some(path);
 }
@@ -85,20 +84,29 @@ pub fn mark(label: impl AsRef<str>) {
     state.lines.push(line.clone());
     eprintln!("[playback] {line}");
 
+    let mut written = false;
     if let Some(path) = state.file.clone()
         && let Ok(mut handle) = OpenOptions::new().create(true).append(true).open(&path)
     {
-        let _ = writeln!(handle, "{line}");
+        written = writeln!(handle, "{line}").is_ok();
     }
-    // Rotate here too: a long session never returns to init().
-    state.bytes += line.len() as u64 + 1;
+    // Rotate here too: a long session never returns to init(). Only bytes
+    // that actually landed count toward the limit.
+    if written {
+        state.bytes += line.len() as u64 + 1;
+    }
     if state.bytes > LIMIT
         && let Some(path) = &state.file
     {
-        let _ = std::fs::remove_file(path);
-        // Re-created owner-only, not with the umask default.
-        crate::owner_only(path);
-        state.bytes = 0;
+        if std::fs::remove_file(path).is_ok() {
+            // Re-created owner-only, not with the umask default.
+            crate::owner_only(path);
+            state.bytes = 0;
+        } else {
+            // File locked (AV tailing it): retry rotation on the next mark
+            // instead of pretending the file is empty.
+            state.bytes = LIMIT;
+        }
     }
 }
 

@@ -44,10 +44,11 @@ Content and services
 --------------------
 Duvy ships no media, no catalogs, no addons and no scrapers. All metadata, catalogs and
 streams come from third-party addon URLs that the user installs, from media servers the user
-connects, or from files the user opens. TMDB data is used only when the user supplies a key.
+connects, or from files the user opens. TMDB data is used through Duvy's built-in proxy by default, or with the user's own key when one is set.
 Users are responsible for the addons and services they configure and for complying with the laws
-and terms that apply to them. P2P playback exposes the user's IP address to other peers. Debrid
-resolution uses the user's own account and remains subject to that provider's terms.
+and terms that apply to them. Duvy runs no torrent engine and never joins a swarm, so playing
+a torrent source does not expose your address to peers. Debrid resolution uses the user's own
+account and remains subject to that provider's terms.
 
 Addon protocol
 --------------
@@ -66,6 +67,9 @@ Third-party services
   with Stremio.
 - IntroDB: community intro and outro timestamps, queried by IMDb id. Duvy is not
   affiliated with IntroDB.
+- Google Drive: the optional Cloud section connects to the user's own Drive (full Drive plus
+  email scopes). Sign-in defaults to a direct loopback flow; an optional hosted broker
+  (`auth-server/`) can hold the web client secret server-side instead.
 - Jellyfin and Emby: the user connects their own server. Duvy is not affiliated with either
   project.
 - Debrid: the user connects their own account. Duvy is not affiliated with any provider.

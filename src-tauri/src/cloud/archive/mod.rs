@@ -14,7 +14,6 @@ pub(crate) mod zip;
 
 use crate::AppState;
 use crate::cloud::{drive, parse};
-use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -33,19 +32,6 @@ const RAR_MIME: &[&str] = &[
 ];
 const SEVENZ_MIME: &[&str] = &["application/x-7z-compressed"];
 const GZIP_MIME: &[&str] = &["application/gzip", "application/x-gzip"];
-
-/// The command result for `cloud_archive_index`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudArchiveReport {
-    pub archive_file_id: String,
-    pub filename: String,
-    pub entries: i64,
-    pub video_entries: i64,
-    pub indexed: i64,
-    pub skipped: i64,
-    pub message: String,
-}
 
 /// The facts kept in `cloud_zip_archives` for one archive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,6 +170,39 @@ pub(crate) async fn analyze_archive(
 }
 
 /// Extracts one entry of an extract-only archive (`METHOD_EXTRACT_ONLY`).
+/// Writer that fails once a cancellation condition flips, so extraction
+/// stops promptly instead of running to completion and being discarded.
+pub(crate) struct CancelWriter<W: std::io::Write, F: FnMut() -> bool> {
+    inner: W,
+    cancelled: F,
+}
+
+impl<W: std::io::Write, F: FnMut() -> bool> CancelWriter<W, F> {
+    pub(crate) fn new(inner: W, cancelled: F) -> Self {
+        Self { inner, cancelled }
+    }
+}
+
+impl<W: std::io::Write, F: FnMut() -> bool> std::io::Write for CancelWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() {
+            // BrokenPipe, not Interrupted: write_all retries the latter
+            // forever, which would busy-loop instead of stopping.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "cancelled",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Bytes already written still flush cleanly after a cancel; callers
+        // poll the cancel flag for the outcome.
+        self.inner.flush()
+    }
+}
+
 pub(crate) async fn extract_only_entry(
     state: &AppState,
     archive_id: &str,
@@ -191,15 +210,17 @@ pub(crate) async fn extract_only_entry(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn std::io::Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let reader = DriveReader {
         state,
         file_id: archive_id,
     };
+    let mut guarded = CancelWriter::new(out, cancel);
     match format {
-        "rar" => rar::extract_entry(&reader, entry, password, out).await,
-        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, out).await,
-        "7z" => sevenz::extract_entry(&reader, entry, password, out).await,
+        "rar" => rar::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
+        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, &mut guarded).await,
+        "7z" => sevenz::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
         other => Err(format!(
             "Extracting from {other} archives is not supported here."
         )),
@@ -300,7 +321,7 @@ pub(crate) async fn analyze_with<R: RangeReader>(
             }
         };
 
-        let Some(parsed_media) = parse::parse_file_name(&plan.name) else {
+        let Some(parsed_media) = parse::parse_entry_path(&plan.path) else {
             skipped.push(entry::RejectedEntry {
                 path: plan.path,
                 reason: entry::SkipReason::UnreadableName,
@@ -426,7 +447,7 @@ const fn crc_table() -> [u32; 256] {
 
 const CRC_TABLE: [u32; 256] = crc_table();
 
-fn crc32_update(state: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32_update(state: u32, data: &[u8]) -> u32 {
     let mut crc = state;
     for &byte in data {
         crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
@@ -435,9 +456,13 @@ fn crc32_update(state: u32, data: &[u8]) -> u32 {
 }
 
 /// The IEEE CRC32 the ZIP central directory stores.
+pub(crate) fn crc32_finish(state: u32) -> u32 {
+    state ^ !0
+}
+
 #[cfg(test)]
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    crc32_update(!0, data) ^ !0
+    crc32_finish(crc32_update(!0, data))
 }
 
 /// Bit reader over a raw DEFLATE stream: LSB-first within each byte.

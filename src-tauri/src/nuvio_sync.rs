@@ -248,7 +248,7 @@ fn error_from(status: u16, body: &str) -> String {
 /// Generic request. A transient host failure is retried against the mirror, but
 /// only for reads: writes are never replayed.
 async fn request(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     settings: &Settings,
     method: reqwest::Method,
     path: &str,
@@ -267,7 +267,7 @@ async fn request(
     let retry_safe = method == reqwest::Method::GET;
     let mut last_error = String::from("no endpoint tried");
     for host in hosts {
-        let mut req = http
+        let mut req = crate::credential_client()
             .request(method.clone(), format!("{host}{path}"))
             .header("apikey", &key)
             .header("content-type", "application/json")
@@ -290,7 +290,9 @@ async fn request(
             }
         };
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = crate::read_capped_text(response, 8 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
         if status.is_success() {
             if text.trim().is_empty() {
                 return Ok(Value::Null);
@@ -412,16 +414,29 @@ fn apply_session(session: &mut Session, value: &Value) -> Result<(), String> {
     let access = value
         .get("access_token")
         .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
         .ok_or("Nuvio auth response had no access token")?;
     session.access_token = access.to_string();
-    if let Some(refresh) = value.get("refresh_token").and_then(Value::as_str) {
+    if let Some(refresh) = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
         session.refresh_token = refresh.to_string();
     }
     if let Some(user) = value.get("user") {
-        if let Some(id) = user.get("id").and_then(Value::as_str) {
+        if let Some(id) = user
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
             session.user_id = id.to_string();
         }
-        if let Some(email) = user.get("email").and_then(Value::as_str) {
+        if let Some(email) = user
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|email| !email.is_empty())
+        {
             session.email = email.to_string();
         }
     }
@@ -444,6 +459,9 @@ pub async fn sign_in(
     password: &str,
     sign_up: bool,
 ) -> Result<Status, String> {
+    // Serialize against sync_now/sign_out: a sign-in landing mid-sync would
+    // merge the old account's pull under the new session.
+    let _guard = SYNC.lock().await;
     let email = email.trim();
     if email.is_empty() || password.is_empty() {
         return Err("Email and password are required.".into());
@@ -475,14 +493,23 @@ pub async fn sign_in(
     };
     let previous = account_identity(&session.user_id, &session.email);
     let user = value.get("user");
-    let current = account_identity(
-        user.and_then(|u| u.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        user.and_then(|u| u.get("email"))
-            .and_then(Value::as_str)
-            .unwrap_or(email),
-    );
+    let current_id = user
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let current_email = user
+        .and_then(|u| u.get("email"))
+        .and_then(Value::as_str)
+        .unwrap_or(email);
+    let current = account_identity(current_id, current_email);
+    // Compare in ONE namespace: an email-only stored identity against an
+    // id-bearing response (or vice versa) is the same account until proven
+    // otherwise, not a reason to wipe local history.
+    let same_account = if !session.user_id.is_empty() && !current_id.is_empty() {
+        session.user_id == current_id
+    } else {
+        session.email.eq_ignore_ascii_case(current_email)
+    };
     session.email = email.to_string();
     apply_session(&mut session, &value)?;
 
@@ -490,7 +517,7 @@ pub async fn sign_in(
     // One transaction: a failure must not leave the old account's rows cleared.
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     match (previous, current) {
-        (Some(previous), Some(current)) if previous != current => {
+        (Some(_), _) if !same_account => {
             // These rows belong to the account that was signed in before.
             db::clear_history(&tx).map_err(|e| e.to_string())?;
             session.last_sync = 0;
@@ -510,6 +537,8 @@ pub async fn sign_in(
 }
 
 pub fn sign_out(state: &AppState) -> Result<(), String> {
+    // Runs on a blocking thread (db_blocking), so blocking_lock is safe here.
+    let _guard = SYNC.blocking_lock();
     let conn = state.db.conn();
     let mut session = load_session(&conn);
     if session.signed_in() {
@@ -641,7 +670,12 @@ pub async fn sync_now(state: &AppState) -> Result<SyncReport, String> {
     };
     report.addons = merge_addons(state, &pulled.addons).await?;
     // Best-effort: a read-only addons table must not cost the history push.
-    let addons_pushed = match push_addons(state, &settings, &token, pid, &pulled.addons).await {
+    // A failed read means an empty seen-set: pushing would duplicate every addon.
+    let addons_pushed = if pulled.addons_failed {
+        eprintln!("nuvio: skipping addon push because the addon read failed");
+        0
+    } else {
+        match push_addons(state, &settings, &token, pid, &pulled.addons).await {
         Ok(pushed) => pushed,
         Err(error) => {
             eprintln!(
@@ -649,6 +683,7 @@ pub async fn sync_now(state: &AppState) -> Result<SyncReport, String> {
                 crate::redact::text(&error)
             );
             0
+        }
         }
     };
 
@@ -683,6 +718,8 @@ struct Pulled {
     watched: Vec<Value>,
     library: Vec<Value>,
     addons: Vec<Value>,
+    /// The addon read failed: pushing would re-post every local addon.
+    addons_failed: bool,
 }
 
 async fn pull(
@@ -729,6 +766,9 @@ async fn pull(
                 break;
             }
         }
+        if watched.len() >= 5000 {
+            eprintln!("nuvio: watched list filled the 10-page pull, older rows were not read");
+        }
         Ok::<_, String>(watched)
     };
 
@@ -751,6 +791,9 @@ async fn pull(
                 break;
             }
         }
+        if library.len() >= 10000 {
+            eprintln!("nuvio: library filled the 20-page pull, older rows were not read");
+        }
         Ok::<_, String>(library)
     };
 
@@ -758,25 +801,27 @@ async fn pull(
     // refuses the read must not cost the user their history sync.
     let addons = async {
         match get(http, settings, &addons_path(pid), token).await {
-            Ok(value) => as_rows(value),
+            Ok(value) => (as_rows(value), false),
             Err(error) => {
                 eprintln!(
                     "nuvio: addon list unavailable: {}",
                     crate::redact::text(&error)
                 );
-                Vec::new()
+                (Vec::new(), true)
             }
         }
     };
 
     // Independent pulls, so run them together; the merge order is unchanged.
-    let (progress, watched, library, addons) = tokio::join!(progress, watched, library, addons);
+    let (progress, watched, library, (addons, addons_failed)) =
+        tokio::join!(progress, watched, library, addons);
 
     Ok(Pulled {
         progress: progress?,
         watched: watched?,
         library: library?,
         addons,
+        addons_failed,
     })
 }
 
@@ -806,14 +851,20 @@ async fn merge_addons(state: &AppState, rows: &[Value]) -> Result<i64, String> {
     let mut known: std::collections::HashSet<String> = installed.into_iter().collect();
     let mut added = 0;
     // One manifest fetch per new row, so the count is bounded: a hostile list
-    // must not turn a sync into thousands of outbound requests.
-    for row in rows.iter().take(MAX_ADDONS_PER_SYNC) {
+    // must not turn a sync into thousands of outbound requests. The cap
+    // counts fetches, not rows scanned (already-installed rows are free).
+    let mut fetched = 0usize;
+    for row in rows.iter() {
+        if fetched >= MAX_ADDONS_PER_SYNC {
+            break;
+        }
         let Some(url) = remote_addon_url(row) else {
             continue;
         };
         if !known.insert(url.clone()) {
             continue;
         }
+        fetched += 1;
         // The same target check and body cap as a manual install.
         let Ok((value, manifest)) = crate::commands::fetch_manifest(&url).await else {
             eprintln!("nuvio: addon {url} could not be fetched, skipped");
@@ -982,7 +1033,9 @@ fn merge_progress(conn: &Connection, rows: &[Value]) -> Result<i64, String> {
         let updated = to_ms(int(row, "last_watched"));
         let position = int(row, "position") as f64 / 1000.0;
         let duration = int(row, "duration") as f64 / 1000.0;
-        if duration <= 0.0 {
+        if duration <= 0.0 || updated <= 0 {
+            // No remote timestamp: stamping it "now" would let a stale row
+            // win every future merge.
             continue;
         }
         // A remote position past the end would resume beyond the file.
@@ -1015,7 +1068,7 @@ fn merge_progress(conn: &Connection, rows: &[Value]) -> Result<i64, String> {
                     if episode > 0 { Some(episode) } else { None },
                     position,
                     duration,
-                    if updated > 0 { updated } else { db::now() },
+                    updated,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1035,20 +1088,15 @@ fn merge_watched(conn: &Connection, rows: &[Value]) -> Result<i64, String> {
         let episode = int(row, "episode");
         let key = local_key(&content_id, season, episode);
         let watched_at = to_ms(int(row, "watched_at"));
+        if watched_at <= 0 {
+            continue;
+        }
         let changed = conn
             .execute(
                 "INSERT INTO watched (key, meta_id, watched, updated_at) VALUES (?1, ?2, 1, ?3)
                  ON CONFLICT(key) DO UPDATE SET watched = 1, updated_at = excluded.updated_at
                  WHERE excluded.updated_at >= watched.updated_at",
-                params![
-                    key,
-                    content_id,
-                    if watched_at > 0 {
-                        watched_at
-                    } else {
-                        db::now()
-                    }
-                ],
+                params![key, content_id, watched_at],
             )
             .map_err(|e| e.to_string())?;
         applied += changed as i64;
@@ -1144,13 +1192,27 @@ fn local_watched(conn: &Connection) -> Result<Vec<Value>, String> {
     let rows = stmt
         .query_map([], |row| {
             let key: String = row.get(0)?;
+            let meta_id: String = row.get(1)?;
+            // Episode numbers live in the key even when no progress row
+            // joined (the zero-duration placeholder case).
+            let from_key = key
+                .strip_prefix(&format!("{meta_id}:"))
+                .and_then(|rest| {
+                    let mut parts = rest.split(':');
+                    let season = parts.next()?.parse::<i64>().ok()?;
+                    let episode = parts.next()?.parse::<i64>().ok()?;
+                    Some((season, episode))
+                })
+                .unwrap_or((0, 0));
             let season: Option<i64> = row.get(3)?;
             let episode: Option<i64> = row.get(4)?;
+            let season = season.or(if from_key.1 > 0 { Some(from_key.0) } else { None });
+            let episode = episode.or(if from_key.1 > 0 { Some(from_key.1) } else { None });
             let media_type: Option<String> = row.get(5)?;
             Ok(json!({
-                "content_id": row.get::<_, String>(1)?,
+                "content_id": meta_id,
                 "content_type": media_type.unwrap_or_else(|| {
-                    if season.unwrap_or(0) > 0 { "series".into() } else { "movie".into() }
+                    if episode.is_some() { "series".into() } else { "movie".into() }
                 }),
                 "title": row.get::<_, String>(6)?,
                 "season": season,

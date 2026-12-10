@@ -30,6 +30,9 @@ export function CloudDeleteShowModal({
   const { fetchEpisodes, deleteEpisodesFromDrive } = useCloud();
   const [episodes, setEpisodes] = useState<CloudMedia[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
@@ -38,28 +41,41 @@ export function CloudDeleteShowModal({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setLoadError(false);
     void fetchEpisodes(show.id).then((rows) => {
       if (cancelled) return;
-      setEpisodes(rows);
-      setSelected(new Set());
+      if (rows === null) {
+        // A failed load is not an empty series.
+        setEpisodes([]);
+        setLoadError(true);
+      } else {
+        setEpisodes(rows);
+        setSelected(new Set());
+      }
       setLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [fetchEpisodes, show.id]);
+  }, [fetchEpisodes, show.id, loadAttempt]);
 
+  // Focus the cancel button once, on mount only: parents pass a fresh
+  // onClose every render, and re-focusing on each would yank the keyboard.
   useEffect(() => {
     cancelRef.current?.focus({ preventScroll: true });
+  }, []);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || busy) return;
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      closeRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, onClose]);
+  }, [busy]);
 
   const selectable = useMemo(
     () => episodes.filter((episode) => Boolean(episode.cloudFileId)),
@@ -122,17 +138,24 @@ export function CloudDeleteShowModal({
     const chosen = selectable.filter((episode) => selected.has(episode.id));
     if (chosen.length === 0 || busy) return;
     setBusy(true);
-    const ok = await deleteEpisodesFromDrive(show, chosen);
-    setBusy(false);
-    if (ok) {
-      onClose();
-      return;
+    setDeleteError(null);
+    try {
+      const result = await deleteEpisodesFromDrive(show, chosen);
+      if (result.cancelled) return;
+      if (result.failed.length === 0) {
+        onClose();
+        return;
+      }
+      // Partly failed: name every failure here (a toast would expire behind
+      // this backdrop), refresh the list, and keep confirmed deletions gone.
+      setDeleteError(result.failed.join("\n"));
+      const fresh = await fetchEpisodes(show.id);
+      if (fresh !== null) setEpisodes(fresh);
+      else setLoadError(true);
+      setSelected(new Set());
+    } finally {
+      setBusy(false);
     }
-    // Cancelled or partly failed: refresh the list so deleted rows leave,
-    // and keep the modal open with a clean selection.
-    const fresh = await fetchEpisodes(show.id);
-    setEpisodes(fresh);
-    setSelected(new Set());
   };
 
   return (
@@ -187,6 +210,13 @@ export function CloudDeleteShowModal({
         <div className="cloud-delshow-list">
           {loading ? (
             <p className="cloud-hint">Loading episodes…</p>
+          ) : loadError ? (
+            <div className="cloud-hint">
+              <p>Could not load those episodes.</p>
+              <Button variant="text" onClick={() => setLoadAttempt((value) => value + 1)}>
+                Try again
+              </Button>
+            </div>
           ) : episodes.length === 0 ? (
             <p className="cloud-hint">No episodes found for this series.</p>
           ) : (
@@ -234,6 +264,11 @@ export function CloudDeleteShowModal({
           )}
         </div>
 
+        {deleteError ? (
+          <p className="form-error" role="alert" style={{ whiteSpace: "pre-line" }}>
+            {deleteError}
+          </p>
+        ) : null}
         <div className="cloud-delshow-foot">
           <button
             ref={cancelRef}

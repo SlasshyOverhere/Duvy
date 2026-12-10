@@ -215,18 +215,24 @@ async fn server_loop(
     upstream: UpstreamSpec,
     app: AppHandle,
 ) {
+    // Cap concurrent connections: local processes must not exhaust tasks.
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         tokio::select! {
             _ = &mut cancelled => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(handle_connection(
-                        stream,
-                        token.clone(),
-                        upstream.clone(),
-                        Arc::clone(&stopped),
-                        app.clone(),
-                    ));
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let token = token.clone();
+                    let upstream = upstream.clone();
+                    let stopped = Arc::clone(&stopped);
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_connection(stream, token, upstream, stopped, app).await;
+                    });
                 }
                 Err(_) => break,
             }
@@ -326,8 +332,11 @@ fn authorized_path(path: &str, token: &str) -> bool {
 async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    // One overall deadline: a per-read timeout lets a 1-byte-per-9s trickle
+    // hold the connection forever.
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     loop {
-        let read = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk))
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
@@ -335,6 +344,9 @@ async fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
             return Ok(buffer);
         }
         buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > MAX_HEAD {
+            return Err(());
+        }
         if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
             return Ok(buffer);
         }
@@ -451,6 +463,9 @@ async fn serve(
     head: bool,
     stopped: &AtomicBool,
 ) {
+    if stopped.load(Ordering::Relaxed) {
+        return;
+    }
     let size = upstream.len;
     let resolved = resolve_range(range, size);
     let requested = matches!(resolved, Resolved::Span(_));
@@ -509,7 +524,7 @@ async fn serve(
                 status,
                 reason,
                 &[("Content-Type".into(), "text/plain".into())],
-                error.as_bytes(),
+                if head { b"" } else { error.as_bytes() },
             )
             .await;
             return;
@@ -526,17 +541,23 @@ async fn serve(
     let mime = content_type(upstream, upstream_header(&response, "content-type"));
 
     if head {
-        let length = if requested {
-            span.len()
-        } else {
-            total.unwrap_or_else(|| span.len())
-        };
         let mut headers = vec![
             ("Content-Type".into(), mime),
             ("Accept-Ranges".into(), "bytes".into()),
-            ("Content-Length".into(), length.to_string()),
         ];
-        if requested {
+        // Length is only stated when the span is bounded or the size known;
+        // an open-ended unknown span would report a saturating u64::MAX.
+        if size.is_some() || span.end != OPEN_END {
+            let length = if requested {
+                span.len()
+            } else {
+                total.unwrap_or_else(|| span.len())
+            };
+            headers.push(("Content-Length".into(), length.to_string()));
+        }
+        // An open-ended unknown span has no end to report; u64::MAX here
+        // would be a lie the player parses as a real offset.
+        if requested && span.end != OPEN_END {
             let total = total
                 .map(|total| total.to_string())
                 .unwrap_or_else(|| "*".into());
@@ -554,39 +575,42 @@ async fn serve(
         return;
     }
 
-    let status = response.status().as_u16();
-    let reason = response
-        .status()
-        .canonical_reason()
-        .unwrap_or("OK")
-        .to_string();
+    // Status and framing describe the player's span, never the upstream
+    // reply (which was fetched with its own absolute range).
+    let (status, reason) = if requested {
+        (206, "Partial Content".to_string())
+    } else {
+        (200, "OK".to_string())
+    };
     let mut headers = vec![
         ("Content-Type".into(), mime),
         ("Accept-Ranges".into(), "bytes".into()),
     ];
-    if size.is_some() {
+    if size.is_some() || span.end != OPEN_END {
         headers.push(("Content-Length".into(), span.len().to_string()));
-        if let Some(total) = total {
+        if requested {
+            let total = size
+                .map(|size| size.to_string())
+                .unwrap_or_else(|| "*".into());
             headers.push((
                 "Content-Range".into(),
                 format!("bytes {}-{}/{total}", span.start, span.end),
             ));
         }
-    } else {
-        // Unknown entry size: fall back to what Drive reported.
-        for name in ["content-length", "content-range"] {
-            if let Some(value) = upstream_header(&response, name) {
-                headers.push((canonical_header(name), value));
-            }
-        }
     }
+    // Unknown-size open-ended spans stream close-delimited: no length and no
+    // upstream Content-Range (that describes the whole upstream file).
     if write_head(stream, status, &reason, &headers).await.is_err() {
         return;
     }
 
     let mut response = response;
     // A misbehaving upstream must not stream past the entry.
-    let mut remaining = size.map(|_| span.len());
+    let mut remaining = if span.end == OPEN_END {
+        None
+    } else {
+        Some(span.len())
+    };
     loop {
         if stopped.load(Ordering::Relaxed) {
             break;
@@ -649,11 +673,12 @@ async fn fetch_range(
     end: u64,
 ) -> Result<reqwest::Response, String> {
     if let Some(url) = &upstream.url {
-        return super::ddl::url_range_response(state, url, start, end).await;
+        let response = super::ddl::url_range_response(state, url, start, end).await?;
+        return check_upstream_range(response, start);
     }
     let file_id = &upstream.source;
     match drive::get_range_response(state, file_id, start, end).await {
-        Ok(response) => Ok(response),
+        Ok(response) => check_upstream_range(response, start),
         Err(error) if error.contains(" 401 ") => {
             // P0 exposes no forced refresh: re-reading the token refreshes it
             // only if it aged out, and a second 401 becomes a clear 502.
@@ -662,12 +687,42 @@ async fn fetch_range(
                     "Drive refused the stream and the token could not be refreshed: {error}"
                 ));
             }
-            drive::get_range_response(state, file_id, start, end)
+            let response = drive::get_range_response(state, file_id, start, end)
                 .await
-                .map_err(|error| format!("Drive refused the stream after a token retry: {error}"))
+                .map_err(|error| format!("Drive refused the stream after a token retry: {error}"))?;
+            check_upstream_range(response, start)
         }
         Err(error) => Err(error),
     }
+}
+
+/// The synthesized response assumes the body starts at start. A 200 for a
+/// nonzero start (or a 206 starting elsewhere) would stream the wrong
+/// bytes under the right label, so refuse it instead.
+fn check_upstream_range(
+    response: reqwest::Response,
+    start: u64,
+) -> Result<reqwest::Response, String> {
+    let status = response.status().as_u16();
+    if status == 200 {
+        if start != 0 {
+            return Err("The upstream ignored the requested range.".into());
+        }
+        return Ok(response);
+    }
+    if status == 206 {
+        if let Some(range) = upstream_header(&response, "content-range") {
+            let range_start = range
+                .strip_prefix("bytes ")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|first| first.trim().parse::<u64>().ok());
+            if range_start != Some(start) {
+                return Err("The upstream answered a different range.".into());
+            }
+        }
+        return Ok(response);
+    }
+    Err(format!("The upstream answered {status} for that byte range."))
 }
 
 fn upstream_header(response: &reqwest::Response, name: &str) -> Option<String> {
@@ -681,19 +736,6 @@ fn upstream_header(response: &reqwest::Response, name: &str) -> Option<String> {
 /// `bytes 0-0/1234` -> `1234`; a wildcard total is unknown.
 fn total_from_content_range(value: &str) -> Option<u64> {
     value.rsplit_once('/')?.1.trim().parse().ok()
-}
-
-fn canonical_header(name: &str) -> String {
-    name.split('-')
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 // ---------------------------------------------------------------------------
@@ -904,7 +946,6 @@ mod tests {
         assert_eq!(total_from_content_range("bytes 0-0/1234"), Some(1234));
         assert_eq!(total_from_content_range("bytes 10-19/*"), None);
         assert_eq!(total_from_content_range("garbage"), None);
-        assert_eq!(canonical_header("content-range"), "Content-Range");
     }
 
     // -- Entry-relative to upstream-absolute mapping -------------------------

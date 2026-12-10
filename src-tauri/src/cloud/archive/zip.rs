@@ -144,7 +144,12 @@ pub(crate) fn find_eocd(data: &[u8], buffer_base_offset: u64) -> Result<EocdReco
             }
 
             let record_size = read_u64(data, relative_offset + 4)? as usize;
-            let required = relative_offset + 12 + record_size;
+            let Some(required) = relative_offset
+                .checked_add(12)
+                .and_then(|at| at.checked_add(record_size))
+            else {
+                return Err(ZipError::Zip64ParsingError);
+            };
             if required > data.len() {
                 return Err(ZipError::Zip64ParsingError);
             }
@@ -237,6 +242,14 @@ pub(crate) fn parse_central_directory(
             is_encrypted: (flags & 0x0001) != 0,
             is_directory,
         });
+        // Abort inside the loop: the central directory is already bounded,
+        // but millions of tiny entries must not materialize first.
+        if entries.len() > crate::cloud::archive::entry::MAX_ENTRIES {
+            return Err(ZipError::TooManyEntries {
+                count: entries.len(),
+                max: crate::cloud::archive::entry::MAX_ENTRIES,
+            });
+        }
 
         cursor += total_length;
     }

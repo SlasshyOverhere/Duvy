@@ -18,7 +18,6 @@ pub mod playback;
 pub mod proxy;
 pub mod scan;
 pub mod settings;
-pub mod tools;
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
@@ -63,12 +62,16 @@ pub(crate) enum FlowKind {
     Broker {
         nonce: String,
         server_url: String,
+        client_id: String,
     },
 }
 
 /// A Drive sign-in waiting for its loopback callback or broker session.
 pub(crate) struct PendingFlow {
     pub(crate) generation: u64,
+    /// Session epoch captured at start; a disconnect or newer sign-in bumps
+    /// it and the finisher must not store its tokens.
+    pub(crate) epoch: u64,
     pub(crate) kind: FlowKind,
     pub(crate) cancel: tokio::sync::oneshot::Receiver<()>,
 }
@@ -92,6 +95,12 @@ pub struct CloudState {
     pub(crate) generation: std::sync::atomic::AtomicU64,
     /// Single-flight guard for the Drive token refresh.
     pub(crate) refreshing: AtomicBool,
+    /// Bumped on disconnect and on each new sign-in: work started under an
+    /// older epoch must not resurrect the session afterwards.
+    pub(crate) session_epoch: std::sync::atomic::AtomicU64,
+    /// Last refresh failure and when: waiters share it for a short cooldown
+    /// instead of each retrying the token endpoint in turn.
+    pub(crate) refresh_error: Mutex<Option<(std::time::Instant, String)>>, 
     /// Scan lock, cancellation flag and the status the UI polls.
     pub scan: scan::ScanState,
     /// The one loopback stream serving Cloud playback, if any.
@@ -108,6 +117,8 @@ impl CloudState {
             connect: Mutex::new(ConnectSlot::default()),
             generation: std::sync::atomic::AtomicU64::new(0),
             refreshing: AtomicBool::new(false),
+            session_epoch: std::sync::atomic::AtomicU64::new(0),
+            refresh_error: Mutex::new(None),
             scan: scan::ScanState::new(),
             stream: proxy::StreamRegistry::default(),
             cache: cache::ArchiveCache::default(),

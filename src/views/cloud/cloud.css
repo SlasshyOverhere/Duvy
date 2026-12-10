@@ -778,6 +778,26 @@
   margin-left: auto;
 }
 
+.cloud-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cloud-banner p {
+  flex: 1;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .cloud-scan {
   display: flex;
   align-items: flex-start;
@@ -1064,9 +1084,15 @@
   transition: border-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 
+.cloud-poster-cell {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+
 .cloud-search:focus-within {
   border-color: var(--line-strong);
   color: var(--muted);
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .cloud-search input {
@@ -1089,8 +1115,8 @@
   display: grid;
   place-items: center;
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -2020,7 +2046,7 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
-
+}
 
 @media (max-width: 720px) {
   .cloud-blocks {
@@ -2847,6 +2873,8 @@
 .cloud-rule-select:focus-visible,
 .cloud-rule-value:focus-visible {
   border-color: var(--line-strong);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .cloud-collection-name input::placeholder,

@@ -251,6 +251,7 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
     drive,
     loading,
     error,
+    stats,
     recentlyAdded,
     continueWatching,
     library,
@@ -346,7 +347,8 @@ export function CloudHome({ onOpenSettings }: { onOpenSettings: () => void }) {
 
           <section className="cloud-home-foot" aria-label="Library shortcuts">
             <p className="cloud-home-note">
-              {library.length.toLocaleString()} title{library.length === 1 ? "" : "s"} indexed
+              {(stats ? stats.movies + stats.shows : library.length).toLocaleString()} title
+              {(stats ? stats.movies + stats.shows : library.length) === 1 ? "" : "s"} indexed
             </p>
             <Button variant="text" icon="library" onClick={() => void cloud.refreshLibrary()}>
               Refresh library

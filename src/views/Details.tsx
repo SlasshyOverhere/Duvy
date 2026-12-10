@@ -148,8 +148,7 @@ export function DetailsView({
     watched,
     notify,
     buildSession,
-    resolveStream,
-    resolveCloudStream,
+    resolveStreamFull,
     settings,
   } = useApp();
 
@@ -165,19 +164,22 @@ export function DetailsView({
   const [actionsMenu, setActionsMenu] = useState<{ x: number; y: number } | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
+  const [brokenSeasons, setBrokenSeasons] = useState<ReadonlySet<number>>(new Set());
+  const [attempt, setAttempt] = useState(0);
   const [photos, setPhotos] = useState<Record<string, string>>({});
   const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
   const [similar, setSimilar] = useState<MetaPreview[]>([]);
   // The card that was clicked already knows the hero, so paint it at once and
   // let the rest of the page fill in behind it.
   const details =
-    loaded?.key === cacheKey
-      ? loaded.details
-      : preview && !error
-        ? seededDetails(preview)
-        : null;
+    loaded?.key === cacheKey ? loaded.details : preview ? seededDetails(preview) : null;
   // A TMDB id and its IMDb twin are the same title, so one id owns its rows.
   const metaId = details?.imdbId ?? id;
+  // A later, working backdrop/logo replaces a seeded one that 404ed: reset.
+  useEffect(() => setImageFailed(false), [details?.background]);
+  useEffect(() => setLogoFailed(false), [details?.logo, metaId]);
+  useEffect(() => setBrokenSeasons(new Set()), [details]);
   const episodeRail = useRef<HTMLDivElement>(null);
   const castRail = useRef<HTMLDivElement>(null);
   useDragScroll(episodeRail, details);
@@ -188,9 +190,11 @@ export function DetailsView({
     const hit = DETAILS_CACHE.get(cacheKey);
     setError(null);
     setImageFailed(false);
+    setLogoFailed(false);
     setPhotos({});
     setBrokenPhotos({});
     setSimilar([]);
+    if (hit) setLoaded({ key: cacheKey, details: hit });
     api
       .details(id, type)
       .then((result) => {
@@ -208,7 +212,7 @@ export function DetailsView({
     return () => {
       alive = false;
     };
-  }, [id, type, cacheKey]);
+  }, [id, type, cacheKey, attempt]);
 
   // Photos and neighbours land after the page paints: the title is readable
   // immediately, and both requests are decoration, never a blocker.
@@ -461,7 +465,7 @@ export function DetailsView({
               const at = menuFromKey(event);
               if (at) setMenu({ ...at, video });
             }}
-            aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}`}
+            aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}${done ? " (watched)" : entry ? " (in progress)" : ""}`}
           >
             <Thumb
               className="episode-thumb"
@@ -532,14 +536,11 @@ export function DetailsView({
       ? `${details.name} · ${episodeCode(drawer.video)}`
       : details.name;
     try {
-      const cloud = await resolveCloudStream(stream);
-      let url: string;
-      if (cloud) {
-        session = { ...session, cloudId: cloud.cloudId };
-        if (settings?.autoResume) resume = cloud.startAt;
-        url = cloud.url;
-      } else {
-        url = await resolveStream(stream);
+      const resolved = await resolveStreamFull(stream);
+      let url = resolved.url;
+      if (resolved.cloudId != null) {
+        session = { ...session, cloudId: resolved.cloudId };
+        if (settings?.autoResume && resolved.startAt != null) resume = resolved.startAt;
       }
       const opened = await playRequest({ url, title, startAt: resume, session });
       if (!opened) return;
@@ -571,7 +572,12 @@ export function DetailsView({
             icon="info"
             title="Could not load this title"
             body={error}
-            action={<Button onClick={() => navigate({ name: "home" })}>Back home</Button>}
+            action={
+              <>
+                <Button onClick={() => setAttempt((value) => value + 1)}>Try again</Button>
+                <Button onClick={() => navigate({ name: "home" })}>Back home</Button>
+              </>
+            }
           />
         ) : (
           <Loading variant="detail" label="Loading title" />
@@ -645,8 +651,14 @@ export function DetailsView({
         <div className="detail-shell">
           <div className="detail-info">
             <h1 className="detail-title">
-              {logo ? (
-                <img className="detail-logo" src={logo} alt={details.name} draggable={false} />
+              {logo && !logoFailed ? (
+                <img
+                  className="detail-logo"
+                  src={logo}
+                  alt={details.name}
+                  draggable={false}
+                  onError={() => setLogoFailed(true)}
+                />
               ) : (
                 details.name
               )}
@@ -676,6 +688,11 @@ export function DetailsView({
                   className="btn btn-primary"
                   onClick={playOrResume}
                   disabled={details.type === "series" && details.videos.length === 0}
+                  title={
+                    details.type === "series" && details.videos.length === 0
+                      ? "No episodes listed yet"
+                      : undefined
+                  }
                 >
                   <Icon name="play" size={17} />
                   <span>{resumeTarget.label}</span>
@@ -716,6 +733,10 @@ export function DetailsView({
                   aria-expanded={actionsOpen}
                   title={actionsOpen ? "Hide actions" : "Show actions"}
                   onClick={() => setActionsOpen((open) => !open)}
+                  onKeyDown={(event) => {
+                    const at = menuFromKey(event);
+                    if (at) setActionsMenu(at);
+                  }}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     const box = event.currentTarget.getBoundingClientRect();
@@ -764,8 +785,15 @@ export function DetailsView({
                     onClick={() => setPicked({ key: cacheKey, season: value })}
                   >
                     <span className="season-poster">
-                      {poster ? (
-                        <img src={poster} alt="" loading="lazy" />
+                      {poster && !brokenSeasons.has(value) ? (
+                        <img
+                          src={poster}
+                          alt=""
+                          loading="lazy"
+                          onError={() =>
+                            setBrokenSeasons((current) => new Set(current).add(value))
+                          }
+                        />
                       ) : (
                         <span className="season-fallback">{value === 0 ? "S" : value}</span>
                       )}

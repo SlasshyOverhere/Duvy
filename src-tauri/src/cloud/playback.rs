@@ -331,10 +331,13 @@ async fn resolve_archive(
             proxy::start(app, state, spec).await
         }
         archive::entry::METHOD_DEFLATE => {
-            let path = prepare_deflate(app, state, id, entry, ddl_url).await?;
-            let path = path.to_string_lossy().to_string();
+            let prepared = prepare_deflate(app, state, id, entry, ddl_url).await?;
+            let path = prepared.to_string_lossy().to_string();
             // The extension comes from the entry name, so mpv accepts it.
-            player::validate_media_url(&path)?;
+            if let Err(error) = player::validate_media_url(&path) {
+                state.cloud.cache.unpin(&prepared);
+                return Err(error);
+            }
             Ok(path)
         }
         archive::METHOD_EXTRACT_ONLY => {
@@ -343,9 +346,12 @@ async fn resolve_archive(
                     "Extracting this entry from a direct link is not supported yet.".into(),
                 );
             }
-            let path = prepare_extract_only(app, state, id, entry).await?;
-            let path = path.to_string_lossy().to_string();
-            player::validate_media_url(&path)?;
+            let prepared = prepare_extract_only(app, state, id, entry).await?;
+            let path = prepared.to_string_lossy().to_string();
+            if let Err(error) = player::validate_media_url(&path) {
+                state.cloud.cache.unpin(&prepared);
+                return Err(error);
+            }
             Ok(path)
         }
         other => Err(format!(
@@ -374,7 +380,7 @@ async fn prepare_deflate(
         state.cloud.cache.pin(&path);
         return Ok(path);
     }
-    let prepare = state.cloud.cache.begin(&config, &key)?;
+    let prepare = state.cloud.cache.begin(&config, &key).await?;
     let path = download_and_extract(app, state, id, entry, ddl_url, prepare).await?;
     // Bound the cache after the new entry is in place.
     if let Err(error) = state.cloud.cache.enforce(&config) {
@@ -458,7 +464,9 @@ async fn download_and_extract(
             .map_err(|error| format!("Could not read the Cloud cache file: {error}"))?;
         let output = std::fs::File::create(prepare.part_path())
             .map_err(|error| format!("Could not open the Cloud cache file: {error}"))?;
-        let mut writer = std::io::BufWriter::new(output);
+        let mut writer = archive::CancelWriter::new(std::io::BufWriter::new(output), || {
+            prepare.is_cancelled()
+        });
         archive::extract_entry(
             std::io::BufReader::new(input),
             &mut writer,
@@ -498,10 +506,10 @@ async fn prepare_extract_only(
         state.cloud.cache.pin(&path);
         return Ok(path);
     }
-    let prepare = state.cloud.cache.begin(&config, &key)?;
+    let prepare = state.cloud.cache.begin(&config, &key).await?;
     let total = entry.uncompressed_size;
 
-    let parsed = parse::parse_file_name(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {
+    let parsed = parse::parse_entry_path(&entry.entry_path).unwrap_or_else(|| parse::ParsedMedia {
         kind: parse::MediaKind::Movie,
         title: entry.entry_path.clone(),
         year: None,
@@ -538,6 +546,7 @@ async fn prepare_extract_only(
             &indexed,
             None,
             &mut writer,
+            &|| prepare.is_cancelled(),
         )
         .await?;
         writer

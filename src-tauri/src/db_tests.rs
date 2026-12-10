@@ -36,6 +36,9 @@ impl Drop for TempDb {
             file.push(suffix);
             let _ = std::fs::remove_file(PathBuf::from(file));
         }
+        let mut backup = self.path.clone();
+        backup.set_extension("pre-migration.bak");
+        let _ = std::fs::remove_file(backup);
     }
 }
 
@@ -1051,9 +1054,8 @@ fn credentials_are_never_persisted_in_a_reversible_form() {
             row.get(0)
         })
         .expect("raw value");
-    assert_eq!(
-        raw,
-        crate::secret::marker(),
+    assert!(
+        crate::secret::is_protected(&raw),
         "the row only says where the value lives"
     );
     assert!(!raw.contains("abc123"), "plaintext must not survive on disk");
@@ -1080,7 +1082,7 @@ fn credentials_are_never_persisted_in_a_reversible_form() {
 }
 
 #[test]
-fn unreadable_settings_are_not_replaced_by_defaults() {
+fn settings_with_a_missing_credential_can_be_saved_again() {
     let temp = TempDb::new();
     let conn = temp.open();
     conn.execute(
@@ -1089,22 +1091,70 @@ fn unreadable_settings_are_not_replaced_by_defaults() {
     )
     .expect("marker row");
 
-    // The row exists but cannot be recovered: not a fresh install.
+    // The marker exists but the credential is gone (copied database): the
+    // value cannot come back, so saving must recover instead of refusing.
     assert!(matches!(
         Settings::try_load(&conn),
         Err(crate::secret::SecretError::Absent)
     ));
+    Settings::default()
+        .save(&conn)
+        .expect("an absent credential must not brick the install");
+    assert!(Settings::try_load(&conn).is_ok(), "settings read back after saving");
+
+    // A credential that exists but does not decode is still protected.
+    let marker = crate::secret::store_sealed("app", "not json").expect("seal garbage");
+    conn.execute(
+        "UPDATE settings SET value = ?1 WHERE key = 'app'",
+        rusqlite::params![marker],
+    )
+    .expect("point row at garbage");
     assert!(
         Settings::default().save(&conn).is_err(),
         "defaults must not overwrite a row that could not be read"
     );
+}
 
+#[test]
+fn a_corrupt_plaintext_row_is_not_sealed_into_the_store() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('broken', 'not json')",
+        [],
+    )
+    .expect("plaintext row");
+
+    assert!(matches!(
+        db::read_secret_kv(&conn, "broken"),
+        Err(crate::secret::SecretError::Decode(_))
+    ));
     let raw: String = conn
-        .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
+        .query_row("SELECT value FROM settings WHERE key = 'broken'", [], |row| {
             row.get(0)
         })
         .expect("row survives");
-    assert_eq!(raw, crate::secret::marker(), "the row is untouched");
+    assert_eq!(raw, "not json", "corrupt row is left untouched, not sealed");
+}
+
+#[test]
+fn a_secret_blob_larger_than_one_credential_round_trips() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    // Far past the single-entry platform ceiling; also shrinks afterwards so
+    // surplus chunks from the larger value cannot leak into the read.
+    let big = json!({ "blob": "x".repeat(6000), "n": 1 });
+    db::write_secret_kv(&conn, "big", &big).expect("big write");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), Some(big));
+    let small = json!({ "blob": "y", "n": 2 });
+    db::write_secret_kv(&conn, "big", &small).expect("small write");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), Some(small));
+    db::delete_secret_kv(&conn, "big").expect("delete");
+    assert_eq!(db::read_secret_kv(&conn, "big").unwrap(), None);
+    assert!(matches!(
+        crate::secret::load("big#0"),
+        Err(crate::secret::SecretError::Absent)
+    ));
 }
 
 #[test]
@@ -1114,6 +1164,39 @@ fn a_fresh_install_is_not_an_unreadable_row() {
     assert!(matches!(db::read_settings(&conn), Ok(None)));
     assert!(Settings::try_load(&conn).is_ok(), "no row is not a failure");
     assert!(Settings::default().save(&conn).is_ok());
+}
+
+#[test]
+fn settings_enums_and_patch_shapes_are_validated() {
+    let mut settings = Settings {
+        preferred_quality: "8k".into(),
+        buffer_forward_unit: "secs".into(),
+        ..Default::default()
+    };
+    settings.apply_patch(json!({ "accent": "ember" })).expect("valid patch");
+    assert_eq!(settings.preferred_quality, "auto");
+    assert_eq!(settings.buffer_forward_unit, "mb");
+
+    let before = settings.clone();
+    assert!(settings.apply_patch(json!({ "accnet": "ember" })).is_err(), "typo key");
+    assert!(settings.apply_patch(json!("nope")).is_err(), "non-object patch");
+    assert_eq!(settings.accent, before.accent, "rejected patches change nothing");
+}
+
+#[test]
+fn a_masked_secret_patch_keeps_the_stored_value() {
+    let mut settings = Settings {
+        tmdb_api_key: "real-key-123".into(),
+        ..Default::default()
+    };
+    settings
+        .apply_patch(json!({ "tmdbApiKey": crate::settings::MASKED_SECRET }))
+        .expect("masked patch");
+    assert_eq!(settings.tmdb_api_key, "real-key-123");
+    settings
+        .apply_patch(json!({ "tmdbApiKey": "new-key" }))
+        .expect("real patch");
+    assert_eq!(settings.tmdb_api_key, "new-key");
 }
 
 #[test]
@@ -1173,9 +1256,8 @@ fn a_legacy_enc1_row_migrates_into_protected_storage() {
             row.get(0)
         })
         .expect("raw value");
-    assert_eq!(
-        raw,
-        crate::secret::marker(),
+    assert!(
+        crate::secret::is_protected(&raw),
         "and the reversible row is replaced"
     );
 }

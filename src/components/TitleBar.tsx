@@ -63,12 +63,16 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
     if (!isTauri()) return;
     const win = getCurrentWindow();
     let alive = true;
-    const sync = () =>
+    let seq = 0;
+    const sync = () => {
+      const mine = ++seq;
       run(
         win.isMaximized().then((value) => {
-          if (alive) setMaximized(value);
+          // Resize storms fire many of these; only the latest reply counts.
+          if (alive && mine === seq) setMaximized(value);
         }),
       );
+    };
     sync();
     const unlisten = win.onResized(sync);
     return () => {
@@ -86,7 +90,9 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
   useEffect(() => {
     if (!fullscreen || !shellControls) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void toggleFullscreen();
+      if (event.key !== "Escape") return;
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      void toggleFullscreen();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

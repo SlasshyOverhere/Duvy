@@ -721,7 +721,7 @@ button.pill:hover {
 
 /* The active tab is a surface step, not a slab of accent: the accent is spent
    on the play action and the progress rails. */
-.page-tabs button.is-active {
+.page-tabs .is-active {
   color: var(--text);
   background: var(--glass-fill-hover);
   box-shadow:
@@ -859,7 +859,8 @@ button.pill:hover {
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  /* No tinted hover fill: danger text on a danger tint fails contrast. */
+  background: transparent;
 }
 
 /* The quiet second choice: a word, not a second button shell. */
@@ -1766,7 +1767,6 @@ button.pill:hover {
   background: #ffffff;
   color: #050505;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
-  transform: translateY(-1px);
 }
 
 .hero-actions .btn.btn-primary:active:not(:disabled) {
@@ -1827,7 +1827,7 @@ button.pill:hover {
 .hero-dot {
   position: relative;
   width: 28px;
-  height: 20px;
+  height: 24px;
   padding: 0;
   border: 0;
   background: none;
@@ -1935,6 +1935,12 @@ button.pill:hover {
 .library-cell:hover .library-remove,
 .library-remove:focus-visible {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .library-remove {
+    opacity: 1;
+  }
 }
 
 .library-remove:hover {
@@ -2278,7 +2284,7 @@ button.pill:hover {
 .detail-meta > * + *::before {
   content: "·";
   margin: 0 10px;
-  color: rgba(255, 255, 255, 0.3);
+  color: var(--faint);
 }
 
 .detail-kind {
@@ -3256,7 +3262,6 @@ button.pill:hover {
 
 @keyframes picker-in {
   from {
-    opacity: 0;
     transform: translateY(-4px);
   }
 }
@@ -3284,6 +3289,11 @@ button.pill:hover {
   background: rgba(255, 255, 255, 0.08);
   color: #ffffff;
   outline: none;
+}
+
+.drawer-picker-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .drawer-picker-option.is-active {
@@ -4388,6 +4398,27 @@ input[type="range"]::-webkit-slider-thumb {
   transition: transform 0.2s linear;
 }
 
+.update-meter span.update-indeterminate {
+  width: 40%;
+  animation: update-indeterminate 1.3s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-meter span.update-indeterminate {
+    animation: none;
+    width: 100%;
+  }
+}
+
 /* A corner card: it carries a version, a meter and two actions without
    covering the screen the user is on. */
 .update-card {
@@ -4814,6 +4845,32 @@ input[type="range"]::-webkit-slider-thumb {
   font-size: 12.5px;
   color: var(--faint);
   max-width: 60ch;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 12px;
+  z-index: 300;
+  background: var(--accent);
+  color: var(--accent-ink);
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.skip-link:focus-visible {
+  left: 12px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .toasts {
@@ -5536,6 +5593,7 @@ input[type="range"]::-webkit-slider-thumb {
 .search-page-form:focus-within {
   color: var(--text);
   background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .search-page-form input {
@@ -5644,9 +5702,10 @@ input[type="range"]::-webkit-slider-thumb {
   .settings-nav {
     position: static;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    overflow-x: auto;
+    overflow-x: visible;
     padding: 0;
     margin: 0;
     border-radius: 0;
@@ -5877,14 +5936,20 @@ input[type="range"]::-webkit-slider-thumb {
 /* Icon-only controls gain a comfortable target without moving the layout. */
 .icon-btn,
 .search-clear,
-.toast button {
+.toast button,
+.update-close,
+.drawer-refresh,
+.drawer-close {
   position: relative;
 }
 
 .icon-btn::after,
 .search-clear::after,
 .toast button::after,
-.library-remove::after {
+.library-remove::after,
+.update-close::after,
+.drawer-refresh::after,
+.drawer-close::after {
   content: "";
   position: absolute;
   inset: -7px;
@@ -5925,7 +5990,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 .ctx {
   position: fixed;
-  z-index: 90;
+  z-index: 96;
   min-width: 248px;
   max-width: 320px;
   padding: 8px 8px 8px;
@@ -5990,6 +6055,11 @@ input[type="range"]::-webkit-slider-thumb {
   background: rgba(255, 255, 255, 0.09);
   color: #ffffff;
   outline: none;
+}
+
+.ctx-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .ctx-item.is-primary {

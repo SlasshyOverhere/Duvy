@@ -59,7 +59,8 @@ export function Updates() {
       setNote("Installed. Restart Duvy to finish.");
       setInstalling(false);
     } catch (error) {
-      setNote(errorMessage(error));
+      const message = errorMessage(error);
+      if (!/cancelled/i.test(message)) setNote(message);
       setInstalling(false);
     }
   };
@@ -82,7 +83,7 @@ export function Updates() {
         <Toggle
           checked={settings.autoUpdateCheck}
           onChange={(value) =>
-            void saveSettings({ autoUpdateCheck: value }).catch((error) =>
+            saveSettings({ autoUpdateCheck: value }).catch((error) =>
               notify(errorMessage(error), "error"),
             )
           }

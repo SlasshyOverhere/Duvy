@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
 import {
   MAX_COLLECTIONS,
@@ -135,11 +135,14 @@ function LibraryCard({
   );
 }
 
+const MemoLibraryCard = memo(LibraryCard);
+
 export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void }) {
   const cloud = useCloud();
   const {
     available,
     drive,
+    stats,
     library,
     searchResults,
     searching,
@@ -194,23 +197,33 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
     setCollections(capped);
   };
 
-  const savePins = (next: string[]) => {
+  const savePins = useCallback((next: string[]) => {
     const capped = next.slice(0, MAX_PINS);
     writePins(capped);
     setPins(capped);
-  };
+  }, []);
 
-  const togglePinFor = (media: CloudMedia) => {
-    savePins(togglePin(pins, cloudMediaKey(media)));
-  };
+  const pinsRef = useRef(pins);
+  useEffect(() => {
+    pinsRef.current = pins;
+  }, [pins]);
+  const togglePinFor = useCallback(
+    (media: CloudMedia) => {
+      savePins(togglePin(pinsRef.current, cloudMediaKey(media)));
+    },
+    [savePins],
+  );
 
-  const open = (media: CloudMedia) => {
-    if (media.mediaType === "tvshow") void loadShow(media.id, media);
-    else {
-      closeShow();
-      void loadMedia(media.id, media);
-    }
-  };
+  const open = useCallback(
+    (media: CloudMedia) => {
+      if (media.mediaType === "tvshow") void loadShow(media.id, media);
+      else {
+        closeShow();
+        void loadMedia(media.id, media);
+      }
+    },
+    [closeShow, loadMedia, loadShow],
+  );
 
   if (!available) {
     return (
@@ -342,6 +355,13 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
           {isSearching ? "Searching…" : ""}
         </p>
 
+        {stats && kind === "all" && !debounced && stats.movies + stats.shows > library.length ? (
+          <p className="cloud-hint">
+            Showing the first {library.length.toLocaleString()} of{" "}
+            {(stats.movies + stats.shows).toLocaleString()} titles. Use search to find the rest.
+          </p>
+        ) : null}
+
         <IconButton
           icon="refresh"
           label="Refresh Cloud library"
@@ -397,7 +417,7 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
         <div className="cloud-poster-grid" role="list" aria-label="Cloud library">
           {items.map((media) => (
             <div className="cloud-poster-cell" role="listitem" key={media.id}>
-              <LibraryCard
+              <MemoLibraryCard
                 media={media}
                 onOpen={open}
                 pinned={pinSet.has(cloudMediaKey(media))}

@@ -107,7 +107,8 @@ pub fn status(conn: &Connection) -> Status {
 // HTTP
 // ---------------------------------------------------------------------------
 
-async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value, String> {
+async fn api(_http: &reqwest::Client, method: &str, body: &Value) -> Result<Value, String> {
+    let http = crate::credential_client();
     let response = http
         .post(format!("{BASE}/api/{method}"))
         .header("content-type", "application/json")
@@ -117,7 +118,9 @@ async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value
         .await
         .map_err(|e| format!("Stremio: {e}"))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::read_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|e| format!("Stremio: bad response ({status}): {e}"))?;
     if let Some(error) = parsed.get("error").filter(|e| !e.is_null()) {
@@ -139,6 +142,8 @@ async fn api(http: &reqwest::Client, method: &str, body: &Value) -> Result<Value
 // ---------------------------------------------------------------------------
 
 pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<Status, String> {
+    // Serialized with syncs: an account switch must not race a push.
+    let _sync = SYNC.lock().await;
     let email = email.trim();
     if email.is_empty() || password.is_empty() {
         return Err("Email and password are required.".into());
@@ -157,6 +162,7 @@ pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<St
     let auth_key = result
         .get("authKey")
         .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
         .ok_or("Stremio login returned no auth key")?;
     let user = result.get("user");
     let session = Session {
@@ -174,11 +180,24 @@ pub async fn sign_in(state: &AppState, email: &str, password: &str) -> Result<St
         last_sync: 0,
     };
     let conn = state.db.conn();
+    // A different account must not inherit (and re-push) the last one's rows.
+    let previous = load_session(&conn);
+    if previous.signed_in() {
+        let same = if !previous.user_id.is_empty() && !session.user_id.is_empty() {
+            previous.user_id == session.user_id
+        } else {
+            previous.email.eq_ignore_ascii_case(&session.email)
+        };
+        if !same {
+            db::clear_history(&conn).map_err(|e| e.to_string())?;
+        }
+    }
     save_session(&conn, &session)?;
     Ok(status(&conn))
 }
 
-pub fn sign_out(state: &AppState) -> Result<(), String> {
+pub async fn sign_out(state: &AppState) -> Result<(), String> {
+    let _sync = SYNC.lock().await;
     let conn = state.db.conn();
     db::delete_secret_kv(&conn, SESSION_KEY).map_err(|e| e.to_string())
 }
@@ -213,7 +232,7 @@ fn episode_key(meta_id: &str, video_id: &str) -> (String, Option<i64>, Option<i6
             parts[parts.len() - 2].parse::<i64>(),
             parts[parts.len() - 1].parse::<i64>(),
         )
-        && season > 0
+        && season >= 0
         && episode > 0
     {
         return (
@@ -494,10 +513,15 @@ pub async fn sync_now(state: &AppState) -> Result<SyncReport, String> {
     .await?;
     report.pushed = pushed;
 
-    let mut session = session;
-    session.last_sync = db::now();
+    // Reload before writing back: a sign-out or account switch that landed
+    // mid-sync must not be overwritten with this sync's stale session.
     let conn = state.db.conn();
-    save_session(&conn, &session)?;
+    let current = load_session(&conn);
+    if current.auth_key == session.auth_key {
+        let mut current = current;
+        current.last_sync = db::now();
+        save_session(&conn, &current)?;
+    }
     Ok(report)
 }
 
@@ -753,17 +777,21 @@ fn library_record(
             }
         })
     });
+    if in_library
+        && let Some(object) = record.as_object_mut()
+    {
+        // A locally kept title must not stay tombstoned on Stremio, even
+        // when there is no progress row to revive it with.
+        object.insert("removed".into(), Value::Bool(false));
+        object.insert("temp".into(), Value::Bool(false));
+    }
     let Some(progress) = progress else {
         return record;
     };
     let updated = iso8601(progress.updated_at);
     if let Some(object) = record.as_object_mut() {
-        if in_library {
-            // A locally kept title must not stay tombstoned on Stremio.
-            object.insert("removed".into(), Value::Bool(false));
-            object.insert("temp".into(), Value::Bool(false));
-        }
-        object.insert("_mtime".into(), Value::String(updated.clone()));
+        // _mtime is left to the server: rewriting it to the progress time
+        // made every sync look "newer" and re-push (and re-count) forever.
         if !progress.name.is_empty() {
             object.insert("name".into(), Value::String(progress.name.clone()));
         }
@@ -774,14 +802,21 @@ fn library_record(
         if let Some(state) = state.as_object_mut() {
             let offset = (progress.position * 1000.0) as i64;
             let duration = (progress.duration * 1000.0) as i64;
+            let previous_last = state
+                .get("lastWatched")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             state.insert("timeOffset".into(), json!(offset));
             state.insert("duration".into(), json!(duration));
             state.insert("timeWatched".into(), json!(offset));
-            state.insert("lastWatched".into(), Value::String(updated));
+            state.insert("lastWatched".into(), Value::String(updated.clone()));
             if progress.key.starts_with(&format!("{}:", progress.meta_id)) {
                 state.insert("video_id".into(), Value::String(progress.key.clone()));
             }
-            if duration > 0 && offset.saturating_mul(10) >= duration.saturating_mul(9) {
+            if duration > 0
+                && offset.saturating_mul(10) >= duration.saturating_mul(9)
+                && previous_last.as_deref().is_none_or(|prev| !same_second(prev, &updated))
+            {
                 let times = state
                     .get("timesWatched")
                     .and_then(Value::as_u64)
@@ -842,6 +877,19 @@ fn parse_iso(text: &str) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400_000 + (hour * 3600 + minute * 60 + seconds) * 1000 + millis)
+}
+
+/// Second-precision compare: remote stamps may carry fractional seconds ours
+/// never emits, and a plain string compare would call every one "changed".
+fn same_second(a: &str, b: &str) -> bool {
+    fn head(s: &str) -> &str {
+        let s = s.trim().trim_end_matches('Z');
+        match s.split_once('.') {
+            Some((head, _)) => head,
+            None => s,
+        }
+    }
+    head(a) == head(b)
 }
 
 fn iso8601(ms: i64) -> String {

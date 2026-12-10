@@ -5,6 +5,11 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '16kb' }));
+app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+
+if (process.env.NODE_ENV === 'production' && !process.env.OAUTH_REDIRECT_URL) {
+  throw new Error('OAUTH_REDIRECT_URL must be set in production');
+}
 
 const PORT = process.env.PORT || 3001;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
@@ -25,8 +30,9 @@ app.use((req, res, next) => {
 // 60 requests per minute per IP on /auth/*.
 const rateStore = new Map();
 app.use('/auth', (req, res, next) => {
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip = (forwarded ? String(forwarded).split(',')[0].trim() : '') || req.ip || 'unknown';
+  // req.ip (via trust proxy) is the rendered client; the first
+  // X-Forwarded-For entry is client-supplied and would defeat the limit.
+  const ip = req.ip || 'unknown';
   const now = Date.now();
   let entry = rateStore.get(ip);
   if (!entry || now - entry.windowStart >= 60000) {
@@ -86,18 +92,55 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok', configured: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) });
 });
 
+function validNonce(nonce) {
+  return typeof nonce === 'string' && nonce.length >= 16 && nonce.length <= 128;
+}
+
+// A bare GET link must never silently complete sign-in: anyone can mail a
+// victim a link with their own nonce. The interstitial makes the human press
+// Continue, and from there a random flow cookie binds this browser to the
+// pending nonce, so the callback only honors a flow this browser started.
 app.get('/auth/google', (req, res) => {
   const nonce = req.query.nonce;
-  if (!nonce || typeof nonce !== 'string' || nonce.length < 16 || nonce.length > 128) {
+  if (!validNonce(nonce)) {
+    return res.status(400).json({ error: 'A valid nonce parameter is required (16-128 chars)' });
+  }
+  const page =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<title>Continue to Google sign-in</title>' +
+    '<style>body{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#101210;color:#eceee9}' +
+    'main{max-width:32rem;padding:2rem;text-align:center}p{line-height:1.5;color:#c6cbc3}' +
+    'button{font:inherit;padding:.6rem 1.2rem;border:0;border-radius:.5rem;background:#eceee9;color:#101210;cursor:pointer}</style></head>' +
+    '<body><main><h1>Connect Google Drive to Duvy</h1>' +
+    '<p>Only continue if you just started sign-in from the Duvy app. You will be asked to grant ' +
+    'Google Drive access to the Duvy sign-in server.</p>' +
+    '<form method="post" action="/auth/google/start">' +
+    '<input type="hidden" name="nonce" value="' + escapeHtml(nonce) + '">' +
+    '<button type="submit">Continue to Google</button></form></main></body></html>';
+  return res.status(200).type('html').send(page);
+});
+
+app.post('/auth/google/start', (req, res) => {
+  const nonce = req.body ? req.body.nonce : undefined;
+  if (!validNonce(nonce)) {
     return res.status(400).json({ error: 'A valid nonce parameter is required (16-128 chars)' });
   }
   if (!GOOGLE_CLIENT_ID) {
     return res.status(500).json({ error: 'GOOGLE_CLIENT_ID not configured' });
   }
 
-  pendingStore.set(nonce, { nonce, createdAt: Date.now() });
+  const flowId = crypto.randomUUID();
+  pendingStore.set(nonce, { nonce, flowId, createdAt: Date.now() });
   const state = crypto.randomUUID();
   stateStore.set(state, { nonce, createdAt: Date.now() });
+  res.cookie('duvy_flow', flowId, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/auth',
+    maxAge: TTL,
+    secure: req.secure || process.env.NODE_ENV === 'production',
+  });
 
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authUrl.searchParams.set('client_id', GOOGLE_CLIENT_ID);
@@ -113,12 +156,17 @@ app.get('/auth/google', (req, res) => {
 app.get('/auth/callback', async (req, res) => {
   const { code, error, error_description: errorDescription, state } = req.query;
 
+  // Expiry is enforced on read, not only by the sweeper.
+  const fresh = (entry) => (entry && Date.now() - entry.createdAt <= TTL ? entry : undefined);
+
   let nonce = null;
   if (state && typeof state === 'string') {
-    const stateData = stateStore.get(state);
-    stateStore.delete(state);
+    const stateData = fresh(stateStore.get(state));
     if (stateData) nonce = stateData.nonce;
   }
+  const consumeState = () => {
+    if (state && typeof state === 'string') stateStore.delete(state);
+  };
 
   const fail = (errCode, errDescription) => {
     if (nonce) {
@@ -132,14 +180,33 @@ app.get('/auth/callback', async (req, res) => {
     return renderPage(res, 'Sign-in did not complete', `${errCode}${errDescription ? `: ${errDescription}` : ''}. You can close this tab and return to Duvy.`);
   };
 
-  if (error) return fail(error, errorDescription);
+  if (error) {
+    consumeState();
+    return fail(error, errorDescription);
+  }
   if (!state) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
   if (!nonce) return renderPage(res, 'Sign-in did not complete', 'invalid_state. You can close this tab and return to Duvy.');
+  // The browser that started the flow carries its cookie; anything else is
+  // not the sign-in the viewer chose.
+  const flowCookie = String(req.headers.cookie || '')
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith('duvy_flow='))
+    ?.slice('duvy_flow='.length);
+  const pending = fresh(pendingStore.get(nonce));
+  if (!pending || !flowCookie || pending.flowId !== flowCookie) {
+    // Not the browser that started this flow: leave the state and the
+    // pending flow intact so the real sign-in can still complete. A leaked
+    // state value alone must not be able to kill it.
+    return renderPage(res, 'Sign-in did not complete', 'invalid_flow. You can close this tab and return to Duvy.');
+  }
+  consumeState();
   if (!code) return fail('no_code', undefined);
 
   try {
     const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         client_id: GOOGLE_CLIENT_ID,
@@ -160,6 +227,7 @@ app.get('/auth/callback', async (req, res) => {
     try {
       const userResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
         headers: { Authorization: `Bearer ${tokens.access_token}` },
+        signal: AbortSignal.timeout(10000),
       });
       if (userResponse.ok) {
         const user = await userResponse.json().catch(() => ({}));
@@ -215,6 +283,7 @@ app.post('/auth/refresh', async (req, res) => {
   try {
     const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         client_id: GOOGLE_CLIENT_ID,
