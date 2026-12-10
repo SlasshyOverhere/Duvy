@@ -421,12 +421,11 @@ pub async fn cloud_drive_connect_start(
 
     // Store first, then open: a cancel issued during the open must find
     // the flow, and the listener already queues a fast browser callback.
-    let mut generation = 0u64;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    {
+    let generation = {
         // Allocate inside the slot lock: two racing starts must not store
         // the older generation last and clobber the newer pending flow.
-        generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = state.cloud.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let epoch = state.cloud.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let mut slot = lock(&state.cloud.connect);
         slot.pending.take();
@@ -444,7 +443,8 @@ pub async fn cloud_drive_connect_start(
             generation,
             sender: cancel_tx,
         });
-    }
+        generation
+    };
     if let Err(error) = app.opener().open_url(&kind_url, None::<&str>) {
         // Clear only this flow: a newer start may already own the slot.
         let mut slot = lock(&state.cloud.connect);
