@@ -38,8 +38,8 @@ pub struct AppState {
     pub db: db::Db,
     pub http: reqwest::Client,
     pub player: PlayerSlot,
-    /// Decoded settings; `None` means "read it again from the database".
-    pub settings: RwLock<Option<settings::Settings>>,
+    /// Decoded settings behind a generation counter; `None` means "read it again from the database".
+    pub settings: RwLock<(u64, Option<settings::Settings>)>,
     pub cloud: cloud::CloudState,
 }
 
@@ -748,7 +748,7 @@ pub fn run() {
                 db: db::Db(Mutex::new(connection)),
                 http,
                 player: PlayerSlot::new(),
-                settings: RwLock::new(None),
+                settings: RwLock::new((0, None)),
                 cloud: cloud::CloudState::new(),
             });
 

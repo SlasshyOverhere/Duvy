@@ -167,32 +167,40 @@ impl Settings {
 
 /// Hot callers: one DB read plus a DPAPI decrypt is too much per tick.
 pub fn load_cached(state: &AppState) -> Settings {
-    {
+    let generation = {
         let cache = state
             .settings
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(settings) = cache.as_ref() {
+        if let Some(settings) = cache.1.as_ref() {
             return settings.clone();
         }
-    }
+        cache.0
+    };
     let loaded = {
         let conn = state.db.conn();
         Settings::load(&conn)
     };
-    *state
+    // Store only if no write invalidated the cache while we were reading;
+    // otherwise the snapshot we just loaded is already stale.
+    let mut cache = state
         .settings
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(loaded.clone());
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.0 == generation {
+        cache.1 = Some(loaded.clone());
+    }
     loaded
 }
 
 /// Call after any write to the settings row.
 pub fn invalidate(state: &AppState) {
-    *state
+    let mut cache = state
         .settings
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.0 = cache.0.wrapping_add(1);
+    cache.1 = None;
 }
 
 /// One bad field keeps its default instead of resetting the whole object.

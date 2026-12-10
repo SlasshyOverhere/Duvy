@@ -883,7 +883,7 @@ mod tests {
             )),
             http: reqwest::Client::new(),
             player: crate::PlayerSlot::new(),
-            settings: std::sync::RwLock::new(None),
+            settings: std::sync::RwLock::new((0, None)),
             cloud: crate::cloud::CloudState::new(),
         };
 
