@@ -1455,7 +1455,7 @@ fn reopen(
     // Another thread is already reloading: that is in flight, not a denial.
     // Treating it as denial ended the stream underneath a successful reload.
     {
-        let Ok(mut budget) = recovery.lock() else {
+        let Ok(budget) = recovery.lock() else {
             return Reopen::Denied;
         };
         if budget.reopening {

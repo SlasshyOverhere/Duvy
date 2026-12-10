@@ -239,22 +239,6 @@ pub async fn resolve(url: String, state: State<'_, AppState>) -> Result<String, 
     })
 }
 
-/// Cheap cache probe across every connected account.
-#[tauri::command]
-pub async fn check_cache(source: String, state: State<'_, AppState>) -> Result<bool, String> {
-    let source = source.trim();
-    if source.is_empty() {
-        return Ok(false);
-    }
-    let magnet = to_magnet(source);
-    let http = state.http.clone();
-    for (id, key) in stored_keys(state.inner()) {
-        if is_cached(&http, &id, &key, &magnet).await {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 
 // ---------------------------------------------------------------------------
 // Source handling

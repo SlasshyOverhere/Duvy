@@ -2087,26 +2087,6 @@ pub async fn cloud_cancel_scan(state: State<'_, AppState>) -> Result<(), String>
 /// Re-indexes one archive on demand. `media_id` is a `cloud_media.id` of any
 /// movie or episode that belongs to the archive; the archive's Drive id is
 /// resolved from that row.
-#[tauri::command]
-pub async fn cloud_archive_index(
-    media_id: i64,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<archive::CloudArchiveReport, String> {
-    let _guard = state.cloud.scan.begin("Indexing archive", false)?;
-    let (file_id, root) = {
-        let conn = state.db.conn();
-        let file_id = library::archive_id_for_media(&conn, media_id)?
-            .ok_or_else(|| "That Cloud item is not inside an archive.".to_string())?;
-        let root = library::folder_of_cloud_file(&conn, &file_id)?;
-        (file_id, root)
-    };
-    let file = drive::file_meta(&state, &file_id).await?;
-    let mut report = CloudScanReport::default();
-    let result = index_archive(&app, &state, &file, root, &mut report).await;
-    publish_done(&app, &state.cloud.scan, &report);
-    result
-}
 
 fn validate_delete_target(
     expected_id: &str,

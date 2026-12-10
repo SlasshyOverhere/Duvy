@@ -51,40 +51,12 @@ fn load(conn: &rusqlite::Connection) -> Result<Store, String> {
         .map_err(|error| format!("the stored skip markers could not be read: {error}"))
 }
 
-fn save(conn: &rusqlite::Connection, store: &Store) -> Result<(), String> {
-    let value = serde_json::to_value(store).map_err(|e| e.to_string())?;
-    db::write_kv(conn, KEY, &value).map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 pub fn skip_get(meta_id: String, state: State<'_, AppState>) -> Result<Option<SkipEntry>, String> {
     let conn = state.db.conn();
     Ok(load(&conn)?.get(&meta_id).cloned())
 }
 
-#[tauri::command]
-pub fn skip_set(
-    meta_id: String,
-    entry: SkipEntry,
-    state: State<'_, AppState>,
-) -> Result<Option<SkipEntry>, String> {
-    if meta_id.trim().is_empty() {
-        return Err("missing meta id".into());
-    }
-    validate(&entry)?;
-    let conn = state.db.conn();
-    let mut store = load(&conn)?;
-
-    if entry.is_empty() {
-        store.remove(&meta_id);
-        save(&conn, &store)?;
-        return Ok(None);
-    }
-
-    store.insert(meta_id, entry.clone());
-    save(&conn, &store)?;
-    Ok(Some(entry))
-}
 
 /// Community markers from IntroDB for one episode, or none when it has no entry.
 #[tauri::command]
@@ -160,38 +132,6 @@ fn from_segments(value: &serde_json::Value) -> SkipEntry {
     entry
 }
 
-fn validate(entry: &SkipEntry) -> Result<(), String> {
-    for value in [
-        entry.recap_start,
-        entry.recap_end,
-        entry.intro_start,
-        entry.intro_end,
-        entry.outro_start,
-        entry.outro_end,
-        entry.post_credits_start,
-        entry.post_credits_end,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !value.is_finite() || value < 0.0 {
-            return Err("skip markers must be finite and non-negative".into());
-        }
-    }
-    for (start, end) in [
-        (entry.recap_start, entry.recap_end),
-        (entry.intro_start, entry.intro_end),
-        (entry.outro_start, entry.outro_end),
-        (entry.post_credits_start, entry.post_credits_end),
-    ] {
-        if let (Some(start), Some(end)) = (start, end)
-            && end <= start
-        {
-            return Err("a segment must end after it starts".into());
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -206,27 +146,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invalid_markers_are_rejected() {
-        assert!(validate(&entry((10.0, 70.0), None)).is_ok());
-        assert!(
-            validate(&SkipEntry {
-                intro_start: Some(-1.0),
-                ..SkipEntry::default()
-            })
-            .is_err()
-        );
-        assert!(validate(&entry((f64::NAN, 70.0), None)).is_err());
-        assert!(validate(&entry((70.0, 70.0), None)).is_err());
-        assert!(
-            validate(&SkipEntry {
-                recap_start: Some(80.0),
-                recap_end: Some(20.0),
-                ..SkipEntry::default()
-            })
-            .is_err()
-        );
-    }
 
     #[test]
     fn segments_map_to_markers() {

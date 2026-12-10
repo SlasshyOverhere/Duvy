@@ -139,13 +139,6 @@ pub struct CloudStats {
     pub bytes: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudResume {
-    pub position: f64,
-    pub duration: f64,
-    pub percent: f64,
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -766,20 +759,6 @@ pub(crate) fn zip_archive(
 
 /// Resolves the archive behind one indexed entry row. `media_id` is a
 /// `cloud_media.id`: any movie or episode that belongs to the archive.
-pub(crate) fn archive_id_for_media(
-    conn: &Connection,
-    media_id: i64,
-) -> Result<Option<String>, String> {
-    conn.query_row(
-        "SELECT COALESCE(parent_zip_id, cloud_file_id) FROM cloud_media WHERE id = ?1",
-        params![media_id],
-        |row| row.get::<_, Option<String>>(0),
-    )
-    .optional()
-    .map(|value| value.flatten())
-    .map_err(|error| error.to_string())
-}
-
 /// Writes every entry row for one archive and removes the rows whose entry is
 /// no longer in the archive. The unique identity index makes a re-index land on
 /// the same rows, so progress is kept.
@@ -1287,28 +1266,6 @@ pub(crate) fn stats(conn: &Connection) -> Result<CloudStats, String> {
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn resume_info(conn: &Connection, id: i64) -> Result<CloudResume, String> {
-    let (position, duration): (f64, Option<f64>) = conn
-        .query_row(
-            "SELECT resume_position_seconds, duration_seconds FROM cloud_media WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get::<_, Option<f64>>(0)?.unwrap_or(0.0), row.get(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "That Cloud item no longer exists.".to_string())?;
-    let duration = duration.unwrap_or(0.0).max(0.0);
-    let percent = if duration > 0.0 {
-        (position / duration * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    Ok(CloudResume {
-        position,
-        duration,
-        percent,
-    })
-}
 
 /// SV parity: at 93% the resume point clears and the title counts as watched.
 pub(crate) fn update_progress(
@@ -1610,14 +1567,6 @@ pub async fn cloud_search(
     search(&conn, &query)
 }
 
-#[tauri::command]
-pub async fn cloud_resume_info(
-    id: i64,
-    state: State<'_, AppState>,
-) -> Result<CloudResume, String> {
-    let conn = state.db.conn();
-    resume_info(&conn, id)
-}
 
 #[tauri::command]
 pub async fn cloud_update_progress(
