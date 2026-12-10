@@ -560,11 +560,13 @@ fn find_standalone(text: &str, context: &FolderContext) -> Option<(i64, i64, usi
             continue;
         }
         // `H.265` / `x 265`: a codec number, never an episode index.
+        // Codec numbers are never episode indices: H.265, x 265, and the
+        // tail of an audio tag like DDP5.1 (whose "1" follows the DDP5 token).
         if let Some((_, _, prev)) = index.checked_sub(1).and_then(|i| tokens.get(i))
-            && matches!(
+            && (matches!(
                 prev.to_ascii_lowercase().as_str(),
                 "h" | "x" | "hevc" | "avc"
-            )
+            ) || is_audio_token(prev))
         {
             continue;
         }
@@ -621,7 +623,7 @@ fn find_standalone(text: &str, context: &FolderContext) -> Option<(i64, i64, usi
         if let Some((_, start, value)) = part {
             return Some((1, *value, *start));
         }
-        let (_, start, value) = *numerics.last().unwrap();
+        let (_, start, value) = numerics[0];
         return Some((1, value, start));
     }
     // Optimistic split (`anything_102` -> S01E02), season 1 only: a split
@@ -1208,7 +1210,27 @@ fn clean_title(text: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut junk_run = 0usize;
     let mut in_tag_tail = false;
-    for token in spaced.split_whitespace() {
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let tail_all_junk = |from: usize| -> bool {
+        tokens[from..].iter().all(|token| {
+            token.split('-').all(|part| {
+                let core = part.trim_matches(|c: char| !c.is_alphanumeric());
+                if core.is_empty() {
+                    return true;
+                }
+                let lower = core.to_ascii_lowercase();
+                is_junk_token(&lower)
+                    || is_resolution(core)
+                    || is_audio_token(core)
+                    || core.bytes().all(|b| b.is_ascii_digit())
+                    || (lower.len() >= 3
+                        && lower.ends_with('p')
+                        && lower[..lower.len() - 1].bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+    };
+    for (token_index, token) in tokens.iter().enumerate() {
+        let token = *token;
         let parts: Vec<&str> = token.split('-').collect();
         let compound = parts.len() > 1;
         // `Blu-Ray` as one tag; gating on the pair keeps "Ray" in titles safe.
@@ -1242,10 +1264,20 @@ fn clean_title(text: &str) -> String {
             // SBS/OU 3D flags: real words elsewhere, junk only in a tag.
             let tag_extra = matches!(lower.as_str(), "sbs" | "hsbs" | "hou" | "ou")
                 && (compound || in_tag_tail);
+            // Soft junk words are also ordinary title words ("The Final
+            // Girls"): they only count as release tags once a hard tag has
+            // already started the tail.
+            let soft_junk = matches!(
+                lower.as_str(),
+                "final" | "complete" | "special" | "real" | "cut" | "uncut" | "extended"
+                    | "theatrical" | "directors" | "edition" | "criterion" | "remastered"
+                    | "restored" | "anniversary" | "ultimate"
+            );
             let junk = blu_ray
                 || provider_part
                 || tag_extra
-                || is_junk_token(&lower)
+                || (is_junk_token(&lower)
+                    && (!soft_junk || in_tag_tail || tail_all_junk(token_index + 1)))
                 || quality
                 || lang_extra
                 || site_suffix
@@ -1612,6 +1644,14 @@ mod tests {
         let parsed = parse_with_folders("Show E02.mkv", &folders(&["Show", "Season 1"])).unwrap();
         assert_eq!(parsed.kind, MediaKind::Episode);
         assert_eq!(parsed.episode, Some(2));
+    }
+
+    #[test]
+    fn soft_junk_words_stay_in_titles() {
+        let parsed = parse_file_name("The Final Girls (2015).mkv").expect("parse");
+        assert_eq!(parsed.title, "The Final Girls");
+        let tagged = parse_file_name("Series.Special.1920x1080.mkv").expect("parse");
+        assert_eq!(tagged.title, "Series");
     }
 
     #[test]

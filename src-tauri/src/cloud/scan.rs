@@ -1680,7 +1680,7 @@ async fn index_archive(
     let _ = library::clear_failure(&conn, &file.id);
     drop(conn);
 
-    report.indexed += 1;
+    report.indexed += written as i64;
     let summary_text = format!(
         "Indexed {written} of {} video entries in {}.",
         record.video_entries, file.name

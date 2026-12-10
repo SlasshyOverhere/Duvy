@@ -881,7 +881,7 @@ pub(crate) async fn get_range_response(
             )
         })?;
     let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
+    if !matches!(status, 200 | 206) {
         return Err(format!(
             "Google Drive answered {status} for that byte range."
         ));
@@ -898,16 +898,30 @@ pub(crate) async fn range_bytes(
     end: u64,
 ) -> Result<Vec<u8>, String> {
     let response = get_range_response(state, file_id, start, end).await?;
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| {
-            format!(
-                "Google Drive sent an unreadable byte range: {}",
-                crate::redact::text(&error.without_url().to_string())
-            )
-        })
+    let status = response.status().as_u16();
+    let wanted = (end - start + 1) as usize;
+    // A 200 answer carries the whole file from byte 0; cap the read at the
+    // end of the wanted window and slice, instead of trusting offsets.
+    let cap = if status == 206 {
+        wanted
+    } else {
+        (end as usize).saturating_add(1)
+    };
+    let bytes = crate::read_capped(response, cap).await.map_err(|error| {
+        format!("Google Drive sent an unreadable byte range: {error}")
+    })?;
+    if status == 206 {
+        if bytes.len() != wanted {
+            return Err("Google Drive sent a truncated byte range.".into());
+        }
+        Ok(bytes)
+    } else {
+        let start = start as usize;
+        if bytes.len() < end as usize + 1 {
+            return Err("Google Drive sent a truncated byte range.".into());
+        }
+        Ok(bytes[start..start + wanted].to_vec())
+    }
 }
 
 pub(crate) async fn start_page_token(state: &AppState) -> Result<String, String> {
