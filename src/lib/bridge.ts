@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { rememberLogos } from "./art";
-import { sentry } from "./sentry";
 import type {
   CloudCacheInfo,
   CloudDeleteReport,
@@ -408,13 +407,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
       const { mock } = await import("./mock");
       return mock(command, args) as Promise<T>;
     }
-    // One span per backend call, so a slow screen shows which command stalled.
-    // Tracing is only live once the reporter is loaded, so before that
-    // the call goes straight to the bridge.
-    const Sentry = sentry();
-    const raw = Sentry
-      ? await Sentry.startSpan({ name: command, op: "ipc" }, () => invoke<unknown>(command, args))
-      : await invoke<unknown>(command, args);
+    const raw = await invoke<unknown>(command, args);
     return readPayload(command, raw) as T;
   } catch (error) {
     throw toCommandError(command, error);
@@ -424,7 +417,6 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 export const api = {
   appInfo: () => call<AppInfo>("app_info"),
   /** Requests per host since the last read; reading clears the counter. */
-  netStats: () => call<Record<string, number>>("net_stats"),
   playbackLog: (lines?: number) => call<string[]>("playback_log", { lines }),
 
   settings: {

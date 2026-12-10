@@ -312,7 +312,6 @@ async fn get_json_status(
     url: &str,
     token: &str,
 ) -> Result<Value, (u16, String)> {
-    crate::note_request(url);
     let response = http
         .get(url)
         .header("authorization", format!("Bearer {token}"))
@@ -711,7 +710,6 @@ pub(crate) fn is_not_found_error(message: &str) -> bool {
 pub(crate) async fn delete_file(state: &AppState, file_id: &str) -> Result<(), String> {
     let url = file_delete_url(file_id)?;
     let token = ensure_access_token(state).await?;
-    crate::note_request(url.as_str());
     let response = state
         .http
         .delete(url.as_str())
@@ -755,7 +753,6 @@ pub(crate) async fn get_range_response(
         pairs.append_pair("alt", "media");
         pairs.append_pair("supportsAllDrives", "true");
     }
-    crate::note_request(url.as_str());
     let response = state
         .http
         .get(url.as_str())

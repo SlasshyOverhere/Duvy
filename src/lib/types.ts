@@ -242,10 +242,6 @@ export interface Settings {
   /** The bundled metadata addons were installed once already. */
   defaultsSeeded: boolean;
   onboarded: boolean;
-  /** Crash reporting: on unless explicitly turned off. */
-  telemetry: boolean | null;
-  /** Anonymous usage counts. On unless the user turns it off in Privacy. */
-  analytics: boolean;
 }
 
 /** A release newer than the running build. */

@@ -4,8 +4,6 @@ import { ResizeEdges, WindowControls } from "./components/TitleBar";
 import { isBrowserPreview } from "./lib/bridge";
 import { StoreProvider, useApp } from "./lib/store";
 import { CloudProvider } from "./lib/cloud/store";
-import { report } from "./lib/telemetry";
-import { CrashReporting } from "./components/Consent";
 import { ConfirmHost } from "./components/Confirm";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { AppMenu } from "./components/AppMenu";
@@ -52,11 +50,6 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
     this.chunk =
       error instanceof Error &&
       /dynamically imported module|Importing a module script|ChunkLoadError/i.test(error.message);
-    const state = window.history.state as { route?: { name?: string } } | null;
-    report(error, {
-      area: "render",
-      extra: { screen: state?.route?.name ?? "unknown", unloadedChunk: this.chunk },
-    });
   }
 
   render() {
@@ -268,7 +261,6 @@ export default function App() {
       <ConfirmHost />
       <UpdatePrompt />
       <AppMenu />
-      <CrashReporting />
     </StoreProvider>
   );
 }

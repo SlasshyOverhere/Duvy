@@ -123,7 +123,6 @@ fn client() -> reqwest::Client {
 /// not conclusive. Returns `(status, size, accepts_ranges)`.
 async fn probe(url: &str) -> Result<(u16, u64, bool), String> {
     let http = client();
-    crate::note_request(url);
     let head = http
         .head(url)
         .timeout(PROBE_TIMEOUT)
@@ -138,7 +137,6 @@ async fn probe(url: &str) -> Result<(u16, u64, bool), String> {
         }
     }
 
-    crate::note_request(url);
     let response = http
         .get(url)
         .header("range", "bytes=0-0")
@@ -183,7 +181,6 @@ pub(crate) async fn url_range_response(
         return Err("The byte range ends before it starts.".into());
     }
     parse_https_url(url)?;
-    crate::note_request(url);
     let response = client()
         .get(url)
         .header("range", format!("bytes={start}-{end}"))

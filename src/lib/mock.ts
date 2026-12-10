@@ -125,8 +125,6 @@ let settings: Settings = {
   ignoredUpdateVersion: "",
   defaultsSeeded: true,
   onboarded: true,
-  telemetry: true,
-  analytics: true,
 };
 
 let addons: AddonInfo[] = [
@@ -422,10 +420,6 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
         platform: "browser preview",
         dataDir: "~/Duvy",
       } satisfies AppInfo;
-
-    // No HTTP client lives here, so there are no request counters to report.
-    case "net_stats":
-      return {};
 
     case "settings_get":
       return settings;

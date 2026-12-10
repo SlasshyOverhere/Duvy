@@ -13,16 +13,22 @@ import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./
 import { rememberedLogo } from "./art";
 import { errorMessage, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
-import { wentBackwards } from "./errors";
 import {
   action as watchAction,
   createWatch,
   sample as watchSample,
-  timeline,
   type Sample,
 } from "./playback-watch";
-import { note, report } from "./telemetry";
-import { applyAnalytics, track, trackRequests } from "./analytics";
+
+/** `a` is an episode that comes before `b` in the same show. */
+function wentBackwards(
+  a: { season?: number | null; episode?: number | null },
+  b: { season?: number | null; episode?: number | null },
+): boolean {
+  if (a.season == null || b.season == null || a.episode == null || b.episode == null) return false;
+  if (a.season !== b.season) return a.season < b.season;
+  return a.episode < b.episode;
+}
 import type {
   AddonInfo,
   AppInfo,
@@ -515,12 +521,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     fullscreenController.current = createFullscreenController(
       (on) => api.window.fullscreen(on),
       (on) => setFullscreenRaw(on),
-      (error, on) =>
-        report(error, {
-          area: "window",
-          level: "warning",
-          extra: { command: "window_fullscreen", on },
-        }),
+      (error) => notify(errorMessage(error, "Could not change fullscreen."), "error"),
     );
   }
   // Watchdog for an open that never paints, which is otherwise invisible.
@@ -528,7 +529,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const openedAt = useRef(0);
   const firstFrame = useRef(false);
   const stopRequested = useRef(false);
-  const frameErrorReported = useRef(0);
   const frameTimer = useRef<number | null>(null);
   // The playback watchdog: rules over the snapshot stream, one set per open.
   const watch = useRef(createWatch(0));
@@ -540,11 +540,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     ended: boolean;
     kind: string;
   } | null>(null);
-  // One open per launch, however often settings are written.
-  const countedOpen = useRef(false);
-  // Seconds actually played this session, and the playhead they were counted to.
-  const watchedSeconds = useRef(0);
-  const playedTo = useRef(0);
 
   const dismissToast = useCallback((id: number) => {
     const timer = toastTimers.current.get(id);
@@ -556,7 +551,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const notify = useCallback(
     (text: string, tone: ToastTone = "info", detail?: string) => {
       // Every failure the user is told about is also a failure we could fix.
-      if (tone === "error") report(text, { area: "ui" });
       const id = toastId.current++;
       setToasts((current) => [...current.slice(-4), { id, text, tone, detail }]);
       toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), 4200));
@@ -610,25 +604,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (frameTimer.current !== null) window.clearTimeout(frameTimer.current);
     frameTimer.current = null;
   }, []);
-
-  /** An open that never shows a picture is a bug, not a slow source. */
-  const armFrameWatchdog = useCallback(
-    (title: string, sessionKey: string | null) => {
-      clearFrameWatchdog();
-      if (!isTauri()) return;
-      frameTimer.current = window.setTimeout(() => {
-        if (firstFrame.current || stopRequested.current) return;
-        const waitedMs = Date.now() - openedAt.current;
-        note("no first frame", { waitedMs });
-        report(new Error("Player opened but never showed a frame"), {
-          area: "playback",
-          withLog: true,
-          extra: { title, session: sessionKey, waitedMs },
-        });
-      }, 12000);
-    },
-    [clearFrameWatchdog],
-  );
 
   // A provider swap (or a quit) must not leave the watchdog armed.
   useEffect(() => clearFrameWatchdog, [clearFrameWatchdog]);
@@ -727,7 +702,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setAddons(await api.addons.list());
     } catch (error) {
       // Callers still decide what to show, but a silent failure is invisible.
-      note("addon refresh failed", { error: errorMessage(error) });
       throw error;
     }
   }, []);
@@ -736,7 +710,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       setLibrary(await api.library.list());
     } catch (error) {
-      note("library refresh failed", { error: errorMessage(error) });
       throw error;
     }
   }, []);
@@ -823,46 +796,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     document.documentElement.dataset.motion = settings.reduceMotion ? "reduced" : "full";
   }, [settings?.accent, settings?.reduceMotion]);
 
-  // One open per launch, so active users come from launches and not from
-  // settings writes. Nothing is sent while the switch is off.
-  useEffect(() => {
-    if (!settings) return;
-    applyAnalytics(settings.analytics, appInfo?.version);
-    if (countedOpen.current || !settings.analytics || !appInfo) return;
-    countedOpen.current = true;
-    // Counts only: how much is in the library, not what is in it.
-    track("app_open", {
-      onboarded: settings.onboarded,
-      library: library.length,
-      addons: addons.filter((item) => item.enabled).length,
-      in_progress: progress.length,
-      movies: library.filter((item) => item.type === "movie").length,
-      series: library.filter((item) => item.type === "series").length,
-    });
-  }, [settings, appInfo, library, addons, progress]);
-
-  // Outbound traffic per host. Hosts only: no path or query, so a debrid token
-  // or a stream link can never ride along. Reading the counts clears them.
-  useEffect(() => {
-    if (!isTauri() || !settings?.analytics) return;
-    let alive = true;
-    const report = async () => {
-      const hosts = await api.netStats().catch(() => null);
-      if (alive && hosts) trackRequests(hosts);
-    };
-    const timer = window.setInterval(() => void report(), 15 * 60_000);
-    // One early read, so a short session still reports the traffic it caused.
-    const first = window.setTimeout(() => void report(), 120_000);
-    // A closing window would otherwise lose the traffic since the last tick.
-    const flush = () => void report();
-    window.addEventListener("pagehide", flush);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      window.clearTimeout(first);
-      window.removeEventListener("pagehide", flush);
-    };
-  }, [settings?.analytics]);
 
   // Keep Stremio and Nuvio in step with the phone and the official apps: once
   // on launch, then every few minutes while this app stays open.
@@ -968,34 +901,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (!firstFrame.current && (snap.started === true || snap.position > 0)) {
               firstFrame.current = true;
               clearFrameWatchdog();
-              note("first frame", {
-                generation,
-                position: Math.round(snap.position),
-                duration: Math.round(snap.duration),
-              });
-            }
-            // mpv reports a source it cannot open in the tick, so a failure to
-            // play can arrive without a single thrown error.
-            if (snap.error && generation !== frameErrorReported.current) {
-              frameErrorReported.current = generation;
-              note("mpv refused the source", { error: snap.error });
-              report(new Error(`mpv: ${snap.error}`), {
-                area: "playback",
-                withLog: true,
-                extra: {
-                  position: Math.round(snap.position),
-                  duration: Math.round(snap.duration),
-                  buffered: Math.round(snap.buffered ?? 0),
-                },
-              });
             }
             playerRef.current = snap;
-            // Real watch time: a forward step of a tick or two, never a seek.
-            if (snap.playing && !snap.paused) {
-              const step = snap.position - playedTo.current;
-              if (step > 0 && step <= 5) watchedSeconds.current += step;
-            }
-            playedTo.current = snap.position;
             if (snap.session?.key) {
               lastTick.current = {
                 key: snap.session.key,
@@ -1006,14 +913,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               };
             }
             // Frozen playhead, dead controls, silent tracks: all state, no error.
-            for (const issue of watchSample(watch.current, toSample(snap))) {
-              note(`rule ${issue.rule}`, issue.data);
-              report(new Error(issue.message), {
-                area: "playback",
-                withLog: true,
-                extra: { rule: issue.rule, ...issue.data, timeline: timeline(watch.current) },
-              });
-            }
+            watchSample(watch.current, toSample(snap));
           }),
         );
         keep(
@@ -1023,36 +923,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (generation !== 0 && generation < playerGen.current) return;
             // Any tick still in flight from this player is now stale.
             playerGen.current = Math.max(playerGen.current, generation + 1);
-            const afterMs = Date.now() - openedAt.current;
-            const diedEarly =
-              !firstFrame.current && !stopRequested.current && openedAt.current > 0 && afterMs < 15000;
             clearFrameWatchdog();
             setPlayer(null);
             setPlayingUrl(null);
             playerRef.current = null;
-            if (diedEarly) {
-              note("closed before first frame", { afterMs, generation });
-              report(new Error("Player closed before the first frame"), {
-                area: "playback",
-                withLog: true,
-                extra: { afterMs, generation },
-              });
-            }
             const last = lastTick.current;
             lastTick.current = null;
-            // What was watched, never what it was called.
-            if (last && firstFrame.current) {
-              const share = last.duration > 0 ? last.position / last.duration : 0;
-              track("playback_end", {
-                seconds: Math.round(last.position),
-                duration: Math.round(last.duration),
-                watched: Math.round(watchedSeconds.current),
-                completed: last.ended || share >= 0.9,
-                media: last.kind,
-              });
-            }
-            watchedSeconds.current = 0;
-            playedTo.current = 0;
             if (settings?.trackProgress && last && last.position > 60 && !last.ended) {
               // The ticker writes the playhead itself; a missing row or a stale
               // one is lost progress, which looks like "it forgot where I was".
@@ -1061,14 +937,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 .then((row) => {
                   const saved = row?.position ?? null;
                   if (saved == null || Math.abs(saved - last.position) > 120) {
-                    report(new Error("Playback progress was not saved"), {
-                      area: "progress",
-                      extra: {
-                        session: last.key,
-                        stoppedAt: Math.round(last.position),
-                        saved: saved == null ? null : Math.round(saved),
-                      },
-                    });
                   }
                 })
                 .catch(() => {
@@ -1155,7 +1023,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Marking a title watched, and noticing when that leaves a worse row behind.
   const markWatched = useCallback(
     async (key: string, metaId: string, watched: boolean) => {
-      note("mark watched", { key, metaId, watched });
       await api.progress.setWatched(key, metaId, watched);
       if (watched) {
         const rows = progress.filter((row) => row.metaId === metaId);
@@ -1170,16 +1037,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Finishing the newest episode used to leave an older one as the card
         // to resume, so the show appeared to jump backwards.
         if (marked && newest?.key === key && older && wentBackwards(older, marked)) {
-          report(new Error("Watched mark leaves an earlier episode as the resume target"), {
-            area: "progress",
-            extra: {
-              metaId,
-              marked: key,
-              markedAt: `${marked.season ?? "?"}x${marked.episode ?? "?"}`,
-              fallback: older.key,
-              fallbackAt: `${older.season ?? "?"}x${older.episode ?? "?"}`,
-            },
-          });
         }
       }
       await refreshProgress();
@@ -1190,7 +1047,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /** Catch-up marking: one refresh for the whole batch, not one per episode. */
   const markWatchedMany = useCallback(
     async (keys: string[], metaId: string) => {
-      note("mark watched many", { metaId, count: keys.length });
       // One refresh even when a key fails: the marks that did land must show.
       try {
         for (const key of keys) await api.progress.setWatched(key, metaId, true);
@@ -1216,7 +1072,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const snap = playerRef.current;
     if (snap && WATCHED_CONTROLS.has(kind)) {
       watchAction(watch.current, kind, toSample(snap), typeof value === "number" ? value : 0);
-      note("control", { kind, value: typeof value === "number" ? value : null });
     }
     return api.player.control(kind, value).catch(() => undefined);
   }, []);
@@ -1322,22 +1177,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // an open that never settled is why nothing plays.
         const waited = Date.now() - openStartedAt.current;
         if (waited > 3000) {
-          note("open ignored, previous open pending", { waitedMs: waited, title: request.title });
-          report(new Error("Play request ignored: an earlier open never settled"), {
-            area: "playback",
-            withLog: true,
-            extra: { waitedMs: waited, title: request.title, session: request.session?.key ?? null },
-          });
         }
         return false;
       }
       opening.current = true;
       openStartedAt.current = Date.now();
-      note("open requested", {
-        title: request.title,
-        startAt: Math.round(request.startAt ?? 0),
-        session: request.session?.key ?? null,
-      });
       try {
         const snapshot = await api.player.open(request);
         playerGen.current = Math.max(playerGen.current, snapshot.generation ?? 0);
@@ -1346,23 +1190,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         playerRef.current = snapshot;
         watch.current = createWatch(Date.now());
         lastTick.current = null;
-        watchedSeconds.current = 0;
-        playedTo.current = 0;
         openedAt.current = Date.now();
         firstFrame.current = false;
         stopRequested.current = false;
-        frameErrorReported.current = 0;
-        armFrameWatchdog(request.title, request.session?.key ?? null);
-        note("open returned", { generation: snapshot.generation ?? 0 });
-        track("playback_start", {
-          media: request.session?.type ?? "unknown",
-          resumed: (request.startAt ?? 0) > 0,
-        });
+
         // The screen is already up while the source resolves.
         if (routeRef.current.name !== "player") navigate({ name: "player" });
         return true;
       } catch (error) {
-        note("open failed", { error: errorMessage(error) });
         // The link never played, so the next episode must not resume from it.
         setPlayingUrl(null);
         notify(errorMessage(error), "error");
@@ -1371,7 +1206,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         opening.current = false;
       }
     },
-    [armFrameWatchdog, navigate, notify],
+    [navigate, notify],
   );
 
   const buildSession = useCallback((details: Details, video: Video | null) => {
@@ -1558,11 +1393,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
         if (!url || !source) {
-          note("hunt resolved nothing", { session: session.key });
-          report(new Error("A source hunt finished with nothing to play"), {
-            area: "playback",
-            extra: { session: session.key, name: details.name },
-          });
           return;
         }
         if (startToken.current !== token) return;
@@ -1575,7 +1405,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         // The screen is already open, so a failed hunt returns to where it began.
         if (startToken.current === token) {
-          note("hunt failed", { error: errorMessage(error) });
           notify(errorMessage(error), "error");
           leaveStart();
         }
@@ -1684,15 +1513,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           source = found;
         }
         if (!url || !source) {
-          note("resume resolved nothing", { session: session.key });
-          report(new Error("Resuming finished with nothing to play"), {
-            area: "playback",
-            extra: {
-              session: session.key,
-              season: entry.season ?? null,
-              episode: entry.episode ?? null,
-            },
-          });
           return;
         }
         if (startToken.current !== token) return;
@@ -1716,7 +1536,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!opened && startToken.current === token) leaveStart();
       } catch (error) {
         if (startToken.current === token) {
-          note("resume failed", { error: errorMessage(error) });
           notify(errorMessage(error), "error");
           leaveStart();
         }
