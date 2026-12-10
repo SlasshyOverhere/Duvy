@@ -318,11 +318,10 @@ impl ArchiveCache {
                 continue;
             }
             if name.ends_with(META_SUFFIX) {
-                let media = PathBuf::from(
-                    name.strip_suffix(META_SUFFIX)
-                        .map(|stem| directory.join(stem))
-                        .unwrap_or_default(),
-                );
+                let media = name
+                    .strip_suffix(META_SUFFIX)
+                    .map(|stem| directory.join(stem))
+                    .unwrap_or_default();
                 if !media.exists() {
                     let _ = std::fs::remove_file(&path);
                 }

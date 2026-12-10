@@ -203,10 +203,10 @@ pub(crate) fn cleanup_orphans(directory: &Path) -> Result<usize, String> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX) {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+        if (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
         }
     }
     Ok(removed)
@@ -429,11 +429,14 @@ enum JobKind {
         uncompressed: u64,
     },
     /// Materialize a solid/7z entry through its format module.
-    ExtractOnly {
-        archive_id: String,
-        format: String,
-        entry: archive::IndexedEntry,
-    },
+    ExtractOnly(Box<ExtractOnlyKind>),
+}
+
+#[derive(Clone, Debug)]
+struct ExtractOnlyKind {
+    archive_id: String,
+    format: String,
+    entry: archive::IndexedEntry,
 }
 
 #[derive(Clone, Debug)]
@@ -486,19 +489,21 @@ fn safe_file_name(title: &str, extension: &str) -> String {
     format!("{stem}.{extension}")
 }
 
+type MediaArchiveRow = Option<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+)>;
+
 fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
     let media = library::media_info(conn, media_id)?;
     let title = title_of(&media);
-    let row: Option<(
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    )> = conn
+    let row: MediaArchiveRow = conn
         .query_row(
             "SELECT COALESCE(parent_zip_id, cloud_file_id), archive_format, zip_entry_path,
                     zip_data_start_offset, zip_compressed_size, zip_uncompressed_size,
@@ -578,11 +583,11 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
                     uncompressed_size: uncompressed,
                     crc32,
                 };
-                JobKind::ExtractOnly {
+                JobKind::ExtractOnly(Box::new(ExtractOnlyKind {
                     archive_id,
                     format,
                     entry,
-                }
+                }))
             }
             other => {
                 return Err(format!(
@@ -591,13 +596,13 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
             }
         };
         let output_size = match kind {
-            JobKind::ExtractOnly { .. } | JobKind::Inflate { .. } => uncompressed,
+            JobKind::ExtractOnly(..) | JobKind::Inflate { .. } => uncompressed,
             JobKind::Copy => compressed,
         };
         return Ok(JobPlan {
             source,
             start,
-            total: if matches!(kind, JobKind::ExtractOnly { .. }) {
+            total: if matches!(kind, JobKind::ExtractOnly(..)) {
                 uncompressed
             } else {
                 compressed
@@ -785,20 +790,16 @@ async fn run_job(
                 .map_err(|error| format!("Could not write the download file: {error}"))?;
             let _ = std::fs::remove_file(&compressed_part);
         }
-        JobKind::ExtractOnly {
-            archive_id,
-            format,
-            entry,
-        } => {
+        JobKind::ExtractOnly(extract) => {
             let state = app.state::<AppState>();
             let output = std::fs::File::create(&part)
                 .map_err(|error| format!("Could not open the download file: {error}"))?;
             let mut writer = std::io::BufWriter::new(output);
             archive::extract_only_entry(
                 &state,
-                archive_id,
-                format,
-                entry,
+                &extract.archive_id,
+                &extract.format,
+                &extract.entry,
                 None,
                 &mut writer,
             )

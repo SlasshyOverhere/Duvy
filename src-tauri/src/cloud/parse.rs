@@ -119,7 +119,7 @@ pub(crate) fn parse_with_folders(name: &str, folders: &[String]) -> Option<Parse
     let marker = find_se_marker(&text)
         .or_else(|| find_x_marker(&text))
         .or_else(|| find_word_marker(&text))
-        .or_else(|| bracket_marker)
+        .or(bracket_marker)
         .or_else(|| find_anime_dash_marker(&text))
         .or_else(|| find_loose_marker(&text));
 
@@ -260,7 +260,7 @@ fn find_se_marker(text: &str) -> Option<Marker> {
                 j += 1;
             }
         }
-        let mut j = if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
+        let j = if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
             let mut k = skip_separators(bytes, j + 1, 3);
             if k < bytes.len() && matches!(bytes[k], b'p' | b'P') {
                 k = skip_separators(bytes, k + 1, 3);
@@ -1032,14 +1032,13 @@ fn season_of_folder(folder: &str) -> Option<i64> {
     let tokens: Vec<&str> = folder.split_whitespace().collect();
     for (index, word) in tokens.iter().enumerate() {
         let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-        if word.eq_ignore_ascii_case("season")
+        if (word.eq_ignore_ascii_case("season")
             || word.eq_ignore_ascii_case("series")
             || word.eq_ignore_ascii_case("staffel")
-            || word.eq_ignore_ascii_case("saison")
+            || word.eq_ignore_ascii_case("saison"))
+            && let Some(number) = tokens.get(index + 1).and_then(|n| n.parse().ok())
         {
-            if let Some(number) = tokens.get(index + 1).and_then(|n| n.parse().ok()) {
-                return Some(number);
-            }
+            return Some(number);
         }
         let lower = word.to_ascii_lowercase();
         // `Season02`, `Series2` without a space.

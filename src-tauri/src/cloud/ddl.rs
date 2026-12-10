@@ -320,7 +320,7 @@ pub(crate) fn list_sources(conn: &Connection) -> Result<Vec<DdlSource>, String> 
 
 fn filename_from_url(url: &url::Url) -> Result<String, String> {
     url.path_segments()
-        .and_then(|segments| segments.filter(|part| !part.is_empty()).next_back())
+        .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
         .map(str::to_string)
         .ok_or_else(|| "That link has no file name to index.".to_string())
 }

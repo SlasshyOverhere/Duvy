@@ -975,12 +975,10 @@ pub(crate) fn index_archive_entries(
                  WHERE cloud_file_id = ?1 AND zip_entry_path IS NOT NULL",
             )
             .map_err(|error| error.to_string())?;
-        let rows = stmt
-            .query_map(params![archive_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        stmt.query_map(params![archive_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
-        rows
+            .map_err(|error| error.to_string())?
     };
     for (id, path) in existing {
         if !keep.contains(&path) {
@@ -1636,11 +1634,11 @@ pub async fn cloud_fix_match(
         let conn = state.db.conn();
         media_info(&conn, id)?
     };
-    let series = matches!(
-        media_type.to_ascii_lowercase().as_str(),
-        "tv" | "series" | "tvshow" | "show"
-    );
-    if !series && media_type.to_ascii_lowercase() != "movie" {
+    let series = media_type.eq_ignore_ascii_case("tv")
+        || media_type.eq_ignore_ascii_case("series")
+        || media_type.eq_ignore_ascii_case("tvshow")
+        || media_type.eq_ignore_ascii_case("show");
+    if !series && !media_type.eq_ignore_ascii_case("movie") {
         return Err("media_type must be movie or tv".into());
     }
     if series && item.media_type != "tvshow" {

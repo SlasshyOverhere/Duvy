@@ -1106,7 +1106,7 @@ mod tests {
         let good_crc = crc32(payload);
 
         let mut out = Vec::new();
-        extract_entry(&HELLO_DEFLATE[..], &mut out, entry::METHOD_DEFLATE, 23, good_crc).unwrap();
+        extract_entry(HELLO_DEFLATE, &mut out, entry::METHOD_DEFLATE, 23, good_crc).unwrap();
         assert_eq!(out, payload);
 
         // Stored entries are copied and checked the same way.
@@ -1117,7 +1117,7 @@ mod tests {
         // A CRC mismatch is rejected.
         let mut out = Vec::new();
         let error = extract_entry(
-            &HELLO_DEFLATE[..],
+            HELLO_DEFLATE,
             &mut out,
             entry::METHOD_DEFLATE,
             23,
@@ -1129,7 +1129,7 @@ mod tests {
         // A size mismatch is rejected too.
         let mut out = Vec::new();
         let error =
-            extract_entry(&HELLO_DEFLATE[..], &mut out, entry::METHOD_DEFLATE, 24, good_crc)
+            extract_entry(HELLO_DEFLATE, &mut out, entry::METHOD_DEFLATE, 24, good_crc)
                 .unwrap_err();
         assert!(!error.is_empty());
 

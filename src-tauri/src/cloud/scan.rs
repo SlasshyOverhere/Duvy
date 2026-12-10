@@ -257,7 +257,7 @@ async fn walk(
                     continue;
                 }
                 if child.is_folder() {
-                    if depth + 1 <= MAX_DEPTH {
+                    if depth < MAX_DEPTH {
                         let mut sub_path = path.clone();
                         sub_path.push(child.name.clone());
                         queue.push_back((child.id.clone(), sub_path, depth + 1));
@@ -1259,7 +1259,6 @@ fn archive_row(
         zip_uncompressed_size: Some(entry.uncompressed_size.min(i64::MAX as u64) as i64),
         zip_crc32: Some(entry.crc32 as i64),
         zip_compression_method: Some(entry.compression_method as i64),
-        ..library::MediaRow::default()
     })
 }
 
@@ -1529,19 +1528,16 @@ async fn under_tracked(
             continue;
         }
         visited.push(id.clone());
-        match drive::file_meta(state, &id).await {
-            Ok(parent) => {
-                // The whole-drive folder is tracked as "root"; a folder chain
-                // that ends with no parents lives directly under My Drive.
-                if parent.parents.is_empty() && tracked.contains("root") {
-                    found = Some("root".to_string());
-                    break;
-                }
-                for next in &parent.parents {
-                    queue.push((next.clone(), depth + 1));
-                }
+        if let Ok(parent) = drive::file_meta(state, &id).await {
+            // The whole-drive folder is tracked as "root"; a folder chain
+            // that ends with no parents lives directly under My Drive.
+            if parent.parents.is_empty() && tracked.contains("root") {
+                found = Some("root".to_string());
+                break;
             }
-            Err(_) => {}
+            for next in &parent.parents {
+                queue.push((next.clone(), depth + 1));
+            }
         }
     }
     for id in visited {

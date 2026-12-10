@@ -519,7 +519,7 @@ mod tests {
     fn find_eocd_rejects_too_small_or_missing() {
         assert!(find_eocd(&[0u8; 21], 0).is_err());
         assert!(find_eocd(&[], 0).is_err());
-        assert!(find_eocd(&vec![0xFFu8; 22], 0).is_err());
+        assert!(find_eocd(&[0xFFu8; 22], 0).is_err());
     }
 
     #[test]
@@ -614,7 +614,7 @@ mod tests {
         let mut entry = vec![0u8; 46];
         entry[0..4].copy_from_slice(&0x9999_9999u32.to_le_bytes());
         assert!(parse_central_directory(&entry, 0).is_err());
-        assert!(parse_central_directory(&vec![0u8; 30], 0).is_err());
+        assert!(parse_central_directory(&[0u8; 30], 0).is_err());
 
         let mut truncated = central_entry(b"abc", 0, 0);
         // Claim a 100-byte extra field that is not there.

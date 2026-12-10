@@ -198,13 +198,12 @@ fn rar_error(error: UnrarError) -> String {
 /// be a later part (`.part2.rar`, `.r00`).
 fn later_volume_hint(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if let Some((_, extension)) = lower.rsplit_once('.') {
-        if extension.len() == 3
-            && extension.starts_with('r')
-            && extension[1..].chars().all(|c| c.is_ascii_digit())
-        {
-            return true;
-        }
+    if let Some((_, extension)) = lower.rsplit_once('.')
+        && extension.len() == 3
+        && extension.starts_with('r')
+        && extension[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
     }
     if let Some(position) = lower.rfind("part") {
         let digits: String = lower[position + 4..]

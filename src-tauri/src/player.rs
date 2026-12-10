@@ -881,17 +881,17 @@ impl Player {
             request.url.clone(),
             Arc::clone(&recovery),
         );
-        spawn_ticker(
-            app.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&stop),
-            Arc::clone(&session),
+        spawn_ticker(TickerArgs {
+            app: app.clone(),
+            snapshot: Arc::clone(&snapshot),
+            stop: Arc::clone(&stop),
+            session: Arc::clone(&session),
             host,
-            Arc::clone(&final_saved),
-            Arc::clone(&mpv),
-            request.url.clone(),
+            final_saved: Arc::clone(&final_saved),
+            mpv: Arc::clone(&mpv),
+            url: request.url.clone(),
             recovery,
-        );
+        });
 
         Ok(Self {
             mpv,
@@ -1576,7 +1576,7 @@ impl Tick {
     }
 }
 
-fn spawn_ticker(
+struct TickerArgs {
     app: AppHandle,
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
@@ -1586,7 +1586,20 @@ fn spawn_ticker(
     mpv: Arc<Mpv>,
     url: String,
     recovery: Arc<Mutex<Recovery>>,
-) {
+}
+
+fn spawn_ticker(args: TickerArgs) {
+    let TickerArgs {
+        app,
+        snapshot,
+        stop,
+        session,
+        host,
+        final_saved,
+        mpv,
+        url,
+        recovery,
+    } = args;
     thread::spawn(move || {
         let mut ticks: u64 = 0;
         let mut started = false;
