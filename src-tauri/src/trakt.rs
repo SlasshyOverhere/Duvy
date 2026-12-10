@@ -840,7 +840,6 @@ fn upsert_watched(
         // No real timestamp, nothing to write (pull callers pre-filter).
         return Ok(false);
     }
-    let watched_at = watched_at;
     // The upsert itself refuses an older remote write, so one statement does
     // the compare and the write.
     let changed = conn

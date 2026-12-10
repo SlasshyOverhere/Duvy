@@ -396,18 +396,15 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
     let mut done: Vec<usize> = Vec::new();
     let drain = async {
         while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((index, meta)) => {
-                    done.push(index);
-                    if let Some(meta) = meta
-                        && best.as_ref().is_none_or(|(first, _)| index < *first)
-                    {
-                        best = Some((index, meta));
-                    }
+            // A panicked task (Err) loses its index; the budget timeout below
+            // settles for the best answer in hand.
+            if let Ok((index, meta)) = joined {
+                done.push(index);
+                if let Some(meta) = meta
+                    && best.as_ref().is_none_or(|(first, _)| index < *first)
+                {
+                    best = Some((index, meta));
                 }
-                // A panicked task loses its index; the budget timeout below
-                // settles for the best answer in hand.
-                Err(_) => {}
             }
             // Every addon ranked ahead of the winner has answered, so a slow
             // one behind it cannot change the page. A lost task's index is

@@ -620,6 +620,7 @@ pub fn list_continue_watching(conn: &Connection) -> rusqlite::Result<Vec<Progres
     rows.collect()
 }
 
+#[allow(dead_code)] // no command reads one row back any more; tests/sync do
 pub fn get_progress(conn: &Connection, key: &str) -> rusqlite::Result<Option<ProgressItem>> {
     conn.query_row(
         "SELECT key, meta_id, media_type, name, poster, background, season, episode,

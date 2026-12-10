@@ -118,6 +118,7 @@ fn write_token_if_epoch(state: &AppState, token: &DriveToken, epoch: u64) -> Res
 }
 
 /// Keeps the old refresh token and email when Google does not resend them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_session(
     state: &AppState,
     tokens: &oauth::TokenResponse,

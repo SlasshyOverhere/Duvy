@@ -190,11 +190,8 @@ pub fn remove_surplus(key: &str, old_stored: &str, new_stored: &str) -> Result<(
                 remove(key)?;
             }
         }
-        Some(SealedMarker::Single) => {
-            if !new_is_single {
-                remove(key)?;
-            }
-        }
+        Some(SealedMarker::Single) if !new_is_single => remove(key)?,
+        Some(SealedMarker::Single) => {}
         None => {}
     }
     Ok(())

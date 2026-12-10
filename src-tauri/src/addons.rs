@@ -342,11 +342,6 @@ fn local_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// The resolver's guard: a name may not answer with any of these.
-pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
-    hazardous_ip(ip) || local_ip(ip)
-}
-
 pub(crate) fn is_hazardous_ip(ip: IpAddr) -> bool {
     hazardous_ip(ip)
 }
@@ -657,12 +652,14 @@ mod tests {
             "fd00::1",
             "fe80::1",
         ] {
+            let ip = ip.parse().expect("ip");
             assert!(
-                is_blocked_ip(ip.parse().expect("ip")),
+                is_hazardous_ip(ip) || is_local_ip(ip),
                 "{ip} should be blocked"
             );
         }
-        assert!(!is_blocked_ip("93.184.216.34".parse().expect("ip")));
+        let public_ip = "93.184.216.34".parse().expect("ip");
+        assert!(!is_hazardous_ip(public_ip) && !is_local_ip(public_ip));
     }
 
     #[test]
