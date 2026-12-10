@@ -30,25 +30,7 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/duvy.key
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` is only needed if the key has a password. Keep the key safe:
 lose it and every install already in the wild can no longer verify updates.
 
-Crash reporting is compiled in only when a Sentry DSN is configured. A DSN is a public write-only
-ingest URL, so it lives in a repository variable, not a secret:
-
-```bash
-gh variable set VITE_SENTRY_DSN --body "https://<key>@<host>/<project>"
-```
-
-Leave it unset and the released build ships with reporting off; the consent prompt is never
-shown.
-
-Usage counts are compiled in only when a PostHog project key is configured. The key and host are
-public write-only values, so they are repository variables too:
-
-```bash
-gh variable set VITE_POSTHOG_KEY --body "phc_..."
-gh variable set VITE_POSTHOG_HOST --body "https://us.i.posthog.com"
-```
-
-A build without a key counts nothing.
+There is no telemetry or analytics in any build, so no reporting variables need configuring.
 
 ## Local builds
 

@@ -3,8 +3,7 @@ import { TopBar } from "./components/Shell";
 import { ResizeEdges, WindowControls } from "./components/TitleBar";
 import { isBrowserPreview } from "./lib/bridge";
 import { StoreProvider, useApp } from "./lib/store";
-import { report } from "./lib/telemetry";
-import { CrashReporting } from "./components/Consent";
+import { CloudProvider } from "./lib/cloud/store";
 import { ConfirmHost } from "./components/Confirm";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { AppMenu } from "./components/AppMenu";
@@ -22,6 +21,9 @@ const LibraryView = lazy(() => import("./views/Library").then((m) => ({ default:
 const WatchedView = lazy(() => import("./views/Watched").then((m) => ({ default: m.WatchedView })));
 const SettingsView = lazy(() =>
   import("./views/Settings").then((m) => ({ default: m.SettingsView })),
+);
+const CloudView = lazy(() =>
+  import("./views/cloud/CloudShell").then((m) => ({ default: m.CloudShell })),
 );
 
 // Idle-prewarm the player chunk so clicking play never waits on the network.
@@ -48,11 +50,6 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
     this.chunk =
       error instanceof Error &&
       /dynamically imported module|Importing a module script|ChunkLoadError/i.test(error.message);
-    const state = window.history.state as { route?: { name?: string } } | null;
-    report(error, {
-      area: "render",
-      extra: { screen: state?.route?.name ?? "unknown", unloadedChunk: this.chunk },
-    });
   }
 
   render() {
@@ -118,7 +115,7 @@ function SiteFooter() {
 }
 
 function Screen() {
-  const { route, booting, bootError, settings } = useApp();
+  const { route, booting, bootError, settings, navigate } = useApp();
   const [preview, setPreview] = useState(false);
 
   // Dev builds can replay first run from Settings without touching saved state.
@@ -214,6 +211,14 @@ function Screen() {
                 {route.name === "settings" ? <SettingsView section={route.section} /> : null}
                 {route.name === "details" ? <DetailsView id={route.id} type={route.type} preview={route.preview} /> : null}
                 {route.name === "person" ? <PersonView id={route.id} /> : null}
+                {route.name === "cloud" ? (
+                  <CloudProvider>
+                    <CloudView
+                      section={route.section}
+                      onSection={(section) => navigate({ name: "cloud", section })}
+                    />
+                  </CloudProvider>
+                ) : null}
               </Suspense>
             </ErrorBoundary>
             <SiteFooter />
@@ -256,7 +261,6 @@ export default function App() {
       <ConfirmHost />
       <UpdatePrompt />
       <AppMenu />
-      <CrashReporting />
     </StoreProvider>
   );
 }

@@ -306,14 +306,28 @@ export function Row({
   title,
   detail,
   children,
+  scrollKey,
 }: {
   title: string;
   detail?: ReactNode;
   children: ReactNode;
+  /** When this changes, the row jumps back to its first card. */
+  scrollKey?: string | null;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [atStart, setAtStart] = useState(true);
   const [atEnd, setAtEnd] = useState(false);
+  const prevScrollKey = useRef<string | null | undefined>(undefined);
+
+  // A new first card (newest-first rows) must land in view: without this,
+  // scroll-snap re-aligns to the previously first card and hides it.
+  useEffect(() => {
+    const prev = prevScrollKey.current;
+    prevScrollKey.current = scrollKey;
+    if (prev !== undefined && prev !== scrollKey) {
+      scroller.current?.scrollTo({ left: 0, behavior: "auto" });
+    }
+  }, [scrollKey]);
 
   const measure = () => {
     const node = scroller.current;

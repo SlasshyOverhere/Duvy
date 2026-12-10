@@ -36,6 +36,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 tokio = { version = "1", features = [
   "process",
   "io-util",
+  "net",
   "time",
   "sync",
   "macros",
@@ -45,6 +46,13 @@ url = "2"
 # OS protected storage: Credential Manager, Keychain, Secret Service.
 keyring = "4"
 tauri-plugin-single-instance = "2"
+# Cloud: PKCE (sha2 + base64) and the random verifier/state.
+sha2 = "0.10"
+base64 = "0.23"
+rand = "0.10"
+tar = "0.4.46"
+sevenz-rust = "0.6.1"
+unrar = "0.5.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

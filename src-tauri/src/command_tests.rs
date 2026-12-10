@@ -117,6 +117,7 @@ fn player_slot_recovers_from_a_real_poisoned_lock() {
         http: reqwest::Client::new(),
         player: PlayerSlot::new(),
         settings: RwLock::new(None),
+        cloud: crate::cloud::CloudState::new(),
     };
 
     let core = &state.player.core;

@@ -7,6 +7,7 @@ const DOCK: { route: Route; label: string; icon: IconName }[] = [
   { route: { name: "home" }, label: "Home", icon: "home" },
   { route: { name: "search" }, label: "Search", icon: "search" },
   { route: { name: "library" }, label: "Library", icon: "library" },
+  { route: { name: "cloud" }, label: "Cloud", icon: "cloud" },
   { route: { name: "settings" }, label: "Settings", icon: "settings" },
 ];
 

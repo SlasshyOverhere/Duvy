@@ -89,7 +89,6 @@ async fn fetch_json_within(
     cap: Option<std::time::Duration>,
 ) -> Result<Value, String> {
     validate_target(url)?;
-    crate::note_request(url);
     let mut request = crate::addon_client()
         .get(url)
         .header("accept", "application/json");
@@ -388,16 +387,6 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
 #[tauri::command]
 pub fn playback_log(lines: Option<usize>) -> Vec<String> {
     crate::playback_log::recent(lines.unwrap_or(200).min(400))
-}
-
-/// Requests made per host since the last read, then cleared: the caller
-/// reports them and asks again later.
-#[tauri::command]
-pub fn net_stats() -> std::collections::HashMap<String, u32> {
-    match crate::NET_STATS.lock() {
-        Ok(mut stats) => std::mem::take(&mut *stats),
-        Err(_) => Default::default(),
-    }
 }
 
 #[tauri::command]
@@ -1597,6 +1586,18 @@ pub async fn player_open(
     if crate::servers::is_stream_handle(&request.url) {
         request.url = crate::servers::resolve_stream(&state, request.url.trim()).await?;
     }
+    // A Cloud handle resolves to its loopback proxy before mpv sees it. Any
+    // other new source stops the old Cloud stream; the proxy URL itself keeps
+    // the stream it names alive.
+    if crate::cloud::playback::is_cloud_handle(&request.url) {
+        let id = crate::cloud::playback::handle_id(&request.url);
+        if let (Some(id), Some(session)) = (id, request.session.as_mut()) {
+            session.cloud_id = session.cloud_id.or(Some(id));
+        }
+        request.url = crate::cloud::playback::resolve_handle(&app, &state, &request.url).await?;
+    } else {
+        state.cloud.stream.stop_unless_serves(request.url.trim());
+    }
     if let Ok(dir) = app.path().app_data_dir() {
         crate::playback_log::init(&dir);
     }
@@ -1631,6 +1632,8 @@ pub async fn player_open(
     let player = match Player::spawn(app.clone(), &settings, &request, host) {
         Ok(player) => player,
         Err(error) => {
+            // A stream started for this open has no player to feed.
+            state.cloud.stream.stop();
             // The previous player is already gone, so a screen left behind
             // would be a frozen picture that refuses every control.
             if !crate::player_is_live(&app) {
@@ -1711,6 +1714,8 @@ pub async fn player_control(
 
 #[tauri::command]
 pub async fn player_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // The loopback stream has no player left to feed.
+    state.cloud.stream.stop();
     // libmpv's teardown is asynchronous, so this does not wait for it.
     let player = {
         let mut guard = crate::player_slot(&state);

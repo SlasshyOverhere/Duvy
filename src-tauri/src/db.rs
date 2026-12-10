@@ -109,7 +109,144 @@ const V2: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_progress_meta_updated ON progress(meta_id, updated_at DESC);
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2];
+// Cloud keeps its own tables: Duvy's library, progress and watched rows are
+// never mixed with Drive media. Mirrors SlasshyVault's media tree.
+const V3: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder_id TEXT NOT NULL UNIQUE,
+  folder_name TEXT NOT NULL,
+  auto_scan INTEGER NOT NULL DEFAULT 1,
+  last_scanned INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cloud_kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS cloud_index_failures (
+  cloud_file_id TEXT PRIMARY KEY,
+  file_name TEXT,
+  last_error TEXT,
+  last_attempt INTEGER
+);
+CREATE TABLE IF NOT EXISTS cloud_media (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent_id INTEGER REFERENCES cloud_media(id) ON DELETE CASCADE,
+  file_path TEXT,
+  media_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  year INTEGER,
+  overview TEXT,
+  cast_names TEXT,
+  director TEXT,
+  poster_path TEXT,
+  season_number INTEGER,
+  episode_number INTEGER,
+  episode_title TEXT,
+  still_path TEXT,
+  duration_seconds REAL,
+  resume_position_seconds REAL NOT NULL DEFAULT 0,
+  last_watched TEXT,
+  tmdb_id INTEGER,
+  imdb_id TEXT,
+  is_cloud INTEGER NOT NULL DEFAULT 1,
+  cloud_file_id TEXT,
+  cloud_folder_id TEXT,
+  archive_format TEXT,
+  parent_zip_id TEXT,
+  zip_entry_path TEXT,
+  zip_local_header_offset INTEGER,
+  zip_data_start_offset INTEGER,
+  zip_compressed_size INTEGER,
+  zip_uncompressed_size INTEGER,
+  zip_crc32 INTEGER,
+  zip_compression_method INTEGER,
+  file_size_bytes INTEGER,
+  ddl_source_id TEXT,
+  is_remote_library INTEGER NOT NULL DEFAULT 0,
+  indexed_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_media_identity
+  ON cloud_media(cloud_file_id, COALESCE(zip_entry_path, ''));
+CREATE INDEX IF NOT EXISTS idx_cloud_media_parent ON cloud_media(parent_id);
+CREATE INDEX IF NOT EXISTS idx_cloud_media_title ON cloud_media(title);
+CREATE INDEX IF NOT EXISTS idx_cloud_media_watched ON cloud_media(last_watched);
+CREATE TABLE IF NOT EXISTS cloud_episode_metadata (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  series_tmdb_id INTEGER NOT NULL,
+  season_number INTEGER NOT NULL,
+  episode_number INTEGER NOT NULL,
+  episode_title TEXT,
+  overview TEXT,
+  still_path TEXT,
+  air_date TEXT,
+  vote_average REAL,
+  UNIQUE(series_tmdb_id, season_number, episode_number)
+);
+"#;
+
+// P2: one row per analyzed archive, keyed by its Drive file id.
+const V4: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_zip_archives (
+  zip_file_id TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  archive_format TEXT NOT NULL DEFAULT 'zip',
+  file_size_bytes INTEGER,
+  compression_type TEXT,
+  central_dir_offset INTEGER,
+  central_dir_size INTEGER,
+  total_entries INTEGER NOT NULL DEFAULT 0,
+  video_entries INTEGER NOT NULL DEFAULT 0,
+  skipped_entries INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_analyzed INTEGER NOT NULL
+);
+"#;
+
+// P4: direct-link sources and the download queue.
+const V5: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_ddl_sources (
+  id TEXT PRIMARY KEY,
+  url TEXT NOT NULL,
+  filename TEXT,
+  file_size INTEGER,
+  archive_format TEXT,
+  entry_count INTEGER NOT NULL DEFAULT 0,
+  video_count INTEGER NOT NULL DEFAULT 0,
+  cd_offset INTEGER,
+  cd_size INTEGER,
+  addon_origin TEXT,
+  created_at INTEGER NOT NULL,
+  last_verified_at INTEGER,
+  is_expired INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cloud_download_jobs (
+  id TEXT PRIMARY KEY,
+  media_id INTEGER,
+  title TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  status TEXT NOT NULL,
+  received_bytes INTEGER NOT NULL DEFAULT 0,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  speed_bytes INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  source_kind TEXT NOT NULL DEFAULT 'drive',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+"#;
+
+const V6: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);
@@ -1027,5 +1164,61 @@ mod reorder_tests {
         conn.execute("UPDATE addons SET position = 0", []).unwrap();
         move_addon(&conn, "https://c", -1).unwrap();
         assert_eq!(urls(&conn), ["https://a", "https://c", "https://b"]);
+    }
+
+    #[test]
+    fn a_movie_upsert_clears_stale_episode_fields() {
+        use crate::cloud::library::{upsert_media, MediaRow};
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in MIGRATIONS {
+            conn.execute_batch(sql).unwrap();
+        }
+        let episode = MediaRow {
+            file_path: Some("gdrive:f1".into()),
+            media_type: "tvepisode".into(),
+            title: "S01E265".into(),
+            season_number: Some(1),
+            episode_number: Some(265),
+            episode_title: Some("Wrong".into()),
+            still_path: Some("https://img/x.jpg".into()),
+            cloud_file_id: Some("f1".into()),
+            ..MediaRow::default()
+        };
+        upsert_media(&conn, &episode).unwrap();
+        let movie = MediaRow {
+            file_path: Some("gdrive:f1".into()),
+            media_type: "movie".into(),
+            title: "A Call to Spy".into(),
+            cloud_file_id: Some("f1".into()),
+            ..MediaRow::default()
+        };
+        upsert_media(&conn, &movie).unwrap();
+        let (kind, season, episode_no, ep_title, still): (
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT media_type, season_number, episode_number, episode_title, still_path
+                 FROM cloud_media WHERE cloud_file_id = 'f1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(kind, "movie");
+        assert_eq!(season, None);
+        assert_eq!(episode_no, None);
+        assert_eq!(ep_title, None);
+        assert_eq!(still, None);
     }
 }

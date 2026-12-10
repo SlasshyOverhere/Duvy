@@ -6,7 +6,7 @@
 //! completely out of the decode path.
 
 use crate::AppState;
-use crate::db::{self, ProgressItem};
+use crate::db;
 use crate::models::PlaybackSession;
 use crate::settings::Settings;
 use libmpv2::events::{Event, PropertyData};
@@ -881,17 +881,17 @@ impl Player {
             request.url.clone(),
             Arc::clone(&recovery),
         );
-        spawn_ticker(
-            app.clone(),
-            Arc::clone(&snapshot),
-            Arc::clone(&stop),
-            Arc::clone(&session),
+        spawn_ticker(TickerArgs {
+            app: app.clone(),
+            snapshot: Arc::clone(&snapshot),
+            stop: Arc::clone(&stop),
+            session: Arc::clone(&session),
             host,
-            Arc::clone(&final_saved),
-            Arc::clone(&mpv),
-            request.url.clone(),
+            final_saved: Arc::clone(&final_saved),
+            mpv: Arc::clone(&mpv),
+            url: request.url.clone(),
             recovery,
-        );
+        });
 
         Ok(Self {
             mpv,
@@ -1109,6 +1109,11 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.save_final();
+        // A Cloud stream belongs to the player that opened it; a newer open may
+        // already own the registry, so only this player's URL is stopped.
+        if let Some(state) = self.app.try_state::<AppState>() {
+            state.cloud.stream.stop_for(&self.source);
+        }
         // `quit` only queues the request, so dropping a player can never freeze
         // the UI. The core ends once the last handle is gone.
         self.stop.store(true, Ordering::Relaxed);
@@ -1571,7 +1576,7 @@ impl Tick {
     }
 }
 
-fn spawn_ticker(
+struct TickerArgs {
     app: AppHandle,
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
@@ -1581,7 +1586,20 @@ fn spawn_ticker(
     mpv: Arc<Mpv>,
     url: String,
     recovery: Arc<Mutex<Recovery>>,
-) {
+}
+
+fn spawn_ticker(args: TickerArgs) {
+    let TickerArgs {
+        app,
+        snapshot,
+        stop,
+        session,
+        host,
+        final_saved,
+        mpv,
+        url,
+        recovery,
+    } = args;
     thread::spawn(move || {
         let mut ticks: u64 = 0;
         let mut started = false;
@@ -1702,20 +1720,8 @@ fn spawn_ticker(
     });
 }
 
-fn persist(app: &AppHandle, snap: &Snapshot, session: Option<&PlaybackSession>) {
-    let Some(session) = session else { return };
-    if session.key.is_empty() || snap.duration <= 0.0 || snap.position <= 5.0 {
-        return;
-    }
-    let state = app.state::<AppState>();
-    let settings = crate::settings::load_cached(&state);
-    if !settings.track_progress {
-        return;
-    }
-    let conn = state.db.conn();
-    // Keep the row at completion: it carries the name, poster and episode the
-    // Watched list shows. Continue watching excludes >=90% rows on its own.
-    let item = ProgressItem {
+fn progress_item(session: &PlaybackSession, snap: &Snapshot) -> db::ProgressItem {
+    db::ProgressItem {
         key: session.key.clone(),
         meta_id: session.meta_id.clone(),
         media_type: session.media_type.clone(),
@@ -1728,7 +1734,52 @@ fn persist(app: &AppHandle, snap: &Snapshot, session: Option<&PlaybackSession>) 
         position: snap.position,
         duration: snap.duration,
         updated_at: db::now(),
-    };
+    }
+}
+
+/// A Cloud-tab session keys rows by `cloud:<id>`; those never belong in
+/// Duvy's tables. A main-app session playing a Drive copy (tt/tmdb meta id)
+/// dual-writes so the main Home Continue Watching shows it like any source.
+fn dual_write_progress(session: &PlaybackSession) -> bool {
+    session.cloud_id.is_some() && !session.meta_id.starts_with("cloud:")
+}
+
+fn persist(app: &AppHandle, snap: &Snapshot, session: Option<&PlaybackSession>) {
+    let Some(session) = session else { return };
+    // Cloud sessions own their Cloud progress. Sessions started from the
+    // main app (a real meta id) also feed Duvy's progress, so the title
+    // shows up in the main Home Continue Watching like any other source.
+    if let Some(cloud_id) = session.cloud_id {
+        if snap.duration > 0.0 && snap.position > 5.0 {
+            let state = app.state::<AppState>();
+            let conn = state.db.conn();
+            let _ = crate::cloud::playback::save_progress(
+                &conn,
+                cloud_id,
+                snap.position,
+                snap.duration,
+            );
+            if dual_write_progress(session) && crate::settings::load_cached(&state).track_progress
+            {
+                let item = progress_item(session, snap);
+                let watched = snap.position / snap.duration >= db::FINISHED_AT;
+                let _ = db::save_playback(&conn, &item, watched);
+            }
+        }
+        return;
+    }
+    if session.key.is_empty() || snap.duration <= 0.0 || snap.position <= 5.0 {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let settings = crate::settings::load_cached(&state);
+    if !settings.track_progress {
+        return;
+    }
+    let conn = state.db.conn();
+    // Keep the row at completion: it carries the name, poster and episode the
+    // Watched list shows. Continue watching excludes >=90% rows on its own.
+    let item = progress_item(session, snap);
     let watched = snap.position / snap.duration >= db::FINISHED_AT;
     let _ = db::save_playback(&conn, &item, watched);
 }
@@ -1736,12 +1787,29 @@ fn persist(app: &AppHandle, snap: &Snapshot, session: Option<&PlaybackSession>) 
 #[cfg(test)]
 mod tests {
     use super::{
-        RECOVER_GAP, Recovery, Snapshot, back_cache, bool_value, color_value, ended_early,
-        forward_cache, number_value, parse_chapters, parse_tracks, preferred_sub, reopen_position,
-        stale_external_subs, validate_media_url,
+        RECOVER_GAP, Recovery, Snapshot, back_cache, bool_value, color_value, dual_write_progress,
+        ended_early, forward_cache, number_value, parse_chapters, parse_tracks, preferred_sub,
+        reopen_position, stale_external_subs, validate_media_url,
     };
+    use crate::models::PlaybackSession;
     use serde_json::json;
     use std::time::Instant;
+
+    #[test]
+    fn cloud_sessions_dual_write_only_with_a_real_meta_id() {
+        let mut session = PlaybackSession {
+            key: "tt29929539:1:1".into(),
+            meta_id: "tt29929539".into(),
+            cloud_id: Some(42),
+            ..PlaybackSession::default()
+        };
+        assert!(dual_write_progress(&session), "main-app Drive play feeds Duvy progress");
+        session.meta_id = "cloud:42".into();
+        assert!(!dual_write_progress(&session), "Cloud-tab sessions stay Cloud-only");
+        session.meta_id = "tt29929539".into();
+        session.cloud_id = None;
+        assert!(!dual_write_progress(&session));
+    }
 
     #[test]
     fn the_embedded_subtitle_in_our_language_is_the_one_turned_on() {

@@ -132,7 +132,6 @@ fn preview_from_item(item: &Value) -> Option<MetaPreview> {
 }
 
 async fn fetch(client: &reqwest::Client, url: &str) -> Result<Value, String> {
-    crate::note_request(url);
     let response = client
         .get(url)
         .timeout(Duration::from_secs(8))
@@ -614,20 +613,33 @@ pub async fn search(
     let mut items = cinemeta_search(client, query).await;
 
     if items.is_empty() && available(key) {
-        let value = get(
-            client,
-            key,
-            "/search/multi",
-            &[
-                ("query", query),
-                ("include_adult", "false"),
-                ("language", "en-US"),
-            ],
-        )
-        .await?;
-        items = items_of(&value);
+        items = search_tmdb(client, key, query).await?;
     }
     Ok(items)
+}
+
+/// TMDB-only multi search, for callers that must not let a same-name Cinemeta
+/// hit for the wrong media type shadow the TMDB catalogue (Cloud matching).
+pub(crate) async fn search_tmdb(
+    client: &reqwest::Client,
+    key: &str,
+    query: &str,
+) -> Result<Vec<MetaPreview>, String> {
+    if !available(key) {
+        return Ok(Vec::new());
+    }
+    let value = get(
+        client,
+        key,
+        "/search/multi",
+        &[
+            ("query", query),
+            ("include_adult", "false"),
+            ("language", "en-US"),
+        ],
+    )
+    .await?;
+    Ok(items_of(&value))
 }
 
 /// Every YouTube video, in TMDB's own order, as something the rail can open.

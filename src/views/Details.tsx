@@ -149,6 +149,7 @@ export function DetailsView({
     notify,
     buildSession,
     resolveStream,
+    resolveCloudStream,
     settings,
   } = useApp();
 
@@ -523,15 +524,23 @@ export function DetailsView({
 
   const startStream = async (stream: StreamOption) => {
     if (!details || !drawer) return;
-    const session = buildSession(details, drawer.video);
+    let session = buildSession(details, drawer.video);
     const stored = settings?.autoResume ? progressFor(session.key) : undefined;
     // A finished session restarts instead of opening on its last seconds.
-    const resume = stored && !finished(session.key) ? stored.position : 0;
+    let resume = stored && !finished(session.key) ? stored.position : 0;
     const title = drawer.video
       ? `${details.name} · ${episodeCode(drawer.video)}`
       : details.name;
     try {
-      const url = await resolveStream(stream);
+      const cloud = await resolveCloudStream(stream);
+      let url: string;
+      if (cloud) {
+        session = { ...session, cloudId: cloud.cloudId };
+        if (settings?.autoResume) resume = cloud.startAt;
+        url = cloud.url;
+      } else {
+        url = await resolveStream(stream);
+      }
       const opened = await playRequest({ url, title, startAt: resume, session });
       if (!opened) return;
       rememberSource(session.key, stream);

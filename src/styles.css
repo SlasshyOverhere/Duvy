@@ -1152,6 +1152,8 @@ button.pill:hover {
   gap: 16px;
   overflow-x: auto;
   overflow-y: hidden;
+  /* A new first card must appear at the start, not push the row sideways. */
+  overflow-anchor: none;
   /* Top padding clears the hover lift and the focus ring above the first row. */
   padding: 8px 4px 16px;
   margin-inline: -4px;
@@ -5997,6 +5999,10 @@ input[type="range"]::-webkit-slider-thumb {
 
 .ctx-item.is-primary svg {
   color: var(--accent);
+}
+
+.ctx-item.is-danger {
+  color: var(--danger);
 }
 
 .ctx-item:disabled {

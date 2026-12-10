@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, openExternal } from "../lib/bridge";
+import { api, cloudStreamOption, isTauri, openExternal } from "../lib/bridge";
 import { byFileSize, errorMessage } from "../lib/format";
 import { useApp } from "../lib/store";
 import type { StreamOption } from "../lib/types";
@@ -101,13 +101,15 @@ export function StreamDrawer({
   const activeKey = useRef<string | null>(null);
   const targetKeys = useRef<string[]>([]);
 
-  const targets = useMemo(
-    () =>
-      installed
-        .filter((addon) => addon.enabled && addon.resources.includes("stream"))
-        .map((addon) => ({ key: addon.url, name: addon.name })),
-    [installed],
-  );
+  const targets = useMemo(() => {
+    const addonTargets = installed
+      .filter((addon) => addon.enabled && addon.resources.includes("stream"))
+      .map((addon) => ({ key: addon.url, name: addon.name }));
+    // The viewer's own Drive copies lead the picker when they exist.
+    return isTauri()
+      ? [{ key: "__drive", name: "Google Drive" }, ...addonTargets]
+      : addonTargets;
+  }, [installed]);
   const signature = targets.map((target) => target.key).join("|");
   const requestKey = request
     ? [
@@ -140,8 +142,12 @@ export function StreamDrawer({
           group.key === key ? { ...group, state: "loading", error: null } : group,
         ),
       );
-      api
-        .streams({ ...request, addon: key })
+      (key === "__drive"
+        ? api.cloud
+            .streamsFor(request.id, request.imdbId, request.season, request.episode)
+            .then((rows) => rows.map(cloudStreamOption))
+        : api.streams({ ...request, addon: key })
+      )
         .then((rows) => {
           if (run !== runId.current) return;
           setGroups((current) =>

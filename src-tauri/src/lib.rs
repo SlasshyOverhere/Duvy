@@ -4,6 +4,7 @@
 //! store, addon HTTP calls, metadata enrichment and playback control.
 
 mod addons;
+mod cloud;
 mod commands;
 mod db;
 mod debrid;
@@ -39,10 +40,13 @@ pub struct AppState {
     pub player: PlayerSlot,
     /// Decoded settings; `None` means "read it again from the database".
     pub settings: RwLock<Option<settings::Settings>>,
+    pub cloud: cloud::CloudState,
 }
 
 #[cfg(test)]
 mod command_tests;
+#[cfg(test)]
+mod cloud_tests;
 #[cfg(test)]
 mod db_tests;
 
@@ -602,24 +606,6 @@ where
     .map_err(|e| e.to_string())?
 }
 
-/// Outbound requests per host since the last read, so the app can report the
-/// traffic it causes without logging a URL anywhere.
-pub static NET_STATS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, u32>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
-/// Count one request against its host. Unparseable URLs are skipped.
-pub fn note_request(url: &str) {
-    let Some(host) = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_string))
-    else {
-        return;
-    };
-    if let Ok(mut stats) = NET_STATS.lock() {
-        *stats.entry(host).or_insert(0) += 1;
-    }
-}
-
 /// One client for every outbound request: the same user agent Cinemeta expects,
 /// and timeouts short enough that a dead host cannot hold a screen hostage.
 pub fn http_client() -> reqwest::Client {
@@ -763,9 +749,14 @@ pub fn run() {
                 http,
                 player: PlayerSlot::new(),
                 settings: RwLock::new(None),
+                cloud: cloud::CloudState::new(),
             });
 
             updates::watch(app.handle().clone());
+            // SlasshyVault parity: poll Drive for new files in the background.
+            tauri::async_runtime::spawn(cloud::scan::background_poll(app.handle().clone()));
+            // Orphan `.part` files and week-old finished download jobs.
+            cloud::downloads::startup_cleanup(app.handle(), &data_dir);
             // Cinemeta ships by default, the way Stremio and Nuvio do it.
             tauri::async_runtime::spawn(commands::seed_default_addons(app.handle().clone()));
 
@@ -780,7 +771,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
-            commands::net_stats,
             commands::playback_log,
             commands::settings_get,
             commands::settings_set,
@@ -849,6 +839,65 @@ pub fn run() {
             debrid::providers,
             debrid::set_key,
             debrid::resolve,
+            cloud::drive::cloud_drive_status,
+            cloud::drive::cloud_drive_account,
+            cloud::drive::cloud_drive_disconnect,
+            cloud::oauth::cloud_drive_connect_start,
+            cloud::oauth::cloud_drive_connect_finish,
+            cloud::oauth::cloud_drive_cancel,
+            cloud::settings::cloud_settings_get,
+            cloud::settings::cloud_settings_set,
+            cloud::library::cloud_folders,
+            cloud::library::cloud_notifications,
+            cloud::library::cloud_notifications_mark_read,
+            cloud::library::cloud_drive_folders,
+            cloud::library::cloud_add_folder,
+            cloud::library::cloud_remove_folder,
+            cloud::library::cloud_library,
+            cloud::library::cloud_episodes,
+            cloud::library::cloud_media_info,
+            cloud::library::cloud_recently_added,
+            cloud::library::cloud_continue_watching,
+            cloud::library::cloud_stats,
+            cloud::library::cloud_search,
+            cloud::library::cloud_resume_info,
+            cloud::library::cloud_update_progress,
+            cloud::library::cloud_clear_progress,
+            cloud::library::cloud_mark_complete,
+            cloud::library::cloud_fix_match,
+            cloud::library::cloud_refresh_series,
+            cloud::scan::cloud_scan_folder,
+            cloud::scan::cloud_scan_all,
+            cloud::scan::cloud_check_changes,
+            cloud::scan::cloud_scan_status,
+            cloud::scan::cloud_cancel_scan,
+            cloud::scan::cloud_archive_index,
+            cloud::scan::cloud_delete_from_drive,
+            cloud::playback::cloud_stream_url,
+            cloud::playback::cloud_streams_for,
+            cloud::playback::cloud_stop_stream,
+            cloud::library::cloud_cache_info,
+            cloud::library::cloud_cache_clear,
+            cloud::library::cloud_cache_cleanup,
+            cloud::ddl::cloud_ddl_validate,
+            cloud::ddl::cloud_ddl_index,
+            cloud::ddl::cloud_ddl_sources,
+            cloud::ddl::cloud_ddl_media,
+            cloud::ddl::cloud_ddl_check,
+            cloud::ddl::cloud_ddl_refresh,
+            cloud::ddl::cloud_ddl_delete,
+            cloud::downloads::cloud_downloads_list,
+            cloud::downloads::cloud_download_start,
+            cloud::downloads::cloud_download_cancel,
+            cloud::downloads::cloud_download_delete,
+            cloud::downloads::cloud_download_clear,
+            cloud::downloads::cloud_download_open,
+            cloud::tools::cloud_duplicates,
+            cloud::tools::cloud_merge_duplicates,
+            cloud::tools::cloud_sync_validate,
+            cloud::tools::cloud_sync_fix,
+            cloud::tools::cloud_cleanup_missing_metadata,
+            cloud::tools::cloud_repair_paths,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Duvy");

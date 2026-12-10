@@ -54,10 +54,6 @@ pub struct Settings {
     pub defaults_seeded: bool,
     /// First-run setup has been completed or skipped.
     pub onboarded: bool,
-    /// Crash reporting: on unless the telemetry switch is turned off.
-    pub telemetry: Option<bool>,
-    /// Anonymous usage counts: on from the first run, and only off if turned off.
-    pub analytics: bool,
 }
 
 impl Default for Settings {
@@ -89,8 +85,6 @@ impl Default for Settings {
             ignored_update_version: String::new(),
             defaults_seeded: false,
             onboarded: false,
-            telemetry: Some(true),
-            analytics: true,
         }
     }
 }

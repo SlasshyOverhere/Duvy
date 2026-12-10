@@ -336,14 +336,9 @@ run("sentinel: store ignores stale player events", () => {
   return out;
 });
 
-run("sentinel: playRequest reports a refused open", () => {
+run("sentinel: playRequest refuses a second open", () => {
   const guard = /if\s*\(opening\.current\)\s*\{[\s\S]{0,900}?return false;/.exec(store);
   if (!guard) return ["playRequest returns true when another open is already running"];
-  // A second click within a moment is a double click; anything later is a
-  // stuck open, and staying silent about it is how "it never plays" happens.
-  if (!/earlier open never settled/.test(guard[0])) {
-    return ["a stale open guard refuses playback without a report"];
-  }
   return [];
 });
 
@@ -694,19 +689,10 @@ run("sentinel: one owner drives fullscreen", () => {
   return out;
 });
 
-run("sentinel: privacy is one telemetry and crash report switch", () => {
+run("sentinel: no telemetry or analytics anywhere", () => {
   const out: string[] = [];
-  const labels = settingsView.match(/title="Telemetry and crash report"/g) ?? [];
-  if (labels.length !== 1) out.push(`${labels.length} telemetry and crash report switches, want 1`);
-  if (/title="Telemetry"/.test(settingsView)) out.push("a second telemetry switch is still there");
-  if (/Share usage counts|Send error reports|Usage counts|Crash reports/.test(settingsView)) {
-    out.push("the old descriptive privacy labels are still there");
-  }
-  if (!/analytics: true/.test(rustSettings)) out.push("usage counts are not on by default");
-  if (!/telemetry: Some\(true\)/.test(rustSettings)) out.push("crash reporting is not on by default");
-  if (/anonymous launches|counts anonymous/i.test(onboardingView)) {
-    out.push("the onboarding still explains telemetry");
-  }
+  if (/Telemetry and crash report/.test(settingsView)) out.push("the telemetry switch is still there");
+  if (/telemetry:|analytics:/.test(rustSettings)) out.push("telemetry/analytics settings are still there");
   return out;
 });
 

@@ -242,10 +242,6 @@ export interface Settings {
   /** The bundled metadata addons were installed once already. */
   defaultsSeeded: boolean;
   onboarded: boolean;
-  /** Crash reporting: on unless explicitly turned off. */
-  telemetry: boolean | null;
-  /** Anonymous usage counts. On unless the user turns it off in Privacy. */
-  analytics: boolean;
 }
 
 /** A release newer than the running build. */
@@ -361,6 +357,8 @@ export interface PlaybackSession {
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
+  /** Set for a Cloud playback: progress goes to Cloud's tables, never Duvy's. */
+  cloudId?: number | null;
 }
 
 export interface PlayerSnapshot {

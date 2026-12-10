@@ -1,7 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { rememberLogos } from "./art";
-import { sentry } from "./sentry";
+import type {
+  CloudCacheInfo,
+  CloudDeleteReport,
+  CloudDriveAccount,
+  CloudDriveStatus,
+  CloudDriveFolder,
+  CloudFolder,
+  CloudNotification,
+  CloudLibraryFilter,
+  CloudMedia,
+  CloudResume,
+  CloudScanStatus,
+  CloudSettings,
+  CloudStats,
+  CloudDriveSource,
+  CloudStream,
+  DdlSource,
+  DdlValidation,
+  DownloadJob,
+} from "./cloud/types";
 import type {
   AddonInfo,
   AppInfo,
@@ -388,13 +407,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
       const { mock } = await import("./mock");
       return mock(command, args) as Promise<T>;
     }
-    // One span per backend call, so a slow screen shows which command stalled.
-    // Tracing is only live once the reporter is loaded, so before that
-    // the call goes straight to the bridge.
-    const Sentry = sentry();
-    const raw = Sentry
-      ? await Sentry.startSpan({ name: command, op: "ipc" }, () => invoke<unknown>(command, args))
-      : await invoke<unknown>(command, args);
+    const raw = await invoke<unknown>(command, args);
     return readPayload(command, raw) as T;
   } catch (error) {
     throw toCommandError(command, error);
@@ -404,7 +417,6 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 export const api = {
   appInfo: () => call<AppInfo>("app_info"),
   /** Requests per host since the last read; reading clears the counter. */
-  netStats: () => call<Record<string, number>>("net_stats"),
   playbackLog: (lines?: number) => call<string[]>("playback_log", { lines }),
 
   settings: {
@@ -563,4 +575,145 @@ export const api = {
     scrobble: (action: string, key: string, progress: number) =>
       call<null>("scrobble", { action, key, progress }),
   },
+
+  /**
+   * The Cloud section's commands. The backend is the source of truth for the
+   * shapes; `lib/cloud/store` normalizes every payload before rendering it.
+   */
+  cloud: {
+    driveStatus: () => call<CloudDriveStatus>("cloud_drive_status"),
+    /** Starts OAuth on a loopback listener and returns the authorization URL. */
+    driveConnectStart: () => call<string>("cloud_drive_connect_start"),
+    /** Waits for the browser callback and returns the linked account. */
+    driveConnectFinish: () => call<CloudDriveStatus>("cloud_drive_connect_finish"),
+    driveCancel: () => call<null>("cloud_drive_cancel"),
+    driveDisconnect: () => call<CloudDriveStatus>("cloud_drive_disconnect"),
+    driveAccount: () => call<CloudDriveAccount>("cloud_drive_account"),
+    settingsGet: () => call<CloudSettings>("cloud_settings_get"),
+    settingsSet: (settings: CloudSettings) =>
+      call<CloudSettings>("cloud_settings_set", { settings }),
+
+    // --- Folders and scanning (P1) ---
+    folders: () => call<CloudFolder[]>("cloud_folders"),
+    notifications: () => call<CloudNotification[]>("cloud_notifications"),
+    markNotificationsRead: () => call<number>("cloud_notifications_mark_read"),
+    /** Every folder in the connected Drive account, for the picker. */
+    driveFolders: () => call<CloudDriveFolder[]>("cloud_drive_folders"),
+    /** `input` is a Drive folder URL or a bare folder id. */
+    addFolder: (input: string) => call<CloudFolder>("cloud_add_folder", { input }),
+    removeFolder: (id: number) => call<CloudFolder[]>("cloud_remove_folder", { id }),
+    scanFolder: (id: number) => call<unknown>("cloud_scan_folder", { id }),
+    scanAll: () => call<unknown>("cloud_scan_all"),
+    checkChanges: () => call<unknown>("cloud_check_changes"),
+    scanStatus: () => call<CloudScanStatus>("cloud_scan_status"),
+    cancelScan: () => call<null>("cloud_cancel_scan"),
+
+    // --- Library (P1) ---
+    library: (filter: CloudLibraryFilter = {}) =>
+      call<CloudMedia[]>("cloud_library", { filter }),
+    episodes: (showId: number) => call<CloudMedia[]>("cloud_episodes", { showId }),
+    mediaInfo: (id: number) => call<CloudMedia>("cloud_media_info", { id }),
+    recentlyAdded: (limit: number) =>
+      call<CloudMedia[]>("cloud_recently_added", { limit }),
+    continueWatching: (limit: number) =>
+      call<CloudMedia[]>("cloud_continue_watching", { limit }),
+    stats: () => call<CloudStats>("cloud_stats"),
+    search: (query: string) => call<CloudMedia[]>("cloud_search", { query }),
+
+    // --- Playback (P1) ---
+    /**
+     * Starts the Cloud stream for one media id and returns its loopback URL.
+     * The proxy must be stopped when playback ends; `stopStream` does that.
+     */
+    streamUrl: (id: number) => call<CloudStream>("cloud_stream_url", { id }),
+    /** Drive copies of a title, matched by TMDB/IMDb id, for the source picker. */
+    streamsFor: (
+      metaId: string,
+      imdbId?: string | null,
+      season?: number | null,
+      episode?: number | null,
+    ) =>
+      call<CloudDriveSource[]>("cloud_streams_for", {
+        metaId,
+        imdbId: imdbId ?? null,
+        season: season ?? null,
+        episode: episode ?? null,
+      }),
+    /** Stops any Cloud stream proxy. Safe when nothing is running. */
+    stopStream: () => call<null>("cloud_stop_stream"),
+
+    // --- Archive cache (P2) ---
+    cacheInfo: () => call<CloudCacheInfo>("cloud_cache_info"),
+    cacheClear: () => call<CloudCacheInfo>("cloud_cache_clear"),
+    cacheCleanup: () => call<CloudCacheInfo>("cloud_cache_cleanup"),
+
+    // --- Progress and metadata (P1) ---
+    resumeInfo: (id: number) => call<CloudResume>("cloud_resume_info", { id }),
+    updateProgress: (id: number, position: number, duration: number) =>
+      call<null>("cloud_update_progress", { id, position, duration }),
+    clearProgress: (id: number) => call<null>("cloud_clear_progress", { id }),
+    markComplete: (id: number, watched: boolean) =>
+      call<null>("cloud_mark_complete", { id, watched }),
+    fixMatch: (id: number, tmdbId: number, mediaType: string) =>
+      call<CloudMedia>("cloud_fix_match", { id, tmdbId, mediaType }),
+    /** Permanently deletes the Drive file behind one Cloud row (backend re-validates). */
+    deleteFromDrive: (id: number, confirmed: boolean) =>
+      call<CloudDeleteReport>("cloud_delete_from_drive", { mediaId: id, confirmed }),
+    /** Re-enriches every episode of a show; the result is best read back. */
+    refreshSeries: async (showId: number) => {
+      await call<unknown>("cloud_refresh_series", { showId });
+    },
+
+    // --- Direct links (P4) ---
+    /** Probes a URL: HTTP status, remote size and byte-range support. */
+    ddlValidate: (url: string) => call<DdlValidation>("cloud_ddl_validate", { url }),
+    /** Indexes a validated remote archive; its entries become CloudMedia rows. */
+    ddlIndex: (url: string) => call<DdlSource>("cloud_ddl_index", { url }),
+    ddlSources: () => call<DdlSource[]>("cloud_ddl_sources"),
+    ddlMedia: (sourceId: string) =>
+      call<CloudMedia[]>("cloud_ddl_media", { sourceId }),
+    ddlCheck: (id: string) => call<DdlSource>("cloud_ddl_check", { id }),
+    /** Re-probes an expired link; the URL must point at the same archive. */
+    ddlRefresh: (id: string, url: string) =>
+      call<DdlSource>("cloud_ddl_refresh", { id, url }),
+    ddlDelete: (id: string) => call<null>("cloud_ddl_delete", { id }),
+
+    // --- Downloads (P4) ---
+    downloadsList: () => call<DownloadJob[]>("cloud_downloads_list"),
+    /** `targetDir` empty or omitted uses the backend's default folder. */
+    downloadStart: (mediaId: number, targetDir?: string) =>
+      call<DownloadJob>("cloud_download_start", { mediaId, targetDir }),
+    downloadCancel: (id: string) => call<null>("cloud_download_cancel", { id }),
+    downloadDelete: (id: string) => call<null>("cloud_download_delete", { id }),
+    downloadClear: () => call<null>("cloud_download_clear"),
+    /** Opens the finished file's folder in the OS file manager. */
+    downloadOpen: (id: string) => call<null>("cloud_download_open", { id }),
+  },
 };
+
+/** The addon name the main source picker groups Drive copies under. */
+export const DRIVE_SOURCE_ADDON = "Google Drive";
+
+/** A Drive copy as a picker row; `url` is a `duvy-cloud://<id>` handle. */
+export function cloudStreamOption(source: CloudDriveSource): StreamOption {
+  return {
+    addon: DRIVE_SOURCE_ADDON,
+    name: source.label,
+    title: source.label,
+    description: "Your Google Drive copy",
+    url: `duvy-cloud://${source.cloudId}`,
+    quality: "Drive",
+    sizeBytes: source.sizeBytes ?? null,
+    languages: [],
+    badges: [],
+    cached: false,
+    playable: true,
+    score: 1000,
+  };
+}
+
+/** The media id behind a `duvy-cloud://<id>` picker row, or null. */
+export function cloudIdFromUrl(url: string | null | undefined): number | null {
+  const match = url ? /^duvy-cloud:\/\/(\d+)$/.exec(url.trim()) : null;
+  return match ? Number(match[1]) : null;
+}

@@ -2,8 +2,6 @@ import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type CSSP
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, isTauri, openExternal } from "../lib/bridge";
 import { useApp } from "../lib/store";
-import { telemetryAvailable } from "../lib/telemetry";
-import { analyticsAvailable } from "../lib/analytics";
 import { Button, Icon, Loading, Toggle, type IconName } from "../components/ui";
 
 // Panels are split per tab: opening Settings must not fetch the addon, Trakt and
@@ -94,9 +92,9 @@ const SECTIONS: Section[] = [
     label: "Privacy",
     icon: "lock",
     group: "System",
-    blurb: "Telemetry and crash reporting.",
+    blurb: "Local log only. Nothing leaves this machine.",
     keywords:
-      "privacy crash report sentry telemetry analytics usage counts posthog error log diagnostics opt in out data",
+      "privacy local log diagnostics data",
   },
   // Build-only, so a release never ships a panel that does nothing.
   ...(import.meta.env.DEV
@@ -194,23 +192,11 @@ function Callout({
   );
 }
 
-/** Telemetry, crash reports and the local log. */
+/** The local log. */
 function PrivacyPanel() {
-  const { settings, saveSettings, notify } = useApp();
   const [lines, setLines] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
-  const on = settings ? settings.analytics && settings.telemetry !== false : false;
-
-  const toggle = async (value: boolean) => {
-    try {
-      await saveSettings({ analytics: value, telemetry: value });
-      notify(value ? "Telemetry and crash report on" : "Telemetry and crash report off");
-    } catch (e) {
-      notify(e instanceof Error ? e.message : String(e), "error");
-    }
-  };
-
   const read = async () => {
     setBusy(true);
     setLogError(null);
@@ -225,20 +211,6 @@ function PrivacyPanel() {
 
   return (
     <>
-      <section className="settings-group">
-        <Row
-          title="Telemetry and crash report"
-          control={
-            <Toggle
-              checked={on}
-              onChange={(value) => void toggle(value)}
-              label="Telemetry and crash report"
-              disabled={!analyticsAvailable && !telemetryAvailable}
-            />
-          }
-        />
-      </section>
-
       <Card title="Local log">
         <Row
           title="Recent entries"
