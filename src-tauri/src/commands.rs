@@ -1005,6 +1005,7 @@ pub async fn similar(
 #[tauri::command]
 pub async fn search(
     query: String,
+    run_id: Option<i64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MetaPreview>, String> {
@@ -1090,7 +1091,7 @@ pub async fn search(
             painted = true;
             let _ = app.emit(
                 "search:addons",
-                json!({ "query": streamed_query, "items": items, "done": set.is_empty() }),
+                json!({ "query": streamed_query, "id": run_id, "items": items, "done": set.is_empty() }),
             );
         }
         // No addon had a search catalog: still close the wait in the UI.
@@ -1099,6 +1100,7 @@ pub async fn search(
                 "search:addons",
                 json!({
                     "query": streamed_query,
+                    "id": run_id,
                     "items": Vec::<MetaPreview>::new(),
                     "done": true,
                 }),

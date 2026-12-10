@@ -24,7 +24,7 @@ const NEXT_UP_BATCH = 6;
 // One generation per effect run, so a slower older run cannot overwrite the
 // answer a fresher one already cached.
 let nextUpGen = 0;
-const nextUpInFlight = new Set<string>();
+const nextUpInFlight = new Map<string, Promise<void>>();
 
 /** The cache is a session memo, not a history: the oldest titles drop first. */
 function pruneNextUp(): void {
@@ -237,24 +237,26 @@ export function HomeView() {
   // keyed by the title's marks so a new mark re-resolves the card.
   useEffect(() => {
     pruneNextUp();
-    const pending = latestRows.filter((row) => {
-      if (row.type !== "series") return false;
+    const pending: ProgressItem[] = [];
+    const waits: Promise<void>[] = [];
+    for (const row of latestRows) {
+      if (row.type !== "series") continue;
       const sig = sigOf(row.metaId);
-      if (seriesCache.get(row.key)?.sig === sig) return false;
-      // A lookup already running for this exact mark must not be duplicated on
-      // every progress tick.
-      return !nextUpInFlight.has(`${row.key}|${sig}`);
-    });
-    if (pending.length === 0) {
-      setSeriesInfo(cachedSeriesInfo(sigOf));
-      return;
+      if (seriesCache.get(row.key)?.sig === sig) continue;
+      // A lookup already running for this exact mark must not be duplicated
+      // on every progress tick; this mount waits on it instead of losing it.
+      const existing = nextUpInFlight.get(`${row.key}|${sig}`);
+      if (existing) waits.push(existing);
+      else pending.push(row);
     }
-    const gen = ++nextUpGen;
-    const resolve = async (row: ProgressItem) => {
+    const gen = pending.length > 0 ? ++nextUpGen : nextUpGen;
+    const resolve = (row: ProgressItem): Promise<void> => {
       const sig = sigOf(row.metaId);
       const flight = `${row.key}|${sig}`;
-      nextUpInFlight.add(flight);
-      try {
+      const existing = nextUpInFlight.get(flight);
+      if (existing) return existing;
+      const promise = (async () => {
+        try {
         const details = await api.details(row.metaId, row.type);
         const queue = [...details.videos].sort(
           (a, b) =>
@@ -316,20 +318,31 @@ export function HomeView() {
                 }
               : null,
         });
-      } catch {
-        // Leave it uncached so a later run retries; the finished episode stays
-        // on the row in the meantime.
-      } finally {
-        nextUpInFlight.delete(flight);
-      }
+        } catch {
+          // Leave it uncached so a later run retries; the finished episode
+          // stays on the row in the meantime.
+        } finally {
+          nextUpInFlight.delete(flight);
+        }
+      })();
+      nextUpInFlight.set(flight, promise);
+      return promise;
     };
+    let alive = true;
     void (async () => {
       // Bounded: a long history must not fire one details call per title.
       for (let i = 0; i < pending.length; i += NEXT_UP_BATCH) {
         await Promise.allSettled(pending.slice(i, i + NEXT_UP_BATCH).map(resolve));
+        if (!alive || gen !== nextUpGen) return;
         setSeriesInfo(cachedSeriesInfo(sigOf));
       }
+      await Promise.allSettled(waits);
+      if (!alive || gen !== nextUpGen) return;
+      setSeriesInfo(cachedSeriesInfo(sigOf));
     })();
+    return () => {
+      alive = false;
+    };
   }, [latestRows, watchedKeys, sigOf]);
 
   // One map for the card progress bars, so a row of cards costs no scans.

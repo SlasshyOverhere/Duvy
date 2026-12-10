@@ -36,9 +36,11 @@ export function PersonView({ id }: { id: number }) {
   );
   const [error, setError] = useState<string | null>(null);
   const [imageFailed, setImageFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
+    setError(null);
     api
       .person(id)
       .then((result) => {
@@ -52,7 +54,7 @@ export function PersonView({ id }: { id: number }) {
     return () => {
       alive = false;
     };
-  }, [id]);
+  }, [id, attempt]);
 
   if (!person) {
     return (
@@ -62,7 +64,12 @@ export function PersonView({ id }: { id: number }) {
             icon="info"
             title="Could not load this person"
             body={error}
-            action={<Button onClick={() => navigate({ name: "home" })}>Back home</Button>}
+            action={
+              <>
+                <Button onClick={() => setAttempt((value) => value + 1)}>Try again</Button>
+                <Button onClick={() => navigate({ name: "home" })}>Back home</Button>
+              </>
+            }
           />
         ) : (
           <Loading variant="detail" label="Loading person" />

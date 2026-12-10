@@ -462,7 +462,7 @@ export const api = {
     query?: string;
     skip?: number;
   }) => call<{ metas: MetaPreview[] }>("catalog", args),
-  search: (query: string) => call<MetaPreview[]>("search", { query }),
+  search: (query: string, runId?: number) => call<MetaPreview[]>("search", { query, runId }),
 
   details: async (id: string, type: string) => {
     const details = await call<Details>("meta_details", { id, mediaType: type });

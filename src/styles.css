@@ -721,7 +721,7 @@ button.pill:hover {
 
 /* The active tab is a surface step, not a slab of accent: the accent is spent
    on the play action and the progress rails. */
-.page-tabs button.is-active {
+.page-tabs .is-active {
   color: var(--text);
   background: var(--glass-fill-hover);
   box-shadow:
@@ -1934,6 +1934,12 @@ button.pill:hover {
 .library-cell:hover .library-remove,
 .library-remove:focus-visible {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .library-remove {
+    opacity: 1;
+  }
 }
 
 .library-remove:hover {
