@@ -292,21 +292,20 @@ fn remove_sub_tracks(mpv: &Mpv, ids: &[i64]) {
 /// The embedded subtitle in one of the preferred languages, so it can be turned
 /// on at load instead of leaving the viewer to hunt for the track.
 fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
-    // "eng", "en-GB" and "en" all mean the same track.
-    let short = |code: &str| -> String {
+    // "eng", "en-GB" and "en" all mean the same track, but truncation to two
+    // letters would conflate "est" (Estonian) with "es" (Spanish). Compare
+    // full primary subtags and their canonical names instead.
+    let primary = |code: &str| -> String {
         code.split(['-', '_'])
             .next()
             .unwrap_or(code)
-            .chars()
-            .take(2)
-            .collect::<String>()
+            .trim()
             .to_lowercase()
     };
     let wanted: Vec<String> = slang
         .split(',')
-        .map(str::trim)
+        .map(primary)
         .filter(|code| !code.is_empty())
-        .map(short)
         .collect();
     let names: Vec<String> = wanted
         .iter()
@@ -318,9 +317,12 @@ fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
             if track.external || track.forced {
                 return false;
             }
-            let lang = track.lang.as_deref().map(short).unwrap_or_default();
+            let lang = track.lang.as_deref().map(primary).unwrap_or_default();
+            let lang_name = language_name(&lang).map(str::to_lowercase);
             let label = track.label.to_lowercase();
-            wanted.contains(&lang) || names.iter().any(|name| label.contains(name))
+            wanted.contains(&lang)
+                || lang_name.is_some_and(|name| names.contains(&name))
+                || names.iter().any(|name| label.contains(name))
         })
         .map(|track| track.id)
 }
@@ -679,10 +681,12 @@ fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
     let value = value.max(1) as u64;
     match unit {
         "sec" | "min" => {
-            let secs = (value * if unit == "min" { 60 } else { 1 }).min(86_400);
-            (cap_mb(secs * 8), Some(secs))
+            let secs = value
+                .saturating_mul(if unit == "min" { 60 } else { 1 })
+                .min(86_400);
+            (cap_mb(secs.saturating_mul(8)), Some(secs))
         }
-        "gb" => (cap_mb(value * 1024), None),
+        "gb" => (cap_mb(value.saturating_mul(1024)), None),
         _ => (cap_mb(value), None),
     }
 }
@@ -691,8 +695,8 @@ fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
 fn back_cache(value: i64, unit: &str) -> u64 {
     let value = value.max(1) as u64;
     match unit {
-        "sec" | "min" => cap_mb(value * if unit == "min" { 60 } else { 1 }),
-        "gb" => cap_mb(value * 1024),
+        "sec" | "min" => cap_mb(value.saturating_mul(if unit == "min" { 60 } else { 1 })),
+        "gb" => cap_mb(value.saturating_mul(1024)),
         _ => cap_mb(value),
     }
 }
@@ -971,16 +975,16 @@ impl Player {
                 apply(mpv.set_property("pause", paused))
             }
             "seek" => {
-                let position = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let position = number_value(value.as_ref(), "Seek position")?.max(0.0);
                 apply(mpv.set_property("time-pos", position))
             }
             "seek-rel" => {
-                let delta = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let delta = number_value(value.as_ref(), "Seek delta")?;
                 let delta = format!("{delta}");
                 apply(mpv.command("seek", &[delta.as_str(), "relative+exact"]))
             }
             "volume" => {
-                let volume = value.and_then(|v| v.as_f64()).unwrap_or(100.0);
+                let volume = number_value(value.as_ref(), "Volume")?.clamp(0.0, 200.0);
                 apply(mpv.set_property("volume", volume))
             }
             "mute" => {
@@ -991,7 +995,7 @@ impl Player {
                 apply(mpv.set_property("mute", muted))
             }
             "speed" => {
-                let speed = value.and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let speed = number_value(value.as_ref(), "Speed")?.clamp(0.05, 16.0);
                 apply(mpv.set_property("speed", speed))
             }
             "audio" => {
@@ -1004,15 +1008,20 @@ impl Player {
             "sub" => {
                 let id = value.and_then(|v| v.as_i64());
                 let (_, subs, _, _) = read_track_state(mpv);
-                if id.is_none_or(|id| subs.iter().any(|track| track.id == id)) {
-                    let keep =
-                        id.filter(|id| subs.iter().any(|track| track.id == *id && track.external));
-                    remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
+                if let Some(id) = id
+                    && !subs.iter().any(|track| track.id == id)
+                {
+                    return Err(format!("no subtitle track {id}"));
                 }
+                let keep =
+                    id.filter(|id| subs.iter().any(|track| track.id == *id && track.external));
+                // Switch first: a failed set must not lose the current track.
                 apply(mpv.set_property(
                     "sid",
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
-                ))
+                ))?;
+                remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
+                Ok(())
             }
             "sub-ass-override" => {
                 // ASS tracks keep their own styling until a control is moved.
@@ -1318,7 +1327,7 @@ fn end_reason(reason: libmpv2::EndFileReason) -> &'static str {
 /// An eof well short of the duration is a dropped stream, not the credits.
 /// Same threshold as the playback watchdog.
 fn ended_early(snap: &Snapshot) -> bool {
-    snap.duration > 60.0 && snap.position / snap.duration < 0.85
+    snap.duration > 10.0 && snap.position / snap.duration < 0.85
 }
 
 /// A stall worth reopening from: anywhere but the opening seconds and the
@@ -1493,10 +1502,11 @@ fn as_text<'a>(data: &PropertyData<'a>) -> Option<&'a str> {
 
 /// Rebuild the track list in the shape `parse_tracks` already reads.
 fn read_tracks(mpv: &Mpv) -> Value {
+    // A hostile file controls this count; never allocate or loop unbounded.
     let count = mpv
         .get_property::<i64>("track-list/count")
         .unwrap_or(0)
-        .max(0);
+        .clamp(0, 4096);
     let mut list = Vec::with_capacity(count as usize);
     for index in 0..count {
         let text = |name: &str| {
@@ -1530,7 +1540,7 @@ fn read_chapters(mpv: &Mpv) -> Value {
     let count = mpv
         .get_property::<i64>("chapter-list/count")
         .unwrap_or(0)
-        .max(0);
+        .clamp(0, 10_000);
     let mut list = Vec::with_capacity(count as usize);
     for index in 0..count {
         let time = mpv
