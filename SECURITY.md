@@ -42,21 +42,25 @@ Out of scope:
 ## What the app already does
 
 - Credentials live in Windows Credential Manager through the OS keyring; the database stores only
-  a marker, and rows from older builds are migrated on first read.
-- Addon and stream traffic is checked before a request, on every redirect hop and at name
-  resolution, so a hostile addon cannot reach loopback, private or cloud-metadata addresses; reply
-  bodies are size-capped. URLs in logs and error text are reduced to scheme and host.
+  a marker, and rows from older builds are migrated on first read. Addon URLs are the exception:
+  they can carry tokens and are stored in the addons table, as the protocol requires.
+- Addon JSON traffic is checked before a request, on every redirect hop and at name
+  resolution, and reply bodies are size-capped. Stream, subtitle and artwork URLs refuse
+  internal literal addresses, but mpv resolves those itself, so DNS-level promises do not
+  extend there. URLs in logs and error text are reduced to scheme and host.
 - The WebView runs under a Content Security Policy and can call only the commands listed in its
   capability file; the opener accepts `http(s)` URLs only.
-- The database and playback log are owner-only, and a second launch focuses the running instance.
-- Playback needs no local server: libmpv decodes in-process, and a stream comes from a configured
-  backend or a local file.
+- The database and playback log are owner-only where the platform supports it (Unix mode 0600;
+  on Windows the per-user app-data directory provides it), and a second launch focuses the
+  running instance.
+- Main-app playback needs no local server: libmpv decodes in-process, and a stream comes from
+  a configured backend or a local file. Cloud playback resolves its handles through a
+  loopback-only HTTP proxy on an ephemeral port with an unguessable path token, stopped when
+  the player closes.
 - Update bundles are signature-verified before install.
-- Usage counts are anonymous and limited to launches and playback shape: media type, seconds
-  watched, finished or not, library and addon counts, the host name of each backend request (never
-  its path or query, so a debrid token or stream link cannot ride along), app version and a random
-  install id. No title, account, link or content id. On by default in release builds, with the
-  switch in Settings, Privacy, and nothing sent from a build without a PostHog key. Crash reports
-  are opt-in, off by default, capped per
-  session and scrubbed of links, credentials, magnets and account names. Only a release build with
-  a configured Sentry DSN can send one; local builds and switched-off installs send nothing.
+- Drive sign-in defaults to a direct loopback OAuth flow on this machine. The hosted broker
+  in `auth-server/` is opt-in (a broker URL in Cloud settings); when enabled, Google
+  tokens transit that server, which holds the web client secret.
+- There is no telemetry, analytics or crash reporting in any build. `playback.log` is a
+  local diagnostic file, exposed read-only in Settings, Privacy; a Rust panic is written
+  there (lib.rs) and never leaves the device.

@@ -8,7 +8,7 @@ rules are in [AGENTS.md](AGENTS.md).
 
 - Open an issue for anything larger than a small fix. It is cheaper to agree on the shape first.
 - Bug reports need the app version, Windows version, what you did, what happened, and the relevant
-  lines from `%APPDATA%\app.duvy.desktop\mpv.log` or `mpv-stderr.log` when playback is
+  lines from `%APPDATA%\app.duvy.desktop\mpv.log` or `playback.log` when playback is
   involved.
 - Duvy ships no media, catalogs, addons or scrapers. Do not add a bundled source, a
   hard-coded addon URL, or anything that ships copyrighted content.
@@ -33,7 +33,7 @@ Run the narrowest check that covers your change, then the full set before you op
 ```bash
 bun run check      # tsc --noEmit
 bun run build      # tsc && vite build
-bun run test       # player HUD, regression, crash-report and usage-count checks
+bun run test       # player HUD, regression and cloud checks
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
@@ -51,8 +51,8 @@ tested by hand.
   does.
 - Keep the Rust core owning I/O and parsing; the UI should not grow network or stream parsing.
 - New user-facing strings are English for now (there is no i18n layer yet).
-- Crash reporting is opt-in. Do not add a network request that reports errors or usage without
-  the user's consent.
+- There is no telemetry: do not add a network request that reports errors or usage.
+  Diagnostics belong in the local `playback.log`.
 
 ## Commits
 
