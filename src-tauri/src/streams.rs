@@ -109,6 +109,10 @@ fn detect_quality(text: &str) -> (String, i64) {
                 "CAM" | "CAMRIP" | "HQCAM" | "HDCAM" | "TELESYNC" | "TS" | "HDTS"
             )
         });
+    // A cam rip stays a cam rip whatever resolution it claims.
+    if ripped {
+        return ("CAM".to_string(), -40);
+    }
     let (label, weight) =
         if upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") {
             ("4K".to_string(), 50)
@@ -127,9 +131,19 @@ fn detect_quality(text: &str) -> (String, i64) {
     if label == "CAM" || label == "Auto" {
         return (label, weight);
     }
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .collect();
     let bonus = QUALITY_TOKENS
         .iter()
-        .filter(|(token, _, _)| upper.contains(token))
+        .filter(|(token, _, _)| {
+            // " DV " misses dot-separated names like Movie.2160p.DV.WEB-DL.
+            if *token == " DV " {
+                tokens.contains(&"DV")
+            } else {
+                upper.contains(token)
+            }
+        })
         .map(|(_, _, w)| *w)
         .max()
         .unwrap_or(0);
@@ -281,9 +295,17 @@ pub fn normalize(addon: &str, stream: Stream) -> StreamOption {
     let languages = detect_languages(&combined);
     let badges = detect_badges(&combined);
     let lower = combined.to_lowercase();
+    // "Instant" only means cached next to a debrid provider name; a film
+    // titled Instant Family is not a cache hit.
+    let instant_cached = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "instant")
+        && ["premiumize", "real-debrid", "realdebrid", "alldebrid", "torbox", "debrid"]
+            .iter()
+            .any(|provider| lower.contains(provider));
     let cached = combined.contains('\u{26A1}')
         || lower.contains("cached")
-        || lower.contains("instant")
+        || instant_cached
         || combined.contains("[RD+]")
         || combined.contains("[AD+]");
 

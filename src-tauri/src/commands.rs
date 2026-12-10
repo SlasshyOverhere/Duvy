@@ -361,20 +361,27 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
 
     let mut best: Option<(usize, Meta)> = None;
     let mut done: Vec<usize> = Vec::new();
+    let mut lost_any = false;
     let drain = async {
         while let Some(joined) = set.join_next().await {
-            if let Ok((index, meta)) = joined {
-                done.push(index);
-                if let Some(meta) = meta
-                    && best.as_ref().is_none_or(|(first, _)| index < *first)
-                {
-                    best = Some((index, meta));
+            match joined {
+                Ok((index, meta)) => {
+                    done.push(index);
+                    if let Some(meta) = meta
+                        && best.as_ref().is_none_or(|(first, _)| index < *first)
+                    {
+                        best = Some((index, meta));
+                    }
                 }
+                // A panicked task loses its index; settle for the best answer
+                // in hand instead of waiting out the whole budget.
+                Err(_) => lost_any = true,
             }
             // Every addon ranked ahead of the winner has answered, so a slow
             // one behind it cannot change the page.
             if let Some((first, _)) = &best
-                && (0..*first).all(|index| done.contains(&index))
+                && ((0..*first).all(|index| done.contains(&index))
+                    || (lost_any && done.len() >= *first))
             {
                 break;
             }
@@ -627,9 +634,10 @@ pub async fn addons_set_enabled(url: String, enabled: bool, app: AppHandle) -> R
 #[tauri::command]
 pub async fn home_feed(state: State<'_, AppState>) -> Result<HomeFeed, String> {
     let (settings, addons, progress) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
             db::list_continue_watching(&conn).map_err(|e| e.to_string())?,
         )
@@ -1005,12 +1013,18 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let (settings, addons) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
         )
     };
+    // A new search supersedes the previous one's background stream.
+    let generation = state
+        .search_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
 
     let mut set: JoinSet<(String, Result<CatalogResponse, String>)> = JoinSet::new();
     let key = settings.tmdb_api_key.trim().to_string();
@@ -1024,9 +1038,14 @@ pub async fn search(
         }))
     };
 
-    for addon in addons.iter().filter(|a| a.enabled) {
+    let mut spawned = 0usize;
+    'addons: for addon in addons.iter().filter(|a| a.enabled) {
         let manifest = parse_manifest(addon);
         for catalog in &manifest.catalogs {
+            // A manifest can declare thousands of catalogs; the fan-out is capped.
+            if spawned >= 32 {
+                break 'addons;
+            }
             if catalog.media_type != "movie" && catalog.media_type != "series" {
                 continue;
             }
@@ -1037,6 +1056,7 @@ pub async fn search(
             extra.insert("search".to_string(), query.clone());
             let url = addons::catalog_url(&addon.url, &catalog.media_type, &catalog.id, &extra);
             let name = addon.name.clone();
+            spawned += 1;
             set.spawn(async move {
                 let result = fetch_json(&url).await.and_then(|value| {
                     serde_json::from_value::<CatalogResponse>(value).map_err(|e| e.to_string())
@@ -1051,7 +1071,18 @@ pub async fn search(
     let streamed_query = query.clone();
     tauri::async_runtime::spawn(async move {
         let mut painted = false;
+        let mut stale = false;
         while let Some(joined) = set.join_next().await {
+            if app
+                .state::<AppState>()
+                .search_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != generation
+            {
+                stale = true;
+                set.abort_all();
+                break;
+            }
             let items = match joined {
                 Ok((_addon, Ok(response))) => response.metas,
                 _ => Vec::new(),
@@ -1063,7 +1094,7 @@ pub async fn search(
             );
         }
         // No addon had a search catalog: still close the wait in the UI.
-        if !painted {
+        if !painted && !stale {
             let _ = app.emit(
                 "search:addons",
                 json!({
@@ -1100,9 +1131,10 @@ pub async fn meta_details(
     state: State<'_, AppState>,
 ) -> Result<MetaDetails, String> {
     let (settings, addons) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
         )
     };
@@ -1249,10 +1281,7 @@ pub async fn person_details(
     id: i64,
     state: State<'_, AppState>,
 ) -> Result<PersonDetails, String> {
-    let settings = {
-        let conn = state.db.conn();
-        Settings::load(&conn)
-    };
+    let settings = load_settings(&state);
     let key = settings.tmdb_api_key.trim().to_string();
     if !tmdb::available(&key) {
         return Err("Person pages need TMDB. Add a TMDB API key in Settings → Integrations.".into());
@@ -1354,7 +1383,7 @@ pub async fn streams(
                 }
             }
             Ok((addon, Err(e))) => errors.push(format!("{addon}: {e}")),
-            Err(_) => {}
+            Err(_) => errors.push("a stream source failed unexpectedly".into()),
         }
     }
 
@@ -1386,11 +1415,13 @@ pub async fn streams(
     });
     let mut seen = HashSet::new();
     options.retain(|option| {
-        let key = option
-            .url
-            .clone()
-            .or_else(|| option.info_hash.clone())
-            .unwrap_or_else(|| format!("{:?}", option.title));
+        // Two files of one torrent are different streams; a bare info hash
+        // would collapse them into one unreachable row.
+        let key = match (&option.info_hash, &option.url) {
+            (Some(hash), _) => format!("hash:{hash}:{}", option.file_idx.unwrap_or(-1)),
+            (None, Some(url)) => url.clone(),
+            (None, None) => format!("{:?}", option.title),
+        };
         seen.insert(key)
     });
     Ok(options)

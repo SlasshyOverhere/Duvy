@@ -1662,6 +1662,7 @@ mod tests {
             http: reqwest::Client::new(),
             player: crate::PlayerSlot::new(),
             settings: std::sync::RwLock::new((0, None)),
+            search_gen: std::sync::atomic::AtomicU64::new(0),
             cloud: crate::cloud::CloudState::new(),
         };
 

@@ -40,6 +40,8 @@ pub struct AppState {
     pub player: PlayerSlot,
     /// Decoded settings behind a generation counter; `None` means "read it again from the database".
     pub settings: RwLock<(u64, Option<settings::Settings>)>,
+    /// Bumped per search: a stale stream stops emitting when it changes.
+    pub search_gen: std::sync::atomic::AtomicU64,
     pub cloud: cloud::CloudState,
 }
 
@@ -773,6 +775,7 @@ pub fn run() {
                 http,
                 player: PlayerSlot::new(),
                 settings: RwLock::new((0, None)),
+                search_gen: std::sync::atomic::AtomicU64::new(0),
                 cloud: cloud::CloudState::new(),
             });
 
