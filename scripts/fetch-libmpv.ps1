@@ -46,6 +46,13 @@ if ($SelfTest) {
   try { Assert-Hash $probe ("0" * 64) } catch { $rejected = $true }
   Remove-Item $probe -Force
   if (-not $rejected) { throw "the checksum gate accepted a wrong hash" }
+  foreach ($bad in @("https://evil.example/x", "https://sourceforge.net.evil.example/x", "http://downloads.sourceforge.net/x")) {
+    $rejected = $false
+    try { Assert-Url $bad } catch { $rejected = $true }
+    if (-not $rejected) { throw "the URL gate accepted $bad" }
+  }
+  Assert-Url "https://x.sourceforge.net/projects/mpv-player-windows/files/libmpv/archive.7z/download"
+  if ($archiveSha256 -notmatch '^[0-9A-F]{64}$') { throw "the pinned hash is not a SHA-256 hex digest" }
   Write-Host "Self-test passed: the pinned hash matches and a wrong hash fails closed."
   exit 0
 }
