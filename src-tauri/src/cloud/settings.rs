@@ -64,8 +64,6 @@ pub struct CloudSettings {
     pub archive_cache_max_gb: i64,
     pub archive_cache_expiry_days: i64,
     pub resume_prompt: bool,
-    pub preferred_audio_language: String,
-    pub preferred_subtitle_language: String,
     /// Cloud-scoped TMDB key; Duvy's own key stays in Duvy's settings.
     pub tmdb_api_key: String,
 }
@@ -80,8 +78,6 @@ impl Default for CloudSettings {
             archive_cache_max_gb: 20,
             archive_cache_expiry_days: 7,
             resume_prompt: true,
-            preferred_audio_language: String::new(),
-            preferred_subtitle_language: String::new(),
             tmdb_api_key: String::new(),
         }
     }
@@ -199,8 +195,6 @@ mod tests {
         assert_eq!(settings.archive_cache_max_gb, 20);
         assert_eq!(settings.archive_cache_expiry_days, 7);
         assert!(settings.resume_prompt);
-        assert_eq!(settings.preferred_audio_language, "");
-        assert_eq!(settings.preferred_subtitle_language, "");
         assert_eq!(settings.tmdb_api_key, "");
     }
 

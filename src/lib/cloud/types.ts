@@ -15,14 +15,16 @@ export interface CloudDriveAccount {
 export interface CloudSettings {
   /** Google OAuth desktop client id; built-in default, user-overridable. */
   driveClientId: string;
+  /** Google OAuth client secret; masked on read, empty keeps the stored value. */
+  driveClientSecret: string;
+  /** Hosted sign-in broker base URL; empty means direct loopback sign-in. */
+  authServerUrl: string;
   /** Where prepared archive entries are cached; empty uses the app data dir. */
   archiveCacheDir: string;
   archiveCacheMaxGb: number;
   archiveCacheExpiryDays: number;
   /** Ask before resuming an unfinished title. */
   resumePrompt: boolean;
-  preferredAudioLanguage: string;
-  preferredSubtitleLanguage: string;
   /** Optional own TMDB key; empty uses Duvy's built-in catalog. */
   tmdbApiKey: string;
 }
@@ -31,12 +33,12 @@ export interface CloudSettings {
 export const DEFAULT_CLOUD_SETTINGS: CloudSettings = {
   driveClientId:
     "857685953420-m7r1thueekha6vhm0ff85k82n8stuv5k.apps.googleusercontent.com",
+  driveClientSecret: "",
+  authServerUrl: "",
   archiveCacheDir: "",
   archiveCacheMaxGb: 20,
   archiveCacheExpiryDays: 7,
   resumePrompt: true,
-  preferredAudioLanguage: "",
-  preferredSubtitleLanguage: "",
   tmdbApiKey: "",
 };
 

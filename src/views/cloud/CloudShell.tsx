@@ -120,6 +120,8 @@ export function CloudShell({
     mediaId,
     closeShow,
     closeMedia,
+    error,
+    refreshLibrary,
   } = useCloud();
 
   const acctEmail = account?.email ?? drive.email ?? "Google Drive";
@@ -199,6 +201,7 @@ export function CloudShell({
                           : "Notifications"
                       }
                       aria-expanded={bellOpen}
+                      aria-controls="cloud-notif-panel"
                       onClick={() => {
                         setBellOpen((open) => !open);
                         void loadNotifications();
@@ -212,7 +215,12 @@ export function CloudShell({
                       ) : null}
                     </button>
                     {bellOpen ? (
-                      <div className="cloud-bell-panel" role="dialog" aria-label="Notifications">
+                      <div
+                        className="cloud-bell-panel"
+                        id="cloud-notif-panel"
+                        role="dialog"
+                        aria-label="Notifications"
+                      >
                         <div className="cloud-bell-head">
                           <p className="cloud-bell-title">Notifications</p>
                           {unreadNotifications > 0 ? (
@@ -252,9 +260,7 @@ export function CloudShell({
                                     })}
                                   </p>
                                 </div>
-                                {!note.isRead ? (
-                                  <span className="cloud-notif-dot" aria-label="Unread" />
-                                ) : null}
+                                {!note.isRead ? <span className="cloud-notif-dot" /> : null}
                               </li>
                             ))}
                           </ul>
@@ -341,6 +347,16 @@ export function CloudShell({
               <TabsIndicator className="cloud-pill-indicator" />
             </TabsList>
           </Tabs>
+
+          {error ? (
+            <div className="cloud-banner" role="alert">
+              <Icon name="alert" size={16} />
+              <p>{error}</p>
+              <Button variant="text" onClick={() => void refreshLibrary()}>
+                Retry
+              </Button>
+            </div>
+          ) : null}
 
           {scanning ? (
             <div className="cloud-scan cloud-top-scan" role="status" aria-live="polite">

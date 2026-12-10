@@ -19,18 +19,19 @@ import { cloudMediaKey, type CloudMedia } from "../../lib/cloud/types";
 
 interface RuleRowProps {
   rule: CloudCollectionRule;
+  index: number;
   onChange: (rule: CloudCollectionRule) => void;
   onRemove: () => void;
 }
 
-function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
+function RuleRow({ rule, index, onChange, onRemove }: RuleRowProps) {
   const spec = collectionFieldSpec(rule.field);
 
   return (
     <div className="cloud-rule">
       <select
         className="cloud-rule-select"
-        aria-label="Rule field"
+        aria-label={`Rule ${index + 1} field`}
         value={rule.field}
         onChange={(event) =>
           onChange(retargetCollectionRule(rule, event.target.value as CloudCollectionField))
@@ -45,7 +46,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
 
       <select
         className="cloud-rule-select"
-        aria-label="Rule operator"
+        aria-label={`Rule ${index + 1} operator`}
         value={rule.operator}
         onChange={(event) =>
           onChange({ ...rule, operator: event.target.value as CloudCollectionOperator })
@@ -61,7 +62,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
       {spec.options ? (
         <select
           className="cloud-rule-select"
-          aria-label="Rule value"
+          aria-label={`Rule ${index + 1} value`}
           value={rule.value}
           onChange={(event) => onChange({ ...rule, value: event.target.value })}
         >
@@ -74,7 +75,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
       ) : (
         <input
           className="cloud-rule-value"
-          aria-label="Rule value"
+          aria-label={`Rule ${index + 1} value`}
           type={spec.kind === "number" ? "number" : "text"}
           inputMode={spec.kind === "number" ? "numeric" : undefined}
           placeholder={spec.placeholder ?? "value"}
@@ -226,6 +227,7 @@ export function CloudCollections({
               <RuleRow
                 key={index}
                 rule={rule}
+                index={index}
                 onChange={(next) => updateRule(index, next)}
                 onRemove={() => removeRule(index)}
               />

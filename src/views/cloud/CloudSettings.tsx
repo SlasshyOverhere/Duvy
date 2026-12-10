@@ -15,8 +15,8 @@ interface Draft {
   archiveCacheMaxGb: string;
   archiveCacheExpiryDays: string;
   resumePrompt: boolean;
-  preferredAudioLanguage: string;
-  preferredSubtitleLanguage: string;
+  driveClientSecret: string;
+  authServerUrl: string;
   tmdbApiKey: string;
 }
 
@@ -38,8 +38,8 @@ function toDraft(settings: CloudSettingsData): Draft {
     archiveCacheMaxGb: String(settings.archiveCacheMaxGb),
     archiveCacheExpiryDays: String(settings.archiveCacheExpiryDays),
     resumePrompt: settings.resumePrompt,
-    preferredAudioLanguage: settings.preferredAudioLanguage,
-    preferredSubtitleLanguage: settings.preferredSubtitleLanguage,
+    driveClientSecret: settings.driveClientSecret,
+    authServerUrl: settings.authServerUrl,
     tmdbApiKey: settings.tmdbApiKey,
   };
 }
@@ -60,10 +60,12 @@ function toPatch(settings: CloudSettingsData, draft: Draft): CloudSettingsPatch 
   const expiry = toNumber(draft.archiveCacheExpiryDays, settings.archiveCacheExpiryDays);
   if (expiry !== settings.archiveCacheExpiryDays) patch.archiveCacheExpiryDays = expiry;
   if (draft.resumePrompt !== settings.resumePrompt) patch.resumePrompt = draft.resumePrompt;
-  const audio = draft.preferredAudioLanguage.trim();
-  if (audio !== settings.preferredAudioLanguage) patch.preferredAudioLanguage = audio;
-  const subs = draft.preferredSubtitleLanguage.trim();
-  if (subs !== settings.preferredSubtitleLanguage) patch.preferredSubtitleLanguage = subs;
+  const broker = draft.authServerUrl.trim();
+  if (broker !== settings.authServerUrl) patch.authServerUrl = broker;
+  // Blank or the read mask means "keep the stored secret".
+  if (draft.driveClientSecret && draft.driveClientSecret !== settings.driveClientSecret) {
+    patch.driveClientSecret = draft.driveClientSecret;
+  }
   const tmdb = draft.tmdbApiKey.trim();
   if (tmdb !== settings.tmdbApiKey) patch.tmdbApiKey = tmdb;
   return patch;
@@ -129,15 +131,25 @@ export function CloudSettings() {
   const patch = useMemo(() => toPatch(saved, draft), [saved, draft]);
   const dirty = Object.keys(patch).length > 0;
 
+  // Boot loads settings behind this panel: adopt them until the viewer has
+  // actually edited something, instead of showing (and saving) defaults.
+  useEffect(() => {
+    if (!dirty) setDraft(toDraft(saved));
+    // Only a new saved snapshot resyncs; edits must not retrigger this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saved]);
+
   function setField<K extends keyof Draft>(key: K, value: Draft[K]) {
     setDraft((current) => ({ ...current, [key]: value }));
   }
 
   const problem = (): string | null => {
     const maxGb = Number(draft.archiveCacheMaxGb);
-    if (!Number.isFinite(maxGb) || maxGb < 0) return "Archive cache size cannot be negative.";
+    if (!Number.isInteger(maxGb) || maxGb < 0)
+      return "Archive cache size must be a whole number of GB.";
     const expiry = Number(draft.archiveCacheExpiryDays);
-    if (!Number.isFinite(expiry) || expiry < 0) return "Cache expiry cannot be negative.";
+    if (!Number.isInteger(expiry) || expiry < 0)
+      return "Cache expiry must be a whole number of days.";
     return null;
   };
 
@@ -565,30 +577,6 @@ export function CloudSettings() {
                 Check Drive for changes
               </Button>
             </div>
-
-            {cloud.scanBusy ? (
-              <div className="cloud-scan" role="status" aria-live="polite">
-                <span className="spinner" aria-hidden="true" />
-                <div className="cloud-scan-copy">
-                  <p>{cloud.scanStatus.message || "Scanning Google Drive…"}</p>
-                  <p className="cloud-scan-counts">
-                    {cloud.scanStatus.scanned.toLocaleString()} seen ·{" "}
-                    {cloud.scanStatus.indexed.toLocaleString()} indexed ·{" "}
-                    {cloud.scanStatus.skipped.toLocaleString()} skipped ·{" "}
-                    {cloud.scanStatus.failed.toLocaleString()} failed
-                  </p>
-                </div>
-                {cloud.scanStatus.running ? (
-                  <Button
-                    variant="text"
-                    icon="stop"
-                    onClick={() => void cloud.cancelScan()}
-                  >
-                    Cancel
-                  </Button>
-                ) : null}
-              </div>
-            ) : null}
           </>
         )}
       </Group>
@@ -675,8 +663,37 @@ export function CloudSettings() {
       </Group>
 
       <Group
+        title="Google sign-in"
+        hint="Direct sign-in runs on this machine with the built-in desktop client. A broker URL routes it through a hosted sign-in server instead."
+      >
+        <div className="field-grid">
+          <label className="field">
+            <span>Auth broker URL (optional)</span>
+            <input
+              value={draft.authServerUrl}
+              onChange={(event) => setField("authServerUrl", event.target.value)}
+              placeholder="Empty = direct sign-in"
+              spellCheck={false}
+              autoComplete="off"
+            />
+          </label>
+          <label className="field">
+            <span>OAuth client secret</span>
+            <input
+              type="password"
+              value={draft.driveClientSecret}
+              onChange={(event) => setField("driveClientSecret", event.target.value)}
+              placeholder="Leave blank to keep the saved secret"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+        </div>
+      </Group>
+
+      <Group
         title="Playback"
-        hint="Cloud playback uses Duvy's own player. Language fields take an ISO 639-2 code such as eng or jpn."
+        hint="Cloud playback uses Duvy's own player, language preferences included."
       >
         <Row
           title="Resume prompt"
@@ -689,26 +706,6 @@ export function CloudSettings() {
             />
           }
         />
-        <div className="field-grid">
-          <label className="field">
-            <span>Preferred audio language</span>
-            <input
-              value={draft.preferredAudioLanguage}
-              onChange={(event) => setField("preferredAudioLanguage", event.target.value)}
-              placeholder="eng"
-              spellCheck={false}
-            />
-          </label>
-          <label className="field">
-            <span>Preferred subtitle language</span>
-            <input
-              value={draft.preferredSubtitleLanguage}
-              onChange={(event) => setField("preferredSubtitleLanguage", event.target.value)}
-              placeholder="eng"
-              spellCheck={false}
-            />
-          </label>
-        </div>
       </Group>
 
       <Group
@@ -718,6 +715,7 @@ export function CloudSettings() {
         <label className="field">
           <span>TMDB API key</span>
           <input
+            type="password"
             value={draft.tmdbApiKey}
             onChange={(event) => setField("tmdbApiKey", event.target.value)}
             placeholder="Leave blank to use the built-in catalog"

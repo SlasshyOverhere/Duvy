@@ -140,6 +140,7 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
   const {
     available,
     drive,
+    stats,
     library,
     searchResults,
     searching,
@@ -341,6 +342,13 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
         <p className="cloud-toolbar-status" role="status" aria-live="polite">
           {isSearching ? "Searching…" : ""}
         </p>
+
+        {stats && !debounced && stats.movies + stats.shows > library.length ? (
+          <p className="cloud-hint">
+            Showing the first {library.length.toLocaleString()} of{" "}
+            {(stats.movies + stats.shows).toLocaleString()} titles. Use search to find the rest.
+          </p>
+        ) : null}
 
         <IconButton
           icon="refresh"

@@ -273,6 +273,8 @@ export function CloudShow() {
     scanAll,
     refreshSeries,
     closeShow,
+    loadShow,
+    error,
   } = cloud;
   const [refreshing, setRefreshing] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
@@ -380,12 +382,34 @@ export function CloudShow() {
             </div>
           </div>
         </header>
-      ) : (
+      ) : showLoading ? (
         <Loading variant="detail" label="Loading that show" />
+      ) : (
+        <EmptyState
+          icon="info"
+          title="Could not load that show"
+          body={error ?? "This series is no longer in Cloud."}
+          action={
+            <Button variant="primary" icon="refresh" onClick={() => void loadShow(showId)}>
+              Try again
+            </Button>
+          }
+        />
       )}
 
       {showLoading && showEpisodes.length === 0 ? (
         <Loading variant="list" label="Loading episodes" count={4} />
+      ) : seasons.length === 0 && error ? (
+        <EmptyState
+          icon="info"
+          title="Could not load those episodes"
+          body={error}
+          action={
+            <Button variant="primary" icon="refresh" onClick={() => void loadShow(showId)}>
+              Try again
+            </Button>
+          }
+        />
       ) : seasons.length === 0 ? (
         <EmptyState
           icon="episodes"

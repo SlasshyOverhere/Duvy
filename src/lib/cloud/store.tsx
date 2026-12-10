@@ -153,6 +153,8 @@ function normalizeSettings(value: unknown): CloudSettings {
   const base = DEFAULT_CLOUD_SETTINGS;
   return {
     driveClientId: readString(raw.driveClientId).trim() || base.driveClientId,
+    driveClientSecret: readString(raw.driveClientSecret, base.driveClientSecret),
+    authServerUrl: readString(raw.authServerUrl, base.authServerUrl),
     archiveCacheDir: readString(raw.archiveCacheDir, base.archiveCacheDir),
     archiveCacheMaxGb: readNumber(raw.archiveCacheMaxGb, base.archiveCacheMaxGb),
     archiveCacheExpiryDays: readNumber(
@@ -160,14 +162,6 @@ function normalizeSettings(value: unknown): CloudSettings {
       base.archiveCacheExpiryDays,
     ),
     resumePrompt: readBoolean(raw.resumePrompt, base.resumePrompt),
-    preferredAudioLanguage: readString(
-      raw.preferredAudioLanguage,
-      base.preferredAudioLanguage,
-    ),
-    preferredSubtitleLanguage: readString(
-      raw.preferredSubtitleLanguage,
-      base.preferredSubtitleLanguage,
-    ),
     tmdbApiKey: readString(raw.tmdbApiKey, base.tmdbApiKey),
   };
 }
@@ -292,6 +286,20 @@ function normalizeStats(value: unknown): CloudStats {
     episodes: readNumber(raw.episodes, 0),
     bytes: readNumber(raw.bytes, 0),
   };
+}
+
+/// One signature for "the library changed": shared by the poll tick and the
+/// event-driven reload so neither re-triggers the other for the same change.
+function librarySignature(statsRaw: unknown, recentRaw: unknown): string {
+  const counts = normalizeStats(statsRaw);
+  const recent = normalizeMediaList(recentRaw);
+  return [
+    counts.movies,
+    counts.shows,
+    counts.episodes,
+    counts.bytes,
+    recent.map((entry) => `${entry.id}@${entry.indexedAt ?? ""}`).join(","),
+  ].join("|");
 }
 
 function normalizeScanStatus(value: unknown): CloudScanStatus {
@@ -567,13 +575,16 @@ export interface CloudStore {
    */
   deleteFromDrive: (media: CloudMedia) => Promise<boolean>;
   /** Episodes of a show, without opening it (for the delete-selection modal). */
-  fetchEpisodes: (showId: number) => Promise<CloudMedia[]>;
+  fetchEpisodes: (showId: number) => Promise<CloudMedia[] | null>;
   /**
    * Permanently deletes the Drive files behind the selected episodes of a
    * show, after a summary confirm. Archive siblings share one file, so the
    * count is distinct files, not episodes.
    */
-  deleteEpisodesFromDrive: (show: CloudMedia, episodes: CloudMedia[]) => Promise<boolean>;
+  deleteEpisodesFromDrive: (
+    show: CloudMedia,
+    episodes: CloudMedia[],
+  ) => Promise<{ cancelled: boolean; deleted: number; failed: string[] }>;
 
   // --- Playback (P1) ---
   /** The media id whose stream is being prepared, or null. */
@@ -604,6 +615,7 @@ export interface CloudStore {
   ddlSources: DdlSource[];
   /** Indexed entries per source id, filled as each source is opened. */
   ddlMedia: Readonly<Record<string, CloudMedia[]>>;
+  ddlErrors: Readonly<Record<string, string>>;
   ddlLoading: boolean;
   /** A DDL command is in flight; its buttons should be disabled. */
   ddlBusy: boolean;
@@ -680,6 +692,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [resumeChoice, setResumeChoice] = useState<CloudPlayChoice | null>(null);
   const [ddlSources, setDdlSources] = useState<DdlSource[]>([]);
   const [ddlMedia, setDdlMedia] = useState<Record<string, CloudMedia[]>>({});
+  const [ddlErrors, setDdlErrors] = useState<Record<string, string>>({});
   const [ddlLoading, setDdlLoading] = useState(false);
   const [ddlBusy, setDdlBusy] = useState(false);
   const [ddlValidation, setDdlValidation] = useState<DdlValidation | null>(null);
@@ -708,6 +721,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const saveGen = useRef(0);
 
   // One generation per read group: only the newest response may land.
+  const notificationsGen = useRef(0);
+  const scanStatusGen = useRef(0);
+  const driveFoldersGen = useRef(0);
   const folderGen = useRef(0);
   const libraryGen = useRef(0);
   const rowsGen = useRef(0);
@@ -848,6 +864,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       if (mounted.current && run === folderGen.current) {
         foldersRef.current = next;
         setFolders(next);
+        setError(null);
       }
     } catch (e) {
       if (mounted.current && run === folderGen.current) {
@@ -860,9 +877,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const loadNotifications = useCallback(async (): Promise<void> => {
     if (!available) return;
+    const run = ++notificationsGen.current;
     try {
       const next = normalizeNotifications(await api.cloud.notifications());
-      if (mounted.current) setNotifications(next);
+      if (mounted.current && run === notificationsGen.current) setNotifications(next);
     } catch {
       // Advisory: the list refreshes again after the next scan.
     }
@@ -883,25 +901,29 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       fail(DESKTOP_ONLY);
       return;
     }
-    setDriveFoldersLoading(true);
+    const run = ++driveFoldersGen.current;
+    if (mounted.current) setDriveFoldersLoading(true);
     try {
       const next = normalizeDriveFolders(await api.cloud.driveFolders());
-      if (mounted.current) {
+      if (mounted.current && run === driveFoldersGen.current) {
         setDriveFolders(next);
         setError(null);
       }
     } catch (e) {
-      fail(errorMessage(e, "Could not list your Drive folders."));
+      if (mounted.current && run === driveFoldersGen.current) {
+        fail(errorMessage(e, "Could not list your Drive folders."));
+      }
     } finally {
-      if (mounted.current) setDriveFoldersLoading(false);
+      if (mounted.current && run === driveFoldersGen.current) setDriveFoldersLoading(false);
     }
   }, [available, fail]);
 
   const loadScanStatus = useCallback(async (): Promise<void> => {
     if (!available) return;
+    const run = ++scanStatusGen.current;
     try {
       const next = normalizeScanStatus(await api.cloud.scanStatus());
-      if (mounted.current) applyScanStatus(next);
+      if (mounted.current && run === scanStatusGen.current) applyScanStatus(next);
     } catch {
       // Advisory: a failed status read leaves the last known state in place.
     }
@@ -999,7 +1021,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       if (mounted.current) setLibraryLoading(true);
       try {
         const next = normalizeMediaList(await api.cloud.library(filter));
-        if (mounted.current && run === libraryGen.current) setLibrary(next);
+        if (mounted.current && run === libraryGen.current) {
+          setLibrary(next);
+          setError(null);
+        }
       } catch (e) {
         if (mounted.current && run === libraryGen.current) {
           fail(errorMessage(e, "Could not load the Cloud library."));
@@ -1254,11 +1279,13 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       // A silent background poll may be mid-flight (every few seconds); let
       // it finish instead of silently swallowing the user's Scan click.
       if (scanRunningRef.current && scanBackgroundRef.current) {
+        if (mounted.current) setScanPending(true);
         const deadline = Date.now() + 30_000;
-        while (scanRunningRef.current && Date.now() < deadline) {
+        while (mounted.current && scanRunningRef.current && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 250));
           await loadScanStatus();
         }
+        if (mounted.current) setScanPending(false);
       }
       if (scanPendingRef.current || scanRunningRef.current) return;
       scanPendingRef.current = true;
@@ -1468,6 +1495,12 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     setLibrary(swap);
     setShowEpisodes(swap);
     setRecentlyAdded(swap);
+    setSearchResults((current) => (current ? swap(current) : current));
+    setContinueWatching(swap);
+    setSelectedShow((current) => (current?.id === next.id ? next : current));
+    setDdlMedia((current) =>
+      Object.fromEntries(Object.entries(current).map(([id, rows]) => [id, swap(rows)])),
+    );
     setSelectedMedia((current) => (current?.id === next.id ? next : current));
   }, []);
 
@@ -1756,10 +1789,18 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         const next = normalizeMediaList(await api.cloud.ddlMedia(sourceId));
         if (mounted.current && gens.get(sourceId) === run) {
           setDdlMedia((current) => ({ ...current, [sourceId]: next }));
+          setDdlErrors((current) => {
+            if (!(sourceId in current)) return current;
+            const copy = { ...current };
+            delete copy[sourceId];
+            return copy;
+          });
         }
       } catch (e) {
         if (mounted.current && gens.get(sourceId) === run) {
-          fail(errorMessage(e, "Could not load that archive's entries."));
+          const message = errorMessage(e, "Could not load that archive's entries.");
+          fail(message);
+          setDdlErrors((current) => ({ ...current, [sourceId]: message }));
         }
       }
     },
@@ -2147,26 +2188,29 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   }, [mediaId]);
 
   const fetchEpisodes = useCallback(
-    async (showId: number): Promise<CloudMedia[]> => {
+    async (showId: number): Promise<CloudMedia[] | null> => {
       if (!available) {
         fail(DESKTOP_ONLY);
-        return [];
+        return null;
       }
       try {
         return normalizeMediaList(await api.cloud.episodes(showId));
       } catch (e) {
         fail(errorMessage(e, "Could not load those episodes."));
-        return [];
+        return null;
       }
     },
     [available, fail],
   );
 
   const deleteEpisodesFromDrive = useCallback(
-    async (show: CloudMedia, episodes: CloudMedia[]): Promise<boolean> => {
+    async (
+      show: CloudMedia,
+      episodes: CloudMedia[],
+    ): Promise<{ cancelled: boolean; deleted: number; failed: string[] }> => {
       if (!available) {
         fail(DESKTOP_ONLY);
-        return false;
+        return { cancelled: false, deleted: 0, failed: [DESKTOP_ONLY] };
       }
       // One Drive file per target: archive siblings share their archive.
       const targets = new Map<string, CloudMedia>();
@@ -2176,8 +2220,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         }
       }
       if (targets.size === 0) {
-        fail("None of the selected episodes has a Drive file to delete.");
-        return false;
+        const message = "None of the selected episodes has a Drive file to delete.";
+        fail(message);
+        return { cancelled: false, deleted: 0, failed: [message] };
       }
       const archiveCount = [...targets.values()].filter((target) => target.parentZipId).length;
       const body =
@@ -2192,7 +2237,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         confirmLabel: "Delete permanently",
         danger: true,
       });
-      if (!ok) return false;
+      if (!ok) return { cancelled: true, deleted: 0, failed: [] };
       let deleted = 0;
       const failed: string[] = [];
       for (const target of targets.values()) {
@@ -2218,27 +2263,57 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           `Deleted ${deleted} Drive file${deleted === 1 ? "" : "s"} for "${show.title}"`,
           "success",
         );
-        return true;
+        return { cancelled: false, deleted, failed: [] };
       }
+      // The caller renders the per-file failures inline; the banner keeps the
+      // summary for after the modal closes. (A toast would expire unseen
+      // behind the modal backdrop.)
       fail(
         `Could not delete ${failed.length} file${failed.length === 1 ? "" : "s"}: ${failed.join(", ")}`,
       );
-      notify(`Deleted ${deleted}, ${failed.length} could not be deleted`, "error");
-      return false;
+      return { cancelled: false, deleted, failed };
     },
     [available, closeMedia, confirm, fail, loadFolders, loadNotifications, notify, refreshLibrary],
   );
 
   /** Reloads every mounted Cloud view after the backend changed library rows. */
+  const reloadRunning = useRef(false);
+  const reloadQueued = useRef(false);
   const reloadLibraryViews = useCallback(async (): Promise<void> => {
-    const jobs: Promise<unknown>[] = [refreshLibrary(), loadFolders()];
-    if (showIdRef.current !== null) {
-      jobs.push(loadShowEpisodes(showIdRef.current, false));
+    // Coalesce bursts (scan events land per batch): one run in flight, at
+    // most one queued behind it.
+    if (reloadRunning.current) {
+      reloadQueued.current = true;
+      return;
     }
-    if (mediaIdRef.current !== null) {
-      jobs.push(loadMedia(mediaIdRef.current));
+    reloadRunning.current = true;
+    try {
+      const jobs: Promise<unknown>[] = [refreshLibrary(), loadFolders()];
+      if (showIdRef.current !== null) {
+        jobs.push(loadShowEpisodes(showIdRef.current, false));
+      }
+      if (mediaIdRef.current !== null) {
+        jobs.push(loadMedia(mediaIdRef.current));
+      }
+      await Promise.allSettled(jobs);
+      // Re-stamp the poll signature so the 2s tick does not reload again for
+      // the same change the event already delivered.
+      try {
+        const [statsRaw, recentRaw] = await Promise.all([
+          api.cloud.stats(),
+          api.cloud.recentlyAdded(ROW_LIMIT),
+        ]);
+        librarySigRef.current = librarySignature(statsRaw, recentRaw);
+      } catch {
+        // Advisory: the next tick reconciles.
+      }
+    } finally {
+      reloadRunning.current = false;
+      if (reloadQueued.current) {
+        reloadQueued.current = false;
+        void reloadLibraryViews();
+      }
     }
-    await Promise.allSettled(jobs);
   }, [loadFolders, loadMedia, loadShowEpisodes, refreshLibrary]);
 
   const deleteFromDrive = useCallback(
@@ -2324,7 +2399,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     if (!available) return;
     let ticking = false;
     const tick = async (): Promise<void> => {
-      if (ticking || !mounted.current || !driveRef.current.connected) return;
+      if (ticking || !mounted.current || document.hidden || !driveRef.current.connected) return;
       ticking = true;
       try {
         const [statsRaw, recentRaw] = await Promise.all([
@@ -2332,15 +2407,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           api.cloud.recentlyAdded(ROW_LIMIT),
         ]);
         if (!mounted.current) return;
-        const counts = normalizeStats(statsRaw);
-        const recent = normalizeMediaList(recentRaw);
-        const sig = [
-          counts.movies,
-          counts.shows,
-          counts.episodes,
-          counts.bytes,
-          recent.map((entry) => `${entry.id}@${entry.indexedAt ?? ""}`).join(","),
-        ].join("|");
+        const sig = librarySignature(statsRaw, recentRaw);
         if (librarySigRef.current === sig) return;
         const first = librarySigRef.current === null;
         librarySigRef.current = sig;
@@ -2452,7 +2519,9 @@ export function CloudProvider({ children }: { children: ReactNode }) {
             receivedBytes: patch.received > 0 ? patch.received : job.receivedBytes,
             totalBytes: patch.total > 0 ? patch.total : job.totalBytes,
             speedBytes: isDownloadActive(patch.status) ? patch.speed : 0,
-            updatedAt: Date.now(),
+            // Progress patches must not re-sort the list under the pointer;
+            // only a status change earns a fresh timestamp.
+            updatedAt: patch.status !== job.status ? Date.now() : job.updatedAt,
           };
         });
         return found ? next : current;
@@ -2561,6 +2630,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       cleanupCache,
       ddlSources,
       ddlMedia,
+      ddlErrors,
       ddlLoading,
       ddlBusy,
       ddlValidation,
@@ -2659,6 +2729,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       cleanupCache,
       ddlSources,
       ddlMedia,
+      ddlErrors,
       ddlLoading,
       ddlBusy,
       ddlValidation,
