@@ -130,14 +130,33 @@ impl Settings {
         if self.source_sort != "size" && self.source_sort != "addon" {
             self.source_sort = "size".into();
         }
+        if !matches!(self.preferred_quality.as_str(), "auto" | "4k" | "1080p" | "720p") {
+            self.preferred_quality = "auto".into();
+        }
+        // An unknown unit would silently fall into the megabyte branch.
+        for unit in [&mut self.buffer_forward_unit, &mut self.buffer_backward_unit] {
+            if !matches!(unit.as_str(), "sec" | "min" | "mb" | "gb") {
+                *unit = "mb".into();
+            }
+        }
         self.seek_step = self.seek_step.clamp(1, 600);
         self.home_rows_limit = self.home_rows_limit.clamp(1, 24);
         // Megabyte maths in the player multiplies these by up to 1024.
         self.buffer_forward_value = self.buffer_forward_value.clamp(1, 65_536);
         self.buffer_backward_value = self.buffer_backward_value.clamp(1, 65_536);
+        // Bound every free-form string so a stored blob stays small.
+        cap(&mut self.tmdb_api_key, 1024);
+        cap(&mut self.nuvio_api_key, 512);
+        cap(&mut self.nuvio_base_url, 2048);
+        cap(&mut self.ignored_update_version, 128);
+        cap(&mut self.subtitle_language, 64);
+        cap(&mut self.audio_language, 64);
+        cap(&mut self.accent, 64);
     }
 
     pub fn save(&self, conn: &Connection) -> Result<(), String> {
+        let mut clean = self.clone();
+        clean.sanitize();
         // Never replace a row we could not read with the defaults we fell back
         // to - unless the credential itself is gone, in which case the value
         // is provably lost and refusing would brick the install in onboarding.
@@ -150,11 +169,25 @@ impl Settings {
                 ));
             }
         }
-        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let value = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
         db::write_settings(conn, &value).map_err(|e| e.to_string())
     }
 
     pub fn apply_patch(&mut self, patch: Value) -> Result<(), String> {
+        // A mistyped key must fail loudly instead of silently not applying.
+        let Some(patch_obj) = patch.as_object() else {
+            return Err("settings patch must be an object".into());
+        };
+        let known: Vec<String> = serde_json::to_value(Settings::default())
+            .ok()
+            .and_then(|value| value.as_object().map(|obj| obj.keys().cloned().collect()))
+            .unwrap_or_default();
+        if let Some(unknown) = patch_obj
+            .keys()
+            .find(|key| !known.iter().any(|known_key| known_key == *key))
+        {
+            return Err(format!("unknown setting: {unknown}"));
+        }
         let merged = merge(
             serde_json::to_value(&self).map_err(|e| e.to_string())?,
             patch,
@@ -201,6 +234,12 @@ pub fn invalidate(state: &AppState) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.0 = cache.0.wrapping_add(1);
     cache.1 = None;
+}
+
+fn cap(value: &mut String, max_chars: usize) {
+    if value.chars().count() > max_chars {
+        *value = value.chars().take(max_chars).collect();
+    }
 }
 
 /// One bad field keeps its default instead of resetting the whole object.

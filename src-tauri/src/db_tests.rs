@@ -1165,6 +1165,21 @@ fn a_fresh_install_is_not_an_unreadable_row() {
 }
 
 #[test]
+fn settings_enums_and_patch_shapes_are_validated() {
+    let mut settings = Settings::default();
+    settings.preferred_quality = "8k".into();
+    settings.buffer_forward_unit = "secs".into();
+    settings.apply_patch(json!({ "accent": "ember" })).expect("valid patch");
+    assert_eq!(settings.preferred_quality, "auto");
+    assert_eq!(settings.buffer_forward_unit, "mb");
+
+    let before = settings.clone();
+    assert!(settings.apply_patch(json!({ "accnet": "ember" })).is_err(), "typo key");
+    assert!(settings.apply_patch(json!("nope")).is_err(), "non-object patch");
+    assert_eq!(settings.accent, before.accent, "rejected patches change nothing");
+}
+
+#[test]
 fn a_bad_settings_field_keeps_its_default_without_losing_the_rest() {
     let temp = TempDb::new();
     let conn = temp.open();
