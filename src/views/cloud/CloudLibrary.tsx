@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
 import {
   MAX_COLLECTIONS,
@@ -135,6 +135,8 @@ function LibraryCard({
   );
 }
 
+const MemoLibraryCard = memo(LibraryCard);
+
 export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void }) {
   const cloud = useCloud();
   const {
@@ -195,23 +197,29 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
     setCollections(capped);
   };
 
-  const savePins = (next: string[]) => {
+  const savePins = useCallback((next: string[]) => {
     const capped = next.slice(0, MAX_PINS);
     writePins(capped);
     setPins(capped);
-  };
+  }, []);
 
-  const togglePinFor = (media: CloudMedia) => {
-    savePins(togglePin(pins, cloudMediaKey(media)));
-  };
+  const togglePinFor = useCallback(
+    (media: CloudMedia) => {
+      savePins(togglePin(pins, cloudMediaKey(media)));
+    },
+    [pins, savePins],
+  );
 
-  const open = (media: CloudMedia) => {
-    if (media.mediaType === "tvshow") void loadShow(media.id, media);
-    else {
-      closeShow();
-      void loadMedia(media.id, media);
-    }
-  };
+  const open = useCallback(
+    (media: CloudMedia) => {
+      if (media.mediaType === "tvshow") void loadShow(media.id, media);
+      else {
+        closeShow();
+        void loadMedia(media.id, media);
+      }
+    },
+    [closeShow, loadMedia, loadShow],
+  );
 
   if (!available) {
     return (
@@ -405,7 +413,7 @@ export function CloudLibrary({ onOpenSettings }: { onOpenSettings: () => void })
         <div className="cloud-poster-grid" role="list" aria-label="Cloud library">
           {items.map((media) => (
             <div className="cloud-poster-cell" role="listitem" key={media.id}>
-              <LibraryCard
+              <MemoLibraryCard
                 media={media}
                 onOpen={open}
                 pinned={pinSet.has(cloudMediaKey(media))}

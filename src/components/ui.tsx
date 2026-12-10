@@ -371,6 +371,7 @@ export function Button({
   "aria-controls": ariaControls,
   "aria-pressed": ariaPressed,
   "aria-haspopup": ariaHaspopup,
+  autoFocus,
 }: {
   children?: ReactNode;
   onClick?: () => void;
@@ -384,6 +385,7 @@ export function Button({
   "aria-controls"?: string;
   "aria-pressed"?: boolean;
   "aria-haspopup"?: boolean | "menu" | "dialog" | "true" | "false";
+  autoFocus?: boolean;
 }) {
   return (
     <button
@@ -396,6 +398,7 @@ export function Button({
       aria-controls={ariaControls}
       aria-pressed={ariaPressed}
       aria-haspopup={ariaHaspopup}
+      autoFocus={autoFocus}
     >
       {icon ? <Icon name={icon} size={17} /> : null}
       {children ? <span>{children}</span> : null}

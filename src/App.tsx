@@ -95,7 +95,11 @@ function Toasts() {
   return (
     <div className="toasts" role="status" aria-live="polite">
       {toasts.map((toast) => (
-        <div key={toast.id} className={`toast toast-${toast.tone}`}>
+        <div
+          key={toast.id}
+          className={`toast toast-${toast.tone}`}
+          role={toast.tone === "error" ? "alert" : undefined}
+        >
           <Icon
             name={toast.tone === "success" ? "check" : toast.tone === "error" ? "alert" : "info"}
             size={16}

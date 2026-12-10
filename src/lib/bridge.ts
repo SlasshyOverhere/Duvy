@@ -11,7 +11,6 @@ import type {
   CloudNotification,
   CloudLibraryFilter,
   CloudMedia,
-  CloudResume,
   CloudScanStatus,
   CloudSettings,
   CloudStats,
@@ -651,7 +650,6 @@ export const api = {
     setKey: (provider: string, key: string) =>
       call<null>("set_key", { provider, key }),
     resolve: (url: string) => call<string>("resolve", { url }),
-    checkCache: (source: string) => call<boolean>("check_cache", { source }),
   },
 
   trakt: {
@@ -737,7 +735,6 @@ export const api = {
     cacheCleanup: () => call<CloudCacheInfo>("cloud_cache_cleanup"),
 
     // --- Progress and metadata (P1) ---
-    resumeInfo: (id: number) => call<CloudResume>("cloud_resume_info", { id }),
     updateProgress: (id: number, position: number, duration: number) =>
       call<null>("cloud_update_progress", { id, position, duration }),
     clearProgress: (id: number) => call<null>("cloud_clear_progress", { id }),

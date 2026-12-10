@@ -1084,9 +1084,15 @@
   transition: border-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 
+.cloud-poster-cell {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+
 .cloud-search:focus-within {
   border-color: var(--line-strong);
   color: var(--muted);
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .cloud-search input {
@@ -2867,6 +2873,8 @@
 .cloud-rule-select:focus-visible,
 .cloud-rule-value:focus-visible {
   border-color: var(--line-strong);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .cloud-collection-name input::placeholder,

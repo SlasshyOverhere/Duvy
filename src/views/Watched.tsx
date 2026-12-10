@@ -291,7 +291,10 @@ export function WatchedView() {
                     >
                       {day ? (
                         <>
-                          <span className="calendar-day-num">{day}</span>
+                          <span className="calendar-day-num">
+                            {day}
+                            {isToday ? <span className="sr-only"> (today)</span> : null}
+                          </span>
                           {shown.map((item) => {
                             const title = titleOf(item);
                             const code = episodeCode(item);

@@ -304,7 +304,7 @@ export function CloudCollections({
                         <Button variant="danger" onClick={() => remove(collection.id)}>
                           Delete
                         </Button>
-                        <Button variant="text" onClick={() => setConfirmId(null)}>
+                        <Button variant="text" autoFocus onClick={() => setConfirmId(null)}>
                           Cancel
                         </Button>
                       </>

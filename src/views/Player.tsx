@@ -2671,7 +2671,7 @@ export function PlayerView() {
       ["I", "Stream info"],
       ["F", "Fullscreen"],
       ["?", "This sheet"],
-      ["Esc", "Close a panel, or leave"],
+      ["Esc", "Close a panel"],
     ],
     [step],
   );
@@ -2882,6 +2882,9 @@ export function PlayerView() {
         setCtxMenu({ x: event.clientX, y: event.clientY });
       }}
       onKeyDown={(event) => {
+        // Any key wakes the chrome: hidden controls leave the tab order, so
+        // a keyboard-only viewer needs a side-effect-free way to reach them.
+        if (!locked) bump();
         // Keyboard path to the same menu: ContextMenu key or Shift+F10.
         if (locked) return;
         if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;

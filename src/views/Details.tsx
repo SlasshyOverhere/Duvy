@@ -463,7 +463,7 @@ export function DetailsView({
               const at = menuFromKey(event);
               if (at) setMenu({ ...at, video });
             }}
-            aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}`}
+            aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}${done ? " (watched)" : entry ? " (in progress)" : ""}`}
           >
             <Thumb
               className="episode-thumb"

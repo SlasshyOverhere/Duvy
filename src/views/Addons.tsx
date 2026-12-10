@@ -309,7 +309,7 @@ export function AddonsPanel() {
                     >
                       {pending ? "Removing…" : "Remove"}
                     </Button>
-                    <Button disabled={pendingAny} onClick={() => setConfirmUrl(null)}>
+                    <Button disabled={pendingAny} autoFocus onClick={() => setConfirmUrl(null)}>
                       Cancel
                     </Button>
                   </>

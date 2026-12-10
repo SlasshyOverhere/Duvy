@@ -264,11 +264,27 @@ export function StreamDrawer({
   // Tab stays inside it: it is a modal surface, so the page behind is off limits.
   useEffect(() => {
     if (!open) return;
+    // aria-modal is a promise: inert everything beside the drawer root so
+    // assistive tech and clicks cannot reach the page behind it.
+    const root = drawerRef.current?.parentElement;
+    const hidden: HTMLElement[] = [];
+    if (root) {
+      for (let el: HTMLElement | null = root; el && el !== document.body; el = el.parentElement) {
+        for (const sibling of Array.from(el.parentElement?.children ?? [])) {
+          if (sibling === el || !(sibling instanceof HTMLElement) || sibling.inert) continue;
+          sibling.inert = true;
+          hidden.push(sibling);
+        }
+      }
+    }
     const opener = document.activeElement as HTMLElement | null;
     // The panel takes focus, not its close button: a dialog that opens with an
     // amber ring on the X reads as an error the moment it appears.
     drawerRef.current?.focus({ preventScroll: true });
     return () => {
+      hidden.forEach((el) => {
+        el.inert = false;
+      });
       opener?.focus?.();
     };
   }, [open]);

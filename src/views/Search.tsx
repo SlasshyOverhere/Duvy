@@ -360,7 +360,9 @@ export function SearchView({ query }: { query?: string }) {
           : error && results.length === 0
             ? `Search failed for ${activeQuery}`
             : loading || waiting
-              ? `Searching for ${activeQuery}`
+              ? results.length > 0
+                ? `Searching for ${activeQuery} — ${results.length} found so far`
+                : `Searching for ${activeQuery}`
               : `${results.length} ${results.length === 1 ? "result" : "results"} for ${activeQuery}`}
       </p>
 
