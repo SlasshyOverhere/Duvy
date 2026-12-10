@@ -1071,6 +1071,23 @@ async fn repair_pass(
         if !seen_files.insert(file_id.clone()) {
             continue;
         }
+        // Budget before any network call: rows whose repair attempts are
+        // spent must not cost a Drive fetch on every 5s poll.
+        if !force_repair {
+            let spent = [format!("repair:{file_id}"), format!("repair-archive:{file_id}")]
+                .iter()
+                .any(|key| {
+                    let conn = state.db.conn();
+                    library::kv_get(&conn, key)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .is_some_and(|attempts| attempts >= 3)
+                });
+            if spent {
+                continue;
+            }
+        }
         if let Ok(file) = drive::file_meta(state, &file_id).await {
             let root = row.folder_id.unwrap_or_else(|| "root".to_string());
             match classify(&file) {
@@ -1294,7 +1311,7 @@ async fn index_archive(
     {
         let conn = state.db.conn();
         library::upsert_zip_archive(&conn, &record)?;
-        library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
+        library::stamp_parse_version(&conn, &file.id)?;
         let mut rows = Vec::new();
         for entry in &entries {
             if state.cloud.scan.cancelled() {
@@ -1428,7 +1445,7 @@ async fn index_archive(
     // Short DB scope: no await while the connection is held.
     let conn = state.db.conn();
     library::upsert_zip_archive(&conn, &record)?;
-    library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
+    library::stamp_parse_version(&conn, &file.id)?;
     let mut rows = Vec::new();
     let mut episode_metadata = Vec::new();
     for (entry, show, playable) in enriched {
@@ -1681,7 +1698,11 @@ async fn sync_changes(
             }
             index_candidates(app, state, candidates, &mut report, force_repair).await?;
             repair_pass(app, state, &mut report, force_repair).await?;
-            if let Some(token) = new_token {
+            // A cancelled batch must not consume its changes token: the same
+            // batch is re-fetched next poll and every write is idempotent.
+            if let Some(token) = new_token
+                && !state.cloud.scan.cancelled()
+            {
                 let conn = state.db.conn();
                 library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
             }
@@ -1755,6 +1776,7 @@ pub async fn cloud_check_changes(
 pub(crate) async fn background_poll(app: AppHandle) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let mut last_error: Option<String> = None;
+    let mut failures: u64 = 0;
     loop {
         let state = app.state::<AppState>();
         let interval: u64 = 5;
@@ -1767,6 +1789,7 @@ pub(crate) async fn background_poll(app: AppHandle) {
             match run_scan(&app, &state, ScanScope::Changes, true).await {
                 Ok(reports) => {
                     last_error = None;
+                    failures = 0;
                     let indexed: i64 = reports.iter().map(|report| report.indexed).sum();
                     let failed: i64 = reports.iter().map(|report| report.failed).sum();
                     if indexed > 0 {
@@ -1797,14 +1820,23 @@ pub(crate) async fn background_poll(app: AppHandle) {
                     }
                 }
                 Err(error) => {
-                    if error != SCAN_LOCKED && last_error.as_deref() != Some(error.as_str()) {
-                        eprintln!("[cloud bg] poll error: {error}");
+                    if error != SCAN_LOCKED {
+                        failures = failures.saturating_add(1).min(6);
+                        if last_error.as_deref() != Some(error.as_str()) {
+                            eprintln!("[cloud bg] poll error: {error}");
+                        }
                     }
                     last_error = Some(error);
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        // Back off while Drive keeps failing instead of hammering quota.
+        let backoff = if failures == 0 {
+            interval
+        } else {
+            (interval << failures).min(300)
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
     }
 }
 

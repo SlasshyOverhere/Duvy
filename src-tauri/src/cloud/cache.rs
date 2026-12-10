@@ -310,14 +310,15 @@ impl ArchiveCache {
         for item in items.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().to_string();
-            let is_temp = name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX);
+            let is_temp = (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
+                && is_cache_media_name(&name);
             if is_temp {
                 if !active.contains(&path) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
             }
-            if name.ends_with(META_SUFFIX) {
+            if name.ends_with(META_SUFFIX) && is_cache_media_name(&name) {
                 let media = name
                     .strip_suffix(META_SUFFIX)
                     .map(|stem| directory.join(stem))
@@ -387,6 +388,16 @@ impl Drop for Prepare {
     }
 }
 
+/// Cache media files are named by their SHA-256 key. Anything else in a
+/// user-chosen cache directory is the user's own file and is never touched.
+fn is_cache_media_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    stem.len() == 64
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 fn collect(config: &CacheConfig) -> Result<Vec<CacheEntry>, String> {
     let directory = &config.directory;
     if !directory.exists() {
@@ -405,6 +416,7 @@ fn collect(config: &CacheConfig) -> Result<Vec<CacheEntry>, String> {
         if name.ends_with(META_SUFFIX)
             || name.ends_with(PART_SUFFIX)
             || name.ends_with(DOWNLOAD_SUFFIX)
+            || !is_cache_media_name(&name)
         {
             continue;
         }
@@ -686,14 +698,19 @@ mod tests {
         let now = now_unix();
         let playing = seed(&config, &key("playing.mkv"), 10, now);
         let idle = seed(&config, &key("idle.mkv"), 10, now);
-        let orphan_meta = with_suffix(&config.directory.join("gone.mkv"), META_SUFFIX);
+        let orphan_meta =
+            with_suffix(&config.directory.join(key("gone.mkv").file_name()), META_SUFFIX);
         std::fs::write(&orphan_meta, b"{}").unwrap();
-        let stale_part = config.directory.join("stale.mkv.part");
+        let stale_part =
+            with_suffix(&config.directory.join(key("stale.mkv").file_name()), PART_SUFFIX);
+        let foreign_part = config.directory.join("keep-me.txt.part");
+        std::fs::write(&foreign_part, b"user file").unwrap();
         std::fs::write(&stale_part, b"x").unwrap();
         cache.pin(&playing);
 
         cache.cleanup(&config).unwrap();
         assert!(!stale_part.exists());
+        assert!(foreign_part.exists(), "user files in the folder are never swept");
         assert!(!orphan_meta.exists());
         assert!(playing.exists());
         assert!(idle.exists());

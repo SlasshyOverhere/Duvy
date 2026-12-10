@@ -621,7 +621,7 @@ fn archive_indexed_current_skips_unchanged_archives_only() {
         ..archive::ZipArchiveRecord::default()
     };
     assert!(!library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
-    library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION).unwrap();
+    library::stamp_parse_version(&conn, "archive-9").unwrap();
     library::upsert_zip_archive(&conn, &record).unwrap();
     assert!(library::archive_indexed_current(&conn, "archive-9", Some(4096)).unwrap());
     assert!(library::archive_indexed_current(&conn, "archive-9", None).unwrap());

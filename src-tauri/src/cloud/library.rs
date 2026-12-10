@@ -772,15 +772,24 @@ pub(crate) fn archive_id_for_media(
 /// Parser version stamped into `cloud_kv` after every successful archive
 /// indexing. Bump when title parsing changes so old archives re-index once
 /// instead of keeping titles parsed by the old rules forever.
-pub(crate) const PARSE_VERSION_KEY: &str = "parse_version";
 pub(crate) const PARSE_VERSION: &str = "8";
+
+fn parse_version_key(archive_id: &str) -> String {
+    format!("parse_version:{archive_id}")
+}
+
+/// Stamps the parse version for ONE archive. A single global stamp let the
+/// first archive after an upgrade flip the flag for every other archive.
+pub(crate) fn stamp_parse_version(conn: &Connection, archive_id: &str) -> Result<(), String> {
+    kv_set(conn, &parse_version_key(archive_id), PARSE_VERSION)
+}
 
 pub(crate) fn archive_indexed_current(
     conn: &Connection,
     archive_id: &str,
     size: Option<u64>,
 ) -> Result<bool, String> {
-    if kv_get(conn, PARSE_VERSION_KEY)?.as_deref() != Some(PARSE_VERSION) {
+    if kv_get(conn, &parse_version_key(archive_id))?.as_deref() != Some(PARSE_VERSION) {
         return Ok(false);
     }
     let row = conn
@@ -889,7 +898,8 @@ pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, 
                     OR lower(m.title) LIKE '%atmos%'
                     OR lower(m.title) LIKE '%remux%'
                )
-             ORDER BY m.id",
+             ORDER BY m.id
+             LIMIT 50",
         )
         .map_err(|error| error.to_string())?;
     let rows = stmt
