@@ -827,7 +827,11 @@ async fn run_job(
                 .map_err(|error| format!("Could not read the downloaded range: {error}"))?;
             let output = std::fs::File::create(&part)
                 .map_err(|error| format!("Could not open the download file: {error}"))?;
-            let mut writer = std::io::BufWriter::new(output);
+            let flag = Arc::clone(cancel);
+            let mut writer =
+                archive::CancelWriter::new(std::io::BufWriter::new(output), move || {
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                });
             archive::extract_entry(
                 std::io::BufReader::new(input),
                 &mut writer,
@@ -852,6 +856,7 @@ async fn run_job(
                 &extract.entry,
                 None,
                 &mut writer,
+                &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
             )
             .await?;
             writer

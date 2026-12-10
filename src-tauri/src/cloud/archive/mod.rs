@@ -184,6 +184,41 @@ pub(crate) async fn analyze_archive(
 }
 
 /// Extracts one entry of an extract-only archive (`METHOD_EXTRACT_ONLY`).
+/// Writer that fails once a cancellation condition flips, so extraction
+/// stops promptly instead of running to completion and being discarded.
+pub(crate) struct CancelWriter<W: std::io::Write, F: FnMut() -> bool> {
+    inner: W,
+    cancelled: F,
+}
+
+impl<W: std::io::Write, F: FnMut() -> bool> CancelWriter<W, F> {
+    pub(crate) fn new(inner: W, cancelled: F) -> Self {
+        Self { inner, cancelled }
+    }
+}
+
+impl<W: std::io::Write, F: FnMut() -> bool> std::io::Write for CancelWriter<W, F> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if (self.cancelled)() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        self.inner.flush()
+    }
+}
+
 pub(crate) async fn extract_only_entry(
     state: &AppState,
     archive_id: &str,
@@ -191,15 +226,17 @@ pub(crate) async fn extract_only_entry(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn std::io::Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let reader = DriveReader {
         state,
         file_id: archive_id,
     };
+    let mut guarded = CancelWriter::new(out, cancel);
     match format {
-        "rar" => rar::extract_entry(&reader, entry, password, out).await,
-        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, out).await,
-        "7z" => sevenz::extract_entry(&reader, entry, password, out).await,
+        "rar" => rar::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
+        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, &mut guarded).await,
+        "7z" => sevenz::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
         other => Err(format!(
             "Extracting from {other} archives is not supported here."
         )),

@@ -50,7 +50,7 @@ pub(crate) async fn analyze(
     if later_volume_hint(&file.name) {
         return Err(MULTI_VOLUME_MESSAGE.into());
     }
-    let source = download_archive(reader, file_size).await?;
+    let source = download_archive(reader, file_size, &|| false).await?;
     analyze_path(&source.path, &file.id, &file.name, password)
 }
 
@@ -60,6 +60,7 @@ pub(crate) async fn extract_entry(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let file = drive::file_meta(reader.state, reader.file_id).await?;
     let file_size = file
@@ -68,7 +69,7 @@ pub(crate) async fn extract_entry(
     if later_volume_hint(&file.name) {
         return Err(MULTI_VOLUME_MESSAGE.into());
     }
-    let source = download_archive(reader, file_size).await?;
+    let source = download_archive(reader, file_size, cancel).await?;
     extract_path(&source.path, entry, password, out)
 }
 
@@ -132,6 +133,7 @@ fn ensure_archive_size(size: u64) -> Result<(), String> {
 async fn download_archive<R: RangeReader>(
     reader: &R,
     file_size: u64,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<TempFile, String> {
     ensure_archive_size(file_size)?;
     let temp = TempFile::new("source", "rar");
@@ -141,6 +143,9 @@ async fn download_archive<R: RangeReader>(
 
     let mut start = 0u64;
     while start < file_size {
+        if cancel() {
+            return Err("The download was cancelled.".into());
+        }
         let end = start
             .saturating_add(RANGE_CHUNK_BYTES)
             .min(file_size)

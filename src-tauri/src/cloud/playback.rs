@@ -458,7 +458,9 @@ async fn download_and_extract(
             .map_err(|error| format!("Could not read the Cloud cache file: {error}"))?;
         let output = std::fs::File::create(prepare.part_path())
             .map_err(|error| format!("Could not open the Cloud cache file: {error}"))?;
-        let mut writer = std::io::BufWriter::new(output);
+        let mut writer = archive::CancelWriter::new(std::io::BufWriter::new(output), || {
+            prepare.is_cancelled()
+        });
         archive::extract_entry(
             std::io::BufReader::new(input),
             &mut writer,
@@ -538,6 +540,7 @@ async fn prepare_extract_only(
             &indexed,
             None,
             &mut writer,
+            &|| prepare.is_cancelled(),
         )
         .await?;
         writer

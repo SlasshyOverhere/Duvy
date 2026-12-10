@@ -40,12 +40,13 @@ pub(crate) async fn extract_entry(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let file = drive::file_meta(reader.state, reader.file_id).await?;
     let file_size = file
         .size
         .ok_or_else(|| "Google Drive did not report the archive size.".to_string())?;
-    extract_entry_with(reader, file_size, entry, password, out).await
+    extract_entry_with(reader, file_size, entry, password, out, cancel).await
 }
 
 async fn analyze_with<R: RangeReader>(
@@ -55,7 +56,7 @@ async fn analyze_with<R: RangeReader>(
     file_size: u64,
     password: Option<&str>,
 ) -> Result<ArchiveAnalysis, String> {
-    let temp = download_archive(reader, file_size).await?;
+    let temp = download_archive(reader, file_size, &|| false).await?;
     let archive_reader = SevenZReader::open(&temp.path, password_of(password))
         .map_err(|error| archive_error(error, password))?;
     let archive = archive_reader.archive();
@@ -89,9 +90,10 @@ async fn extract_entry_with<R: RangeReader>(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let limit = entry.uncompressed_size.min(super::MAX_EXTRACTED_BYTES);
-    let temp = download_archive(reader, archive_size).await?;
+    let temp = download_archive(reader, archive_size, cancel).await?;
     let mut archive_reader = SevenZReader::open(&temp.path, password_of(password))
         .map_err(|error| archive_error(error, password))?;
 
@@ -268,7 +270,11 @@ fn archive_error(error: sevenz_rust::Error, password: Option<&str>) -> String {
 
 /// Downloads the whole archive by ranges into a temp file, never allocating
 /// from the reported size.
-async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempArchive, String> {
+async fn download_archive<R: RangeReader>(
+    reader: &R,
+    size: u64,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<TempArchive, String> {
     if size == 0 {
         return Err("The 7z archive is empty.".into());
     }
@@ -282,6 +288,9 @@ async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempA
     let (temp, mut file) = TempArchive::create()?;
     let mut offset = 0u64;
     while offset < size {
+        if cancel() {
+            return Err("The download was cancelled.".into());
+        }
         let end = offset.saturating_add(DOWNLOAD_CHUNK).min(size) - 1;
         let bytes = reader
             .read_range(offset, end)
@@ -497,7 +506,7 @@ mod tests {
             .unwrap();
 
         let mut out = Vec::new();
-        extract_entry_with(&reader, size, target, None, &mut out)
+        extract_entry_with(&reader, size, target, None, &mut out, &|| false)
             .await
             .unwrap();
         assert_eq!(out, b"second episode!");
@@ -515,7 +524,7 @@ mod tests {
         limited.uncompressed_size = 3;
 
         let mut out = Vec::new();
-        let error = extract_entry_with(&reader, size, &limited, None, &mut out)
+        let error = extract_entry_with(&reader, size, &limited, None, &mut out, &|| false)
             .await
             .unwrap_err();
         assert!(error.contains("declared"), "{error}");
@@ -525,11 +534,11 @@ mod tests {
     #[tokio::test]
     async fn the_download_cap_and_empty_archives_are_refused() {
         let reader = MemoryReader::new(Vec::new());
-        let too_big = download_archive(&reader, MAX_ARCHIVE_DOWNLOAD_BYTES + 1)
+        let too_big = download_archive(&reader, MAX_ARCHIVE_DOWNLOAD_BYTES + 1, &|| false)
             .await
             .unwrap_err();
         assert!(too_big.contains("download cap"), "{too_big}");
-        let empty = download_archive(&reader, 0).await.unwrap_err();
+        let empty = download_archive(&reader, 0, &|| false).await.unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
     }
 
