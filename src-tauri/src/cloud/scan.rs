@@ -590,8 +590,7 @@ async fn scan_folder(
             }
             .unwrap_or_else(|| folder.folder_id.clone());
             report.scanned += 1;
-            let tracked_root: HashSet<String> =
-                [folder.folder_id.clone()].into_iter().collect();
+            let tracked_root: HashSet<String> = [root.clone()].into_iter().collect();
             let folders = ancestor_names(state, &file, &tracked_root, &mut names_cache).await;
             retry_candidates.push(Candidate { file, folders, root });
         }
@@ -1192,7 +1191,7 @@ async fn repair_pass(
     }
     let rows = {
         let conn = state.db.conn();
-        library::suspicious_top_level(&conn)?
+        library::suspicious_top_level(&conn, !force_repair)?
     };
     if rows.is_empty() {
         return Ok(());
@@ -1464,7 +1463,6 @@ async fn index_archive(
     {
         let conn = state.db.conn();
         library::upsert_zip_archive(&conn, &record)?;
-        library::stamp_parse_version(&conn, &file.id)?;
         let mut rows = Vec::new();
         for entry in &entries {
             if state.cloud.scan.cancelled() {
@@ -1480,7 +1478,10 @@ async fn index_archive(
                 &mut show_ids,
             )?);
         }
-        if !rows.is_empty() {
+        // A cancelled phase 1 must not write its partial row set (the write
+        // deletes every row outside it) and must not stamp the archive as
+        // current: the next scan re-indexes it in full.
+        if !state.cloud.scan.cancelled() && !rows.is_empty() {
             library::index_archive_entries(&conn, &file.id, &rows)?;
         }
     }
@@ -1571,6 +1572,7 @@ async fn index_archive(
     let shows = Arc::new(shows);
     let cached = Arc::new(cached);
 
+    let entry_count = entries.len();
     let (enriched, _stats) = bounded_map_adaptive(entries, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
@@ -1639,7 +1641,6 @@ async fn index_archive(
     // Short DB scope: no await while the connection is held.
     let conn = state.db.conn();
     library::upsert_zip_archive(&conn, &record)?;
-    library::stamp_parse_version(&conn, &file.id)?;
     let mut rows = Vec::new();
     let mut episode_metadata = Vec::new();
     for (entry, show, playable) in enriched {
@@ -1673,11 +1674,20 @@ async fn index_archive(
             episode_metadata.push((tmdb_id, season, episode, playable));
         }
     }
-    let written = library::index_archive_entries(&conn, &file.id, &rows)?;
-    for (tmdb_id, season, episode, playable) in episode_metadata {
-        let _ = library::save_episode_metadata(&conn, tmdb_id, season, episode, &playable);
-    }
-    let _ = library::clear_failure(&conn, &file.id);
+    // Only a complete pass writes and stamps: a cancelled one would leave a
+    // partial row set behind under a current stamp, losing entries forever.
+    let complete = !state.cloud.scan.cancelled() && rows.len() == entry_count;
+    let written = if complete {
+        let written = library::index_archive_entries(&conn, &file.id, &rows)?;
+        library::stamp_parse_version(&conn, &file.id)?;
+        for (tmdb_id, season, episode, playable) in episode_metadata {
+            let _ = library::save_episode_metadata(&conn, tmdb_id, season, episode, &playable);
+        }
+        let _ = library::clear_failure(&conn, &file.id);
+        written
+    } else {
+        0
+    };
     drop(conn);
 
     report.indexed += written as i64;
@@ -1884,9 +1894,11 @@ async fn sync_changes(
                     let conn = state.db.conn();
                     library::folder_of_cloud_file(&conn, &file.id)?
                 };
+                // A stored root that is no longer tracked must not keep the
+                // file indexing on every poll; re-derive it or skip.
                 let root = match known {
-                    Some(root) => Some(root),
-                    None => under_tracked(state, &file, &tracked, &mut cache).await?,
+                    Some(root) if tracked.contains(&root) => Some(root),
+                    _ => under_tracked(state, &file, &tracked, &mut cache).await?,
                 };
                 let Some(root) = root else {
                     continue;

@@ -662,7 +662,7 @@ fn suspicious_top_level_finds_untagged_and_unmatched_rows() {
     unmatched.cloud_file_id = Some("file-unmatched".into());
     library::upsert_media(&conn, &unmatched).unwrap();
 
-    let found = library::suspicious_top_level(&conn).unwrap();
+    let found = library::suspicious_top_level(&conn, true).unwrap();
     let titles: Vec<&str> = found.iter().map(|row| row.file_id.as_deref().unwrap_or("")).collect();
     assert!(titles.contains(&"file-bad"), "tagged title must be suspicious");
     assert!(titles.contains(&"file-unmatched"), "unmatched must be suspicious");

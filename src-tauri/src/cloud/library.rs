@@ -865,10 +865,20 @@ pub(crate) struct RepairRow {
 
 /// Top-level rows whose stored title/metadata looks wrong: no poster and no
 /// TMDB id, or a title still containing release-quality tags.
-pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT COALESCE(m.cloud_file_id,
+pub(crate) fn suspicious_top_level(
+    conn: &Connection,
+    exclude_spent: bool,
+) -> Result<Vec<RepairRow>, String> {
+    // Background polls skip rows whose repair budget is spent; excluding them
+    // in SQL (not just in the loop) keeps the LIMIT window from starving
+    // every later row behind one unfixable title. Forced repairs keep them.
+    let spent_filter = if exclude_spent {
+        "AND NOT EXISTS (SELECT 1 FROM cloud_kv kv WHERE (kv.key = 'repair:' || COALESCE(m.cloud_file_id, (SELECT c.cloud_file_id FROM cloud_media c WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL ORDER BY c.id LIMIT 1)) OR kv.key = 'repair-archive:' || COALESCE(m.cloud_file_id, (SELECT c.cloud_file_id FROM cloud_media c WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL ORDER BY c.id LIMIT 1))) AND CAST(kv.value AS INTEGER) >= 3) "
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT COALESCE(m.cloud_file_id,
                         (SELECT c.cloud_file_id FROM cloud_media c
                          WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL
                          ORDER BY c.id LIMIT 1)),
@@ -893,10 +903,10 @@ pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, 
                     OR lower(m.title) LIKE '%atmos%'
                     OR lower(m.title) LIKE '%remux%'
                )
-             ORDER BY m.id
-             LIMIT 50",
-        )
-        .map_err(|error| error.to_string())?;
+             {spent_filter}ORDER BY m.id
+             LIMIT 50"
+    );
+    let mut stmt = conn.prepare(&query).map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map([], |row| {
             Ok(RepairRow {

@@ -214,6 +214,10 @@ impl ArchiveCache {
         })?;
         // Serialize prepares for the same entry: the second begin must not
         // delete the first one's temp files mid-download.
+        // Capture the generation before queueing for the lock: a prepare
+        // queued behind another must still notice a cancel that lands
+        // while it waits, instead of downloading under a fresh generation.
+        let generation = self.cancel.load(Ordering::SeqCst);
         let lock = {
             let mut locks = super::lock(&self.key_locks);
             locks
@@ -225,6 +229,9 @@ impl ArchiveCache {
             .acquire_owned()
             .await
             .map_err(|_| "The cache prepare lock is closed.".to_string())?;
+        if self.cancel.load(Ordering::SeqCst) != generation {
+            return Err("The cache prepare was cancelled.".into());
+        }
         let paths = CachePaths::for_key(config, key);
         // A leftover temp file from a crash is not in use.
         let _ = std::fs::remove_file(&paths.part);
@@ -238,7 +245,7 @@ impl ArchiveCache {
             paths,
             active: Arc::clone(&self.active),
             cancel: Arc::clone(&self.cancel),
-            generation: self.cancel.load(Ordering::SeqCst),
+            generation,
             finished: false,
             _commit: Some(commit),
         })
@@ -247,6 +254,11 @@ impl ArchiveCache {
     /// Keeps an already-cached path from being evicted while it plays.
     pub(crate) fn pin(&self, path: &Path) {
         bump_pin(&mut super::lock(&self.active), path, true);
+    }
+
+    /// Releases one pin taken with pin() (validation-failure paths).
+    pub(crate) fn unpin(&self, path: &Path) {
+        bump_pin(&mut super::lock(&self.active), path, false);
     }
 
     /// Releases every pin: called when playback stops.
@@ -342,15 +354,20 @@ impl ArchiveCache {
         for item in items.flatten() {
             let path = item.path();
             let name = item.file_name().to_string_lossy().to_string();
-            let is_temp = (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
-                && is_cache_media_name(&name);
+            let is_temp = name
+                .strip_suffix(PART_SUFFIX)
+                .or_else(|| name.strip_suffix(DOWNLOAD_SUFFIX))
+                .is_some_and(is_cache_media_name);
             if is_temp {
                 if !active.contains_key(&path) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
             }
-            if name.ends_with(META_SUFFIX) && is_cache_media_name(&name) {
+            if name
+                .strip_suffix(META_SUFFIX)
+                .is_some_and(is_cache_media_name)
+            {
                 let media = name
                     .strip_suffix(META_SUFFIX)
                     .map(|stem| directory.join(stem))
@@ -427,11 +444,24 @@ impl Drop for Prepare {
 /// Cache media files are named by their SHA-256 key. Anything else in a
 /// user-chosen cache directory is the user's own file and is never touched.
 fn is_cache_media_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default();
-    stem.len() == 64
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    // Full shape only: a 64-char lower-hex hash, optionally followed by one
+    // short alphanumeric extension. Sidecars, temp files and lookalike user
+    // files (extra dots, long suffixes) never count as cache entries.
+    let hash_ok = |stem: &str| {
+        stem.len() == 64
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    match name.split_once('.') {
+        None => hash_ok(name),
+        Some((stem, extension)) => {
+            hash_ok(stem)
+                && !extension.is_empty()
+                && extension.len() <= 10
+                && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+    }
 }
 
 fn collect(config: &CacheConfig) -> Result<Vec<CacheEntry>, String> {

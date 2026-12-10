@@ -331,10 +331,13 @@ async fn resolve_archive(
             proxy::start(app, state, spec).await
         }
         archive::entry::METHOD_DEFLATE => {
-            let path = prepare_deflate(app, state, id, entry, ddl_url).await?;
-            let path = path.to_string_lossy().to_string();
+            let prepared = prepare_deflate(app, state, id, entry, ddl_url).await?;
+            let path = prepared.to_string_lossy().to_string();
             // The extension comes from the entry name, so mpv accepts it.
-            player::validate_media_url(&path)?;
+            if let Err(error) = player::validate_media_url(&path) {
+                state.cloud.cache.unpin(&prepared);
+                return Err(error);
+            }
             Ok(path)
         }
         archive::METHOD_EXTRACT_ONLY => {
@@ -343,9 +346,12 @@ async fn resolve_archive(
                     "Extracting this entry from a direct link is not supported yet.".into(),
                 );
             }
-            let path = prepare_extract_only(app, state, id, entry).await?;
-            let path = path.to_string_lossy().to_string();
-            player::validate_media_url(&path)?;
+            let prepared = prepare_extract_only(app, state, id, entry).await?;
+            let path = prepared.to_string_lossy().to_string();
+            if let Err(error) = player::validate_media_url(&path) {
+                state.cloud.cache.unpin(&prepared);
+                return Err(error);
+            }
             Ok(path)
         }
         other => Err(format!(
