@@ -66,7 +66,7 @@ src/lib/mock.ts       in-browser preview backend (dev only)
 | `addons.rs` | Addon protocol models, URL normalisation/builders, id shaping (`tt123:2:5`). Pure and tested. |
 | `streams.rs` | Turns free-form addon titles into ranked stream options: quality, size, seeders, languages, HDR and cached badges, playability. Tested. |
 | `meta.rs` | Cinemeta-first metadata (episodes, cast, artwork) with a TMDB-schema fallback, cast photo cache. Tested. |
-| `tmdb.rs` | Optional discovery rows, search, details, person credits, collections and IMDb to TMDB resolution when a key is set. |
+| `tmdb.rs` | Optional discovery rows, search, details, person credits, collections and IMDb to TMDB resolution; requests run through a built-in proxy unless the user set their own key. |
 | `player.rs` | libmpv handle, player options and cache buffers, property observers, first-frame gate, subtitle styling, ticker, progress persistence. |
 | `debrid.rs` | Real-Debrid, AllDebrid, Premiumize and TorBox key storage, cache checks, link unrestricting and pack-file selection. Tested parsers. |
 | `trakt.rs` | Device-code auth, scrobbling, watched/progress pull and push. Tested merge helpers. |
@@ -80,7 +80,7 @@ src/lib/mock.ts       in-browser preview backend (dev only)
 | `db.rs` | SQLite schema, migrations, WAL, queries for addons, library, progress, watched, settings, people. Tested. |
 | `settings.rs` | Defaults, JSON merge patch (`null` resets a field), persistence and the in-memory settings cache. |
 | `secret.rs` | OS keyring storage (Windows Credential Manager, Keychain, Secret Service) with chunked entries (`keyring:2:<n>` markers, so no single credential exceeds the platform blob ceiling) and migration of legacy `enc1:` DPAPI rows. |
-| `redact.rs` | Credential-safe URLs for logs and error text: a URL reduces to scheme and host. Tested. |
+| `redact.rs` | Credential-safe URLs for error text: a URL reduces to scheme and host. (The local playback/mpv logs are not redacted.) Tested. |
 | `json.rs` | Small readers for untrusted JSON returned by account APIs. |
 | `commands.rs` | All `#[tauri::command]` entry points, target validation, concurrent addon fan-out with budgets, source resolution, metadata merge. |
 | `models.rs` | Serde shapes shared by commands and events. |
@@ -92,14 +92,13 @@ src/lib/mock.ts       in-browser preview backend (dev only)
 1. `addons_install(url)` normalises the input (custom scheme, trailing slash, `manifest.json`),
    fetches, validates `id`/`name`, then upserts keyed by transport URL. Cinemeta is seeded through
    the same path on first launch, so a fresh install has metadata without setup.
-2. `home_feed` starts from the six Discover rows (Cinemeta first, TMDB as the keyed fallback,
+2. `home_feed` starts from the six Discover rows (Cinemeta first, TMDB as the fallback,
    capped at 14s) and loads enabled addons alongside, taking up to 4 catalogs per addon that are
    movie/series and have no required extra. Cinemeta's own catalogs are skipped because the
    Discover rows already cover them. One Tokio task per catalog runs in a `JoinSet`; rows are
    ordered by addon position, truncated to the configured home row limit, and duplicate names get
    a `· Movies` / `· Shows` suffix.
-3. `search` asks catalogs whose manifest advertises a `search` extra, appends TMDB results when a
-   key exists, and de-duplicates by `(id, type)`. Addon results are emitted as `search:addons` as
+3. `search` asks catalogs whose manifest advertises a `search` extra, appends TMDB results (the built-in proxy works with no user key), and de-duplicates by `(id, type)`. Addon results are emitted as `search:addons` as
    each catalog answers, so the grid fills progressively instead of waiting for the slowest.
 4. `meta_details` tries Cinemeta first, then a TMDB-schema mirror for ids Cinemeta does not know.
    `tmdb:*` ids are resolved through TMDB, and a title opened from a card paints that card's name,
@@ -152,9 +151,9 @@ The UI turns a stream row into a playable URL in this order:
 2. Rust drops any existing player (destroying the old libmpv handle), then opens a new one with
    `no-config`, `idle=yes`, `keep-open=no`, hardware decoding from settings, `vo=gpu-next`,
    `tone-mapping=bt.2390`, `cache=yes`, `demuxer-max-bytes` / `demuxer-max-back-bytes` from the
-   buffer settings, `network-timeout=60`, `stream-lavf-o` HTTP reconnect, `cache-pause-wait=5`,
+   buffer settings, `network-timeout=15`, `stream-lavf-o` HTTP reconnect, `cache-pause-wait=5`,
    `sub-auto=fuzzy`, subtitle/audio language preferences, and `wid=<app window>` on Windows. Logs
-   go to the app data directory (`mpv.log`; the redacted `playback.log` alongside it).
+   go to the app data directory (`mpv.log` and `playback.log` alongside it; only error text is redacted, not these logs).
 3. The handle is opened with a short retry loop. `observe_property` covers `time-pos`,
    `duration`, `demuxer-cache-time`, `paused-for-cache`, `pause`, `volume`, `mute`, `speed`,
    `track-list`, `eof-reached`, `media-title` and related fields. The snapshot reports `started`
@@ -199,7 +198,7 @@ settings(key PK, value)
 `settings` stores the app settings under `app`, plus one JSON value each for `debrid`, `servers`,
 `trakt`, the sync accounts and `skip`. Cloud adds its own tables (`cloud_media`,
 `cloud_zip_archives`, `cloud_download_jobs`, `cloud_ddl_sources`, `cloud_folders`,
-`cloud_notifications`, `cloud_kv`); Cloud settings and Drive tokens live in the keyring, not a
+`cloud_notifications`, `cloud_kv`, `cloud_index_failures`, `cloud_episode_metadata`); Cloud settings and Drive tokens live in the keyring, not a
 table. WAL and `synchronous=NORMAL`; one connection behind a
 mutex. Every query touches a small number of rows, so a pool would add latency, not remove it.
 Migrations are versioned with `PRAGMA user_version` and run in a transaction. Playheads older than
@@ -213,8 +212,8 @@ not read SQLite per call.
   playback or failures. `playback.log` is a local diagnostic file on this machine only
   (Settings -> Privacy -> Local log), and a Rust panic lands there rather than leaving the device.
 - Credential values go to the OS protected store (Windows Credential Manager) through `keyring`;
-  the settings table holds only a chunked-storage marker (`keyring:2:<n>`; legacy `keyring:1`
-  rows still read). Rows written by older builds (`enc1:`, DPAPI) are migrated on first read
+  the settings table holds only a chunked-storage marker (`keyring:3:<gen>:<n>` for values
+  spanning entries, plain `keyring:1` for single-entry values; legacy `keyring:2:<n>` rows still read). Rows written by older builds (`enc1:`, DPAPI) are migrated on first read
   after parsing, so a copied database carries no secret values.
 - Disconnecting Trakt revokes the token best effort and clears it locally, keeping the API app
   credentials so a reconnect does not need a re-paste. Signing out of an account session clears
@@ -228,8 +227,9 @@ not read SQLite per call.
   opener plugin accepts `http(s)` URLs only, a local file is opened only after its path validates,
   and the CSP allows no frames or objects, with images and media limited to the schemes the UI
   needs.
-- Credentials never reach a log: `redact.rs` reduces a URL to scheme and host for error text and
-  server replies. `duvy.db` and `playback.log` are owner-only (mode `0600` on Unix; the per-user
+- Credentials are kept out of error text and server replies: `redact.rs` reduces a URL to scheme and host
+  there. The local `playback.log`/`mpv.log` files are diagnostics, not redacted surfaces, and can
+  carry stream URLs. `duvy.db` and `playback.log` are owner-only (mode `0600` on Unix; the per-user
   app data directory provides the same on Windows), and a second launch hands focus to the
   running instance instead of opening the database twice.
 - Outbound requests share one reqwest client with an 18s timeout and an 8s connect timeout, with
@@ -250,9 +250,10 @@ bun run test
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-`bun run test` runs two script suites: `player.check.ts` guards the player HUD layout and
-control wiring, and `regression.check.ts` guards the updater, player lifecycle, skip segments and
-settings wiring. CI also runs `cargo clippy -- -D warnings` and the PowerShell self-tests for the
+`bun run test` runs three script suites: `player.check.ts` guards the player HUD layout and
+control wiring, `regression.check.ts` guards the updater, player lifecycle, skip segments and
+settings wiring, and `cloud.check.ts` guards Cloud layers (CSS balance, command-surface equality,
+broker opt-in). CI also runs `cargo clippy -- -D warnings` and the PowerShell self-tests for the
 libmpv fetch and release-notes scripts.
 
 The Rust unit tests cover addon URL/id building and redirect checks, stream parsing and ranking,
@@ -277,8 +278,9 @@ have.
   post-credits segments are understood. There is no auto-skip setting.
 - The parents guide comes from IMDb's keyless GraphQL, which only answers browser-shaped
   requests; when it fails the card is simply absent, and there is no local guide data.
-- The addon implementation supports the documented catalog/meta/stream/subtitle subset. Addon
-  configuration pages, addon permissions and addon collections are not implemented.
+- The addon implementation supports the documented catalog/meta/stream/subtitle subset. In-app
+  addon configuration pages, addon permissions and addon collections are not implemented; a
+  Configure button opens the addon's external configuration page when its manifest declares one.
 - Player options are explicit (`no-config`), so a user's `mpv.conf` is ignored.
-- `tmdb:*` ids need a TMDB key even to open details, and person pages, collections and studios
-  come from TMDB, so they are empty without one.
+- `tmdb:*` ids open through the built-in TMDB proxy, so details, person pages,
+  collections and studios work with no user key set.

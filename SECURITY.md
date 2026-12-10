@@ -47,9 +47,11 @@ Out of scope:
 - Addon JSON traffic is checked before a request, on every redirect hop and at name
   resolution, and reply bodies are size-capped. Stream, subtitle and artwork URLs refuse
   internal literal addresses, but mpv resolves those itself, so DNS-level promises do not
-  extend there. URLs in logs and error text are reduced to scheme and host.
+  extend there. URLs in error text are reduced to scheme and host; the local playback/mpv
+diagnostic logs are not redacted and can contain stream URLs.
 - The WebView runs under a Content Security Policy and can call only the commands listed in its
-  capability file; the opener accepts `http(s)` URLs only.
+  capability file; the opener accepts https URLs, plus http only to loopback/private hosts, and
+the bridge enforces the same policy on the parsed URL (capability patterns are textual globs).
 - The database and playback log are owner-only where the platform supports it (Unix mode 0600;
   on Windows the per-user app-data directory provides it), and a second launch focuses the
   running instance.

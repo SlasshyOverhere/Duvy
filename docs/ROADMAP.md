@@ -13,8 +13,6 @@ Effort is a rough single-developer estimate, not a promise:
 | Local P2P engine removed: torrent rows now play through a debrid account only |
 | Cloud section shipped (PR #50): Drive library, archive indexing, direct links, downloads, smart collections |
 | All telemetry, analytics and crash reporting removed; local `playback.log` only |
-| Cloud section shipped (PR #50): Drive library, archive indexing, direct links, downloads, smart collections |
-| All telemetry, analytics and crash reporting removed; local `playback.log` only |
 | Startup, playback and network latency pass: parallel fan-out with budgets, cached settings, merged progress writes, lighter Home |
 | Player runs in-process on libmpv; the external `mpv.exe` download is gone |
 | Subtitle choice remembered per episode; ASS tracks keep their styling until edited |
@@ -30,7 +28,6 @@ Effort is a rough single-developer estimate, not a promise:
 | Recent searches: last 8, deduped, clickable, removable, clearable |
 | Stream drawer remembers the addon filter; per-row copy-link and open-in-browser |
 | Addon reorder, manifest refresh and a Configure button from `behaviorHints` |
-| Opt-in crash reports with scrubbed events, a masked replay and a local `playback.log` |
 | Player chrome hides on an idle watchdog; source lists sort by file size or addon order |
 | Person pages with biography and Popular / Latest / Upcoming rails, opened from a cast card |
 | Studio, network and franchise sections on details, with draggable episode and cast rails |
@@ -245,8 +242,9 @@ Deliberately out of scope. Do not reopen these without a specific reason:
 
 - Addon store browsing, local zip install and an addon permissions screen.
 - Light theme and a light/dark/system switch. The app is dark-only.
-- Notifications and account deletion beyond the update notification.
-- Tray, minimize-to-tray, single instance, always-on-top, media keys, gamepad/TV navigation,
+- Account deletion beyond disconnecting an account. (Notifications ship: update prompts and
+  the Cloud bell.) Single-instance focus already ships.
+- Tray, minimize-to-tray, always-on-top, media keys, gamepad/TV navigation,
   backup/restore, export and rebindable shortcuts.
 - Screenshot, sleep timer and a playback stats graph.
 - In-picker sort and a download storage picker. (Storage location is still worth adding on its own

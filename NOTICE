@@ -44,7 +44,7 @@ Content and services
 --------------------
 Duvy ships no media, no catalogs, no addons and no scrapers. All metadata, catalogs and
 streams come from third-party addon URLs that the user installs, from media servers the user
-connects, or from files the user opens. TMDB data is used only when the user supplies a key.
+connects, or from files the user opens. TMDB data is used through Duvy's built-in proxy by default, or with the user's own key when one is set.
 Users are responsible for the addons and services they configure and for complying with the laws
 and terms that apply to them. Duvy runs no torrent engine and never joins a swarm, so playing
 a torrent source does not expose your address to peers. Debrid resolution uses the user's own

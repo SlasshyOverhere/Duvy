@@ -165,8 +165,7 @@ Cloud:
   plays. Filename parsing produces a movie (title + year) or a TV episode (`S01E02`, `1x02`, ...).
 - **Archives**: ZIP/ZIP64, RAR, TAR, TAR.GZ/TGZ, 7z and any format added to the dispatcher. Each
   video entry becomes an episode (or a movie if the name parses as one).
-- **Metadata**: match the show/movie against TMDB, with Cinemeta and the keyless balloonerismm
-  proxy as fallbacks. Cache episode metadata by (series TMDB id, season, episode).
+- **Metadata**: match the show/movie against TMDB, with Cinemeta as the fallback. Cache episode metadata by (series TMDB id, season, episode).
 - **Unsupported entries**: encrypted entries without a supplied password, unsupported
   compression, or entries over the size cap are skipped with a stored reason, never silently.
 
@@ -200,14 +199,14 @@ updates instead of duplicating.
 ### 5.5 Metadata enrichment and episode parsing
 
 SlasshyVault: title variations, fuzzy similarity scoring with year and popularity weighting,
-TMDB search, IMDb id resolution, Cinemeta/balloonerismm fallback, season/episode cache, posters,
+TMDB search, IMDb id resolution, Cinemeta fallback, season/episode cache, posters,
 stills, cast, overview, air date, ratings, manual Fix Match and series metadata refresh.
 
 Cloud:
 
 - Reuse Duvy's `tmdb.rs` and `meta.rs` for the API surface, and add the SlasshyVault matching
   helpers (normalize title, similarity, title variations, reasonable-match gate) as Cloud code.
-- Fallback order: TMDB when available, Cinemeta always, balloonerismm as an optional last resort.
+- Fallback order: TMDB first (built-in proxy or the user's key), then Cinemeta.
 - Each indexed entry stores `tmdb_id`, `imdb_id`, `title`, `year`, `season`, `episode`,
   `episode_title`, `still`, `overview`, `air_date`, `vote_average`.
 - Fix Match and "refresh series metadata" are Cloud commands, and only touch Cloud rows.
@@ -300,8 +299,7 @@ A Cloud-owned settings surface, separate from Duvy Settings:
   poll runs every 5 seconds, fixed like SlasshyVault; it is not configurable. Past
   notifications live under the bell icon, not in Configure.
 - Archive behavior (enabled formats, cache directory, max GB, expiry days, extraction concurrency).
-- Playback (resume prompt, completion threshold fixed at 93% for parity, subtitle language,
-  preferred audio language, subtitle style defaults).
+- Playback (resume prompt; completion threshold fixed at 93% for parity).
 - Metadata (TMDB key, fallback sources, Fix Match).
 - Downloads (directory, history retention).
 - About/version/credits.
@@ -361,20 +359,21 @@ modules, matching Duvy's existing style.
 ### 6.2 Command surface
 
 Every command is prefixed `cloud_` and registered in `lib.rs`, `build.rs` (`COMMANDS`) and
-`capabilities/default.json`, exactly like Duvy's existing commands (129 total at ship time:
-70 pre-Cloud + 59 Cloud). Groups:
+`capabilities/default.json`, exactly like Duvy's existing commands (117 total:
+66 pre-Cloud + 51 Cloud). Groups:
 
 | Group | Representative commands | Approx. count |
 | --- | --- | --- |
-| Drive/auth | `cloud_drive_status`, `cloud_drive_connect_start`, `cloud_drive_connect_finish`, `cloud_drive_disconnect`, `cloud_drive_account`, `cloud_drive_share` did not ship | 5 |
-| Folders/scan | `cloud_folders`, `cloud_add_folder`, `cloud_remove_folder`, `cloud_scan_folder`, `cloud_scan_all`, `cloud_check_changes`, `cloud_scan_status`, `cloud_cancel_scan` | 8 |
-| Library | `cloud_library`, `cloud_library_filtered`, `cloud_search`, `cloud_episodes`, `cloud_media_info`, `cloud_recently_added`, `cloud_stats`, `cloud_delete_media`, `cloud_delete_series`, `cloud_fix_match`, `cloud_refresh_series` (the duplicate/sync maintenance tools never shipped a UI and were removed) | 10 |
-| Playback | `cloud_update_progress`, `cloud_clear_progress`, `cloud_mark_complete`, `cloud_stop_stream` (`cloud_resume_info` and subtitle search did not ship / were removed) | 4 |
-| Archive | none exposed: indexing runs inside scans; cache info/clear ride the settings commands | 0 |
+| Drive/auth | `cloud_drive_status`, `cloud_drive_account`, `cloud_drive_disconnect`, `cloud_drive_connect_start`, `cloud_drive_connect_finish`, `cloud_drive_cancel` | 6 |
+| Settings | `cloud_settings_get`, `cloud_settings_set` | 2 |
+| Folders/scan | `cloud_folders`, `cloud_notifications`, `cloud_notifications_mark_read`, `cloud_drive_folders`, `cloud_add_folder`, `cloud_remove_folder`, `cloud_scan_folder`, `cloud_scan_all`, `cloud_check_changes`, `cloud_scan_status`, `cloud_cancel_scan` | 11 |
+| Library | `cloud_library`, `cloud_episodes`, `cloud_media_info`, `cloud_recently_added`, `cloud_continue_watching`, `cloud_stats`, `cloud_search`, `cloud_fix_match`, `cloud_refresh_series`, `cloud_delete_from_drive` | 10 |
+| Playback | `cloud_update_progress`, `cloud_clear_progress`, `cloud_mark_complete`, `cloud_stream_url`, `cloud_streams_for`, `cloud_stop_stream` | 6 |
+| Archive cache | `cloud_cache_info`, `cloud_cache_clear`, `cloud_cache_cleanup` (indexing itself runs inside scans) | 3 |
 | Downloads | `cloud_downloads_list`, `cloud_download_start`, `cloud_download_cancel`, `cloud_download_delete`, `cloud_download_clear`, `cloud_download_open` | 6 |
 | Direct links | `cloud_ddl_validate`, `cloud_ddl_index`, `cloud_ddl_sources`, `cloud_ddl_media`, `cloud_ddl_check`, `cloud_ddl_refresh`, `cloud_ddl_delete` | 7 |
 
-59 Cloud commands shipped in 0.1.18. The list above is representative, not exhaustive;
+51 Cloud commands ship in 0.1.18. The list above is representative, not exhaustive;
 regenerate it from `build.rs` COMMANDS (the `cloud_*` entries).
 
 ### 6.3 Database
@@ -423,10 +422,10 @@ New files under `src/views/cloud/` and `src/lib/cloud/`:
   `CloudDirectLinks.tsx`, `CloudDownloads.tsx`, `CloudSettings.tsx`.
 - `lib/cloud/store.tsx`: a `CloudProvider` with its own state, boot load and refresh actions,
   mounted only on Cloud routes. It does not touch `useApp()` state.
-- `lib/cloud/bridge.ts`: typed `invoke` wrappers and payload readers for `cloud_*` commands.
+- Typed `cloud_*` wrappers live in `lib/bridge.ts` (`api.cloud`); `lib/cloud/` holds the store, types and collections.
 - `lib/cloud/types.ts`: Cloud DTOs.
-- `lib/cloud/format.ts`, `smartCollections.ts`, `archivePlayback.ts`: pure helpers ported from
-  SlasshyVault.
+- `lib/cloud/collections.ts`: pure smart-collection helpers ported from SlasshyVault (formatting
+  helpers live in `lib/format.ts`).
 
 Routing: add `{ name: "cloud"; section?: string }` to the `Route` union, `ROUTE_NAMES`,
 `validRoute` and `sameRoute`, one lazy import in `App.tsx`, and a Cloud entry in the dock
@@ -516,7 +515,8 @@ then RAR/TAR/TGZ/7z).
 
 Still open:
 
-1. **Drive scopes**: settled as full `drive` only; the read-only variant did not ship.
+1. **Drive scopes**: settled as `drive` plus `userinfo.email` (for the account
+   address); the read-only variant did not ship.
 2. **Multiple Drive accounts**: one account for parity (recommended) or several.
 3. **Image cache**: keep remote artwork URLs (recommended) or replicate SlasshyVault's local cache.
 

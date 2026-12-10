@@ -3,10 +3,11 @@
 Small OAuth broker for Duvy desktop sign-in. It holds the Google client secret
 server-side, so the secret never ships in the desktop app.
 
-Flow: the desktop app opens `/auth/google?nonce=<random>` in the browser, the
-user consents on Google, Google redirects to `/auth/callback` on this server,
-and the desktop app polls `/auth/session/:nonce` for the tokens. There is no
-localhost callback on the desktop.
+Flow: the desktop app opens `/auth/google?nonce=<random>` in the browser, which
+serves a Continue interstitial; pressing Continue POSTs to `/auth/google/start`,
+which sets a browser flow cookie and redirects to Google consent. Google redirects to
+`/auth/callback` on this server, and the desktop app polls `/auth/session/:nonce`
+for the tokens. There is no localhost callback on the desktop.
 
 State is in memory only (5-minute TTL). Restarting the server drops any
 in-flight sign-ins; the user simply signs in again.
@@ -67,10 +68,11 @@ Option A, manual web service:
 
 1. New Web Service from this repo, with **root directory** `auth-server`
    (the repo root contains the Tauri app, so the root directory matters).
-2. Build command: `npm install`. Start command: `npm start`.
-3. Set env vars: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and optionally
-   `OAUTH_REDIRECT_URL` (set it to
-   `https://<your-render-service>.onrender.com/auth/callback` to pin it).
+2. Build command: `npm ci`. Start command: `npm start`.
+3. Set env vars: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `OAUTH_REDIRECT_URL`
+   (set it to `https://<your-render-service>.onrender.com/auth/callback`) and
+   `NODE_ENV=production`. `OAUTH_REDIRECT_URL` is optional only outside production;
+   the server refuses to start in production without it.
 4. `PORT` is provided by Render automatically.
 
 Option B, Blueprint: point Render at `auth-server/render.yaml` in this repo.
@@ -88,7 +90,7 @@ be slow; retries work because the flow is stateless until consent.
 | `PORT` | Render provides | Listen port (default `3001` locally) |
 | `GOOGLE_CLIENT_ID` | Yes | Google OAuth Web client ID |
 | `GOOGLE_CLIENT_SECRET` | Yes | Google OAuth Web client secret |
-| `OAUTH_REDIRECT_URL` | No | Exact redirect URI; defaults to derived `https://<host>/auth/callback` |
+| `OAUTH_REDIRECT_URL` | Yes in production | Exact redirect URI; required when `NODE_ENV=production` (the blueprint sets it), otherwise defaults to derived `https://<host>/auth/callback` |
 
 ## Endpoints
 
@@ -96,7 +98,8 @@ be slow; retries work because the flow is stateless until consent.
 |---|---|
 | `GET /` | `{ service: "Duvy Auth", version: "1.0.0" }` |
 | `GET /health` | `{ status: "ok", configured: boolean }` |
-| `GET /auth/google?nonce=<16-128 chars>` | Validates nonce, redirects to Google consent |
+| `GET /auth/google?nonce=<16-128 chars>` | Validates nonce, serves the Continue interstitial |
+| `POST /auth/google/start` | Sets the flow cookie, redirects to Google consent |
 | `GET /auth/callback` | Google redirects here; exchanges the code, stores tokens by nonce |
 | `GET /auth/session/:nonce` | `404 pending` while waiting, `200` tokens once ready (consumed), `400` on flow failure |
 | `POST /auth/refresh` | `{ refresh_token }` in; fresh access token out |

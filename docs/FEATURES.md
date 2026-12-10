@@ -10,11 +10,11 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 | Capability | Status | Notes |
 | --- | --- | --- |
 | Catalog browsing | **Done** | Home rows from installed addons, drag-to-scroll, auto-rotating art-led hero; no dedicated Discover browser |
-| Global search | **Done** | Every addon with a `search` extra, plus TMDB when keyed; addon results stream in |
+| Global search | **Done** | Every addon with a `search` extra, plus TMDB (built-in proxy by default; a user key overrides it); addon results stream in |
 | Recent searches | **Done** | Last eight, deduped, clickable and removable |
 | Title details | **Done** | Artwork and title logos, ratings, cast photos, trailer cards, similar titles, plus studio (film) or network (show) and the film's franchise rail |
 | Episode browser | **Done** | Season tabs, a draggable episode rail, per-episode progress and right-click watched actions |
-| Person pages | **Done** | Portrait, birth and death dates, birthplace, biography and Popular / Latest / Upcoming rails; opened from a cast card and cached for a revisit. Needs a TMDB key |
+| Person pages | **Done** | Portrait, birth and death dates, birthplace, biography and Popular / Latest / Upcoming rails; opened from a cast card and cached for a revisit. Works key-less through the built-in TMDB proxy |
 | Addon protocol | **Done** | Catalog, meta, stream and subtitle endpoints; install, remove, enable, disable |
 | Addon management | **Partial** | Reorder, manifest refresh and a Configure button from `behaviorHints`; a user-installed addon can be switched off without being removed, and a switched-off addon is never asked. Cinemeta is the built-in default and has no switch. No permissions, collections or per-catalog toggles |
 | Stream picker | **Done** | Quality, size, seeds, cached, HDR, languages, addon filter, size-first or addon-order sorting, copy link and open in browser; no presets or regex autoplay |
@@ -82,7 +82,7 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Windows | **Done** | MSI and NSIS built and released by CI on tag; updater bundles are signed, the installers carry no Authenticode signature |
+| Windows | **Done** | MSI and NSIS built and released by CI (workflow dispatch, then tag); updater bundles are signed, the installers carry no Authenticode signature |
 | Player | **Done** | libmpv bundled with the app, no download and no external player |
 | macOS / Linux | Untested | CI builds Windows only; libmpv's own window fallback elsewhere |
 | Android / iOS / TV | Out of scope | Desktop only |

@@ -117,7 +117,8 @@ accounts have their own terms.
 - Credentials are written to Windows Credential Manager, not to the database, so a copied
   `duvy.db` carries no secret values.
 - Network requests go to the addons and services you configure, plus IntroDB for skip markers,
-  IMDb for the parents guide, GitHub for the update feed, and Google Drive (plus the optional
+  IMDb for the parents guide, GitHub for the update feed, TMDB through Duvy's built-in proxy (or your own key),
+and Google Drive (plus the optional
   sign-in broker in `auth-server/`) for Cloud. Nothing about usage,
   playback or failures is sent anywhere.
 - Data lives in `%APPDATA%\app.duvy.desktop`: `duvy.db`, `mpv.log` and `playback.log`. Seek-bar
