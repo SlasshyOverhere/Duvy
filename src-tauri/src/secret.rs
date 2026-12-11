@@ -111,7 +111,14 @@ fn from_hex(text: &str) -> Result<Vec<u8>, SecretError> {
 #[cfg(not(test))]
 mod backend {
     use super::SecretError;
-    use keyring::Entry;
+
+    // The keyring v1 wrapper hard-fails on Android by design (its own init
+    // returns Err for Android, so Entry::new never reaches the core store);
+    // use the core Entry directly there, over the Android Keystore store.
+    #[cfg(not(target_os = "android"))]
+    type PlatEntry = keyring::Entry;
+    #[cfg(target_os = "android")]
+    type PlatEntry = keyring_core::Entry;
 
     const SERVICE: &str = "duvy";
 
@@ -134,10 +141,10 @@ mod backend {
         Ok(())
     }
 
-    fn entry(key: &str) -> Result<Entry, SecretError> {
+    fn entry(key: &str) -> Result<PlatEntry, SecretError> {
         #[cfg(target_os = "android")]
         ensure_store()?;
-        Entry::new(SERVICE, key).map_err(|error| SecretError::Store(error.to_string()))
+        PlatEntry::new(SERVICE, key).map_err(|error| SecretError::Store(error.to_string()))
     }
 
     pub fn save(key: &str, value: &str) -> Result<(), SecretError> {
