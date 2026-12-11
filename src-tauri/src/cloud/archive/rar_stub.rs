@@ -1,5 +1,6 @@
 //! Android placeholder: the unrar C++ build does not compile under the NDK,
 //! so RAR archives are refused here; ZIP/7z/tar keep working.
+#![allow(dead_code)]
 
 use super::{ArchiveAnalysis, DriveReader, IndexedEntry};
 use crate::cloud::drive;

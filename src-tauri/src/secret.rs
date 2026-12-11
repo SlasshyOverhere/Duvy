@@ -1,7 +1,8 @@
 //! Credential storage.
 //!
 //! Secrets live in the OS protected store (Windows Credential Manager, macOS
-//! Keychain, Linux Secret Service) through `keyring`. SQLite only ever holds a
+//! Keychain, Linux Secret Service, Android Keystore) through `keyring`.
+//! SQLite only ever holds a
 //! `keyring:1` marker, never the value. When the store is missing or refuses a
 //! write the call fails: nothing is ever written in the clear.
 //!
@@ -114,7 +115,26 @@ mod backend {
 
     const SERVICE: &str = "duvy";
 
+    /// Android has no Credential Manager/Keychain/Secret Service; secrets go
+    /// to SharedPreferences encrypted by an Android Keystore key instead.
+    /// Tauri initializes ndk-context, which the store builds on.
+    #[cfg(target_os = "android")]
+    fn ensure_store() -> Result<(), SecretError> {
+        static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        INIT.get_or_init(|| {
+            let store: std::sync::Arc<
+                dyn keyring_core::api::CredentialStoreApi + Send + Sync,
+            > = android_native_keyring_store::Store::new().map_err(|error| error.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        })
+        .clone()
+        .map_err(SecretError::Store)
+    }
+
     fn entry(key: &str) -> Result<Entry, SecretError> {
+        #[cfg(target_os = "android")]
+        ensure_store()?;
         Entry::new(SERVICE, key).map_err(|error| SecretError::Store(error.to_string()))
     }
 

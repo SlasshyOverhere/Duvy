@@ -703,8 +703,13 @@ impl Player {
     ) -> Result<Self, String> {
         validate_media_url(&request.url)?;
 
-        let (forward_mb, forward_secs) =
+        let (mut forward_mb, forward_secs) =
             forward_cache(settings.buffer_forward_value, &settings.buffer_forward_unit);
+        // Phones do not hold a desktop-sized demuxer cache.
+        #[cfg(target_os = "android")]
+        {
+            forward_mb = forward_mb.min(64);
+        }
         let backward_mb = back_cache(
             settings.buffer_backward_value,
             &settings.buffer_backward_unit,
@@ -768,6 +773,7 @@ impl Player {
             let _ = init.set_option("subs-with-matching-audio", "yes");
             let _ = init.set_option("subs-fallback", "no");
             let _ = init.set_option("subs-fallback-forced", "no");
+            #[cfg(not(target_os = "android"))]
             let _ = init.set_option(
                 "hwdec",
                 if settings.hardware_decoding {
@@ -776,10 +782,28 @@ impl Player {
                     "no"
                 },
             );
+            #[cfg(target_os = "android")]
+            let _ = init.set_option(
+                "hwdec",
+                if settings.hardware_decoding {
+                    "mediacodec,mediacodec-copy"
+                } else {
+                    "no"
+                },
+            );
             // Pin the picture pipeline instead of relying on whatever the mpv
             // build picks as defaults: libplacebo renders, maps HDR and Dolby
             // Vision to the panel's real range (SDR included) and dithers the
             // result, and every codec the GPU can decode is offloaded.
+            // Android: gpu-next/Vulkan is unreliable there; the plain gpu VO
+            // on the Surface (wid) is the embedder-standard path.
+            #[cfg(target_os = "android")]
+            {
+                let _ = init.set_option("gpu-context", "android");
+                let _ = init.set_option("opengl-es", "yes");
+                init.set_option("vo", "gpu")?;
+            }
+            #[cfg(not(target_os = "android"))]
             init.set_option("vo", "gpu-next")?;
             let _ = init.set_option("hwdec-codecs", "all");
             let _ = init.set_option("tone-mapping", "bt.2390");
@@ -819,6 +843,8 @@ impl Player {
         crate::playback_log::mark("libmpv initialised");
 
         let mpv = Arc::new(mpv);
+        #[cfg(target_os = "android")]
+        android_register_live(Arc::clone(&mpv));
         // A second handle for the event loop; commands and property reads come
         // in on the shared one. No client name: libmpv2 leaks the `CString`.
         let events = mpv
@@ -942,6 +968,8 @@ impl Player {
     /// Stop mpv now; the core itself goes when its last handle drops.
     pub fn kill(&mut self) {
         self.save_final();
+        #[cfg(target_os = "android")]
+        android_clear_live(&self.mpv);
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.mpv.command("quit", &[]);
     }
@@ -2034,5 +2062,147 @@ mod tests {
         assert_eq!(chapters[0].title.as_deref(), Some("Opening"));
         assert_eq!(chapters[1].start, 632.5);
         assert_eq!(chapters[1].title, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Android video surface (Kotlin SurfaceView behind the transparent WebView)
+// ---------------------------------------------------------------------------
+
+/// The JNI global-ref `android.view.Surface`, handed to mpv as `wid`.
+#[cfg(target_os = "android")]
+static ANDROID_SURFACE: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
+
+/// The live core, so surface resize/destroy can reach it from JNI threads.
+#[cfg(target_os = "android")]
+static LIVE_MPV: Mutex<Option<Arc<Mpv>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn android_register_live(mpv: Arc<Mpv>) {
+    if let Ok(mut live) = LIVE_MPV.lock() {
+        *live = Some(mpv);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_clear_live(mpv: &Arc<Mpv>) {
+    if let Ok(mut live) = LIVE_MPV.lock()
+        && live.as_ref().is_some_and(|held| Arc::ptr_eq(held, mpv))
+    {
+        *live = None;
+    }
+}
+
+/// `wid` for mpv: the Surface global ref as an integer handle, 0 when none.
+#[cfg(target_os = "android")]
+pub fn android_surface_ptr() -> isize {
+    ANDROID_SURFACE
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().map(|surface| surface.as_obj().as_raw() as isize))
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "android")]
+fn android_apply_surface_size(width: i32, height: i32) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    if let Ok(live) = LIVE_MPV.lock()
+        && let Some(mpv) = live.as_ref()
+    {
+        let _ = mpv.set_property("android-surface-size", format!("{width}x{height}"));
+    }
+}
+
+/// FFmpeg inside libmpv finds its JavaVM/app context only when the host
+/// registers them; without this the VO cannot init and MediaCodec crashes.
+#[cfg(target_os = "android")]
+fn android_register_jvm(env: &jni::JNIEnv, context: &jni::objects::JObject) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe extern "C" {
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+    fn lookup(
+        symbol: &std::ffi::CStr,
+    ) -> Option<unsafe extern "C" fn(*mut std::ffi::c_void)> {
+        let found = unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr()) };
+        (!found.is_null()).then(|| unsafe {
+            std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn(*mut std::ffi::c_void)>(
+                found,
+            )
+        })
+    }
+    unsafe {
+        let vm = env
+            .get_java_vm()
+            .map(|vm| vm.get_java_vm_pointer() as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut());
+        if !vm.is_null()
+            && let Some(set_vm) = lookup(c"av_jni_set_java_vm")
+        {
+            set_vm(vm);
+        }
+        if let Ok(global) = env.new_global_ref(context)
+            && let Some(set_ctx) = lookup(c"av_jni_set_android_app_ctx")
+        {
+            // FFmpeg keeps the context; our global ref intentionally leaks.
+            let raw = global.as_obj().as_raw() as *mut std::ffi::c_void;
+            std::mem::forget(global);
+            set_ctx(raw);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeAttachSurface(
+    env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    surface: jni::objects::JObject,
+    context: jni::objects::JObject,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+) {
+    android_register_jvm(&env, &context);
+    if let Ok(global) = env.new_global_ref(&surface) {
+        if let Ok(mut held) = ANDROID_SURFACE.lock() {
+            *held = Some(global);
+        }
+    }
+    android_apply_surface_size(width, height);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeSurfaceChanged(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+) {
+    android_apply_surface_size(width, height);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeDetachSurface(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    if let Ok(live) = LIVE_MPV.lock()
+        && let Some(mpv) = live.as_ref()
+    {
+        let _ = mpv.set_property("vo", "null");
+    }
+    // Dropping the GlobalRef deletes the JNI global reference.
+    if let Ok(mut held) = ANDROID_SURFACE.lock() {
+        held.take();
     }
 }

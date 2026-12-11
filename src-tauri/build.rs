@@ -146,6 +146,18 @@ fn main() {
         println!("cargo:rerun-if-changed=libmpv/mpv.lib");
         println!("cargo:rerun-if-changed=libmpv/libmpv-2.dll");
         copy_runtime(&lib);
+    } else if target.contains("android") {
+        // libmpv.so per ABI under libmpv/android/<abi>/ (fetch script).
+        let abi = match target.as_str() {
+            "aarch64-linux-android" => "arm64-v8a",
+            "armv7-linux-androideabi" => "armeabi-v7a",
+            "i686-linux-android" => "x86",
+            "x86_64-linux-android" => "x86_64",
+            _ => "arm64-v8a",
+        };
+        let lib = PathBuf::from("libmpv/android").join(abi);
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rerun-if-changed={}", lib.join("libmpv.so").display());
     } else {
         println!("cargo:rerun-if-changed=libmpv/android");
     }

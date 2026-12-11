@@ -16,7 +16,6 @@ mod models;
 mod nuvio_sync;
 mod parental;
 mod playback_log;
-#[cfg_attr(target_os = "android", path = "player_stub.rs")]
 mod player;
 mod redact;
 mod secret;
@@ -270,6 +269,7 @@ fn set_window_frame(hwnd: isize, borderless: bool) {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn set_window_frame(_hwnd: isize, _borderless: bool) {}
 
 /// Toggle a borderless, monitor-filling window.
@@ -493,6 +493,14 @@ pub fn video_host(app: &tauri::AppHandle) -> Option<isize> {
     #[cfg(not(windows))]
     {
         let _ = window;
+        // Android: the Kotlin SurfaceView's global-ref Surface (player.rs).
+        #[cfg(target_os = "android")]
+        {
+            let surface = player::android_surface_ptr();
+            if surface != 0 {
+                return Some(surface);
+            }
+        }
         None
     }
 }
