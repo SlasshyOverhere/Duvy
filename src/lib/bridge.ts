@@ -60,6 +60,11 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** Android WebView identifies itself in the UA; desktop never matches. */
+export function isAndroid(): boolean {
+  return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+}
+
 export function isBrowserPreview(): boolean {
   return PREVIEW && !isTauri();
 }

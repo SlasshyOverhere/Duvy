@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isTauri } from "../lib/bridge";
+import { isAndroid, isTauri } from "../lib/bridge";
 import { useApp } from "../lib/store";
 import { Icon } from "./ui";
 
@@ -31,7 +31,8 @@ const EDGES: Array<[string, Edge]> = [
 const run = (task: Promise<unknown>) => void task.catch(() => {});
 
 export function ResizeEdges() {
-  if (!isTauri()) return null;
+  // Android has no window to resize; edge strips would steal edge touches.
+  if (!isTauri() || isAndroid()) return null;
   const win = getCurrentWindow();
   return (
     <>
@@ -60,7 +61,7 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
   const shellControls = variant === "app";
 
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || isAndroid()) return;
     const win = getCurrentWindow();
     let alive = true;
     const sync = () =>
@@ -93,7 +94,8 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
   }, [fullscreen, shellControls, toggleFullscreen]);
 
   // The browser preview has no window to move, so it gets no fake chrome.
-  if (!isTauri()) return null;
+  // Android has no desktop window chrome either.
+  if (!isTauri() || isAndroid()) return null;
   const win = getCurrentWindow();
 
   return (

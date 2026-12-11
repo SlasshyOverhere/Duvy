@@ -5870,6 +5870,23 @@ input[type="range"]::-webkit-slider-thumb {
   }
 }
 
+/* Touch has no hover: controls revealed only on hover stay visible. */
+@media (hover: none) {
+  .continue-item .continue-more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .library-remove,
+  .episode-play {
+    opacity: 1;
+  }
+
+  .episode-watch {
+    opacity: 1;
+  }
+}
+
 /* ---------------------------------------------------------------------------
    Hit areas
    --------------------------------------------------------------------------- */
