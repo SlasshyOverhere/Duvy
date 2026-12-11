@@ -801,7 +801,9 @@ impl Player {
             {
                 let _ = init.set_option("gpu-context", "android");
                 let _ = init.set_option("opengl-es", "yes");
-                init.set_option("vo", "gpu")?;
+                // gpu first; mediacodec_embed renders straight to the Surface
+                // where GL context creation is unavailable (some emulators).
+                init.set_option("vo", "gpu,mediacodec_embed")?;
             }
             #[cfg(not(target_os = "android"))]
             init.set_option("vo", "gpu-next")?;
@@ -2071,7 +2073,8 @@ mod tests {
 
 /// The JNI global-ref `android.view.Surface`, handed to mpv as `wid`.
 #[cfg(target_os = "android")]
-static ANDROID_SURFACE: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
+static ANDROID_SURFACE: Mutex<Option<jni::refs::Global<jni::objects::JObject<'static>>>> =
+    Mutex::new(None);
 
 /// The live core, so surface resize/destroy can reach it from JNI threads.
 #[cfg(target_os = "android")]
@@ -2115,10 +2118,20 @@ fn android_apply_surface_size(width: i32, height: i32) {
     }
 }
 
+/// The platform verifier (reqwest's Android TLS roots) panics until it is
+/// initialized with a Context; safe to call repeatedly.
+#[cfg(target_os = "android")]
+fn android_verifier_init(env: &mut jni::Env, context: &jni::objects::JObject) {
+    if let Ok(local) = env.new_local_ref(context) {
+        let _ = rustls_platform_verifier::android::init_with_env(env, local);
+    }
+}
+
 /// FFmpeg inside libmpv finds its JavaVM/app context only when the host
 /// registers them; without this the VO cannot init and MediaCodec crashes.
 #[cfg(target_os = "android")]
-fn android_register_jvm(env: &jni::JNIEnv, context: &jni::objects::JObject) {
+fn android_register_jvm(env: &mut jni::Env, context: &jni::objects::JObject) {
+    android_verifier_init(env, context);
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::SeqCst) {
         return;
@@ -2142,7 +2155,7 @@ fn android_register_jvm(env: &jni::JNIEnv, context: &jni::objects::JObject) {
     unsafe {
         let vm = env
             .get_java_vm()
-            .map(|vm| vm.get_java_vm_pointer() as *mut std::ffi::c_void)
+            .map(|vm| vm.get_raw() as *mut std::ffi::c_void)
             .unwrap_or(std::ptr::null_mut());
         if !vm.is_null()
             && let Some(set_vm) = lookup(c"av_jni_set_java_vm")
@@ -2163,26 +2176,42 @@ fn android_register_jvm(env: &jni::JNIEnv, context: &jni::objects::JObject) {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeAttachSurface(
-    env: jni::JNIEnv,
+    mut env: jni::EnvUnowned,
     _this: jni::objects::JObject,
     surface: jni::objects::JObject,
     context: jni::objects::JObject,
     width: jni::sys::jint,
     height: jni::sys::jint,
 ) {
-    android_register_jvm(&env, &context);
-    if let Ok(global) = env.new_global_ref(&surface) {
-        if let Ok(mut held) = ANDROID_SURFACE.lock() {
+    let _ = env.with_env(|env| -> Result<(), jni::errors::Error> {
+        android_register_jvm(env, &context);
+        if let Ok(global) = env.new_global_ref(&surface)
+            && let Ok(mut held) = ANDROID_SURFACE.lock()
+        {
             *held = Some(global);
         }
-    }
+        Ok(())
+    });
     android_apply_surface_size(width, height);
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeInitVerifier(
+    mut env: jni::EnvUnowned,
+    _this: jni::objects::JObject,
+    context: jni::objects::JObject,
+) {
+    let _ = env.with_env(|env| -> Result<(), jni::errors::Error> {
+        android_verifier_init(env, &context);
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeSurfaceChanged(
-    _env: jni::JNIEnv,
+    _env: jni::EnvUnowned,
     _this: jni::objects::JObject,
     width: jni::sys::jint,
     height: jni::sys::jint,
@@ -2193,7 +2222,7 @@ pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeSurfaceChanged(
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_duvy_desktop_MainActivity_nativeDetachSurface(
-    _env: jni::JNIEnv,
+    _env: jni::EnvUnowned,
     _this: jni::objects::JObject,
 ) {
     if let Ok(live) = LIVE_MPV.lock()

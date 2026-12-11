@@ -8,7 +8,6 @@ mod cloud;
 mod commands;
 mod db;
 mod debrid;
-#[cfg_attr(target_os = "android", path = "frame_stub.rs")]
 mod frame;
 mod json;
 mod meta;

@@ -246,20 +246,30 @@ fn grab(source: &str, at: f64) -> Result<String, String> {
         .to_string();
     let start = format!("{at:.3}");
     let mpv = libmpv2::Mpv::with_initializer(|init| {
-        init.set_option("config", "no")?;
-        init.set_option("load-scripts", "no")?;
-        init.set_option("input-default-bindings", "no")?;
-        init.set_option("terminal", "no")?;
-        let _ = init.set_option("really-quiet", "yes");
-        init.set_option("audio", "no")?;
-        init.set_option("sub", "no")?;
-        init.set_option("hr-seek", "yes")?;
-        init.set_option("frames", "1")?;
-        init.set_option("vf", PREVIEW_FILTER)?;
-        init.set_option("vo", "image")?;
-        init.set_option("vo-image-format", "jpg")?;
-        init.set_option("vo-image-outdir", outdir.as_str())?;
-        init.set_option("start", start.as_str())?;
+        // Best-effort like the live player: one rejected option (builds
+        // differ) must not cost the whole preview.
+        let opt = |name: &str, value: &str| {
+            if let Err(error) = init.set_option(name, value) {
+                crate::playback_log::mark(format!("preview option {name}={value} rejected: {error}"));
+            }
+        };
+        opt("config", "no");
+        opt("load-scripts", "no");
+        opt("input-default-bindings", "no");
+        opt("terminal", "no");
+        opt("really-quiet", "yes");
+        opt("audio", "no");
+        opt("sub", "no");
+        opt("hr-seek", "yes");
+        opt("frames", "1");
+        // One software frame: MediaCodec surface paths are for the live VO.
+        #[cfg(target_os = "android")]
+        opt("hwdec", "no");
+        opt("vf", PREVIEW_FILTER);
+        opt("vo", "image");
+        opt("vo-image-format", "jpg");
+        opt("vo-image-outdir", &outdir);
+        opt("start", &start);
         Ok(())
     })
     .map_err(|e| format!("Could not start mpv for the preview: {e}"))?;

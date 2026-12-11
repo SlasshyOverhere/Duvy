@@ -28,6 +28,11 @@ class MainActivity : TauriActivity(), SurfaceHolder.Callback {
 
   private external fun nativeDetachSurface()
 
+  private external fun nativeInitVerifier(context: Context)
+
+  private var surfaceInstalled = false
+  private var installAttempts = 0
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -37,8 +42,29 @@ class MainActivity : TauriActivity(), SurfaceHolder.Callback {
       System.loadLibrary("mediakitandroidhelper")
     } catch (_: UnsatisfiedLinkError) {
     }
-    val root = findViewById<ViewGroup>(android.R.id.content) ?: return
-    val webView = root.getChildAt(0) ?: return
+    // The WebView is created by the Rust/plugin side during onCreate, so the
+    // content view may not hold it yet; post until the hierarchy settles.
+    window.decorView.post {
+      try {
+        nativeInitVerifier(applicationContext)
+      } catch (_: UnsatisfiedLinkError) {
+      }
+      installSurfaceView()
+    }
+  }
+
+  // The WebView lands in the content frame after onCreate (Rust-driven), so
+  // poll briefly until it exists instead of assuming it is already there.
+  private fun installSurfaceView() {
+    if (surfaceInstalled) return
+    val root = findViewById<ViewGroup>(android.R.id.content)
+    val webView = root?.getChildAt(0)
+    if (root == null || webView == null) {
+      if (++installAttempts < 200) {
+        window.decorView.postDelayed({ installSurfaceView() }, 50)
+      }
+      return
+    }
     val surfaceView = SurfaceView(this)
     surfaceView.holder.addCallback(this)
     surfaceView.holder.setFormat(PixelFormat.OPAQUE)
@@ -51,6 +77,7 @@ class MainActivity : TauriActivity(), SurfaceHolder.Callback {
     root.addView(webView, 1, matchParent)
     webView.setBackgroundColor(0)
     webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+    surfaceInstalled = true
   }
 
   override fun surfaceCreated(holder: SurfaceHolder) {

@@ -1,15 +1,15 @@
 param([switch]$SelfTest)
 
-# Fetches the pinned Android libmpv build (media-kit, LGPL) for arm64-v8a and
-# places libmpv.so + the JNI helper beside the Android project, outside git.
-# Run once per checkout:
+# Fetches the pinned Android libmpv builds (media-kit, LGPL) and places
+# libmpv.so + the JNI helper per ABI, outside git. Run once per checkout:
 #   powershell -ExecutionPolicy Bypass -File scripts/fetch-libmpv-android.ps1
 $ErrorActionPreference = "Stop"
 
-# Pinned jar: media-kit libmpv-android-video-build v1.1.7, default (LGPL).
-$jarName = "default-arm64-v8a.jar"
-$jarSha256 = "4363DFA5D3D415B91C1F16F6FB90C3FE59A77DFD3F9B824D2B24B492D6B09DF9"
-$url = "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/$jarName"
+# Pinned jars: media-kit libmpv-android-video-build v1.1.7, default (LGPL).
+$artifacts = @(
+  @{ Jar = "default-arm64-v8a.jar"; Sha = "4363DFA5D3D415B91C1F16F6FB90C3FE59A77DFD3F9B824D2B24B492D6B09DF9"; Abi = "arm64-v8a" },
+  @{ Jar = "default-x86_64.jar"; Sha = "90268CD15F0766E07FB8E427388C621161177C9EB343C544F327BD63232BB236"; Abi = "x86_64" }
+)
 
 function Assert-Hash([string]$path, [string]$expected) {
   $actual = (Get-FileHash $path -Algorithm SHA256).Hash
@@ -32,29 +32,32 @@ if ($SelfTest) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$linkDest = Join-Path $root "src-tauri\libmpv\android\arm64-v8a"
-$jniDest = Join-Path $root "src-tauri\gen\android\app\src\main\jniLibs\arm64-v8a"
-
-if ((Test-Path (Join-Path $linkDest "libmpv.so")) -and (Test-Path (Join-Path $jniDest "libmpv.so"))) {
-  Write-Host "libmpv-android already present"
-  exit 0
-}
-
 $tmp = Join-Path $env:TEMP "duvy-libmpv-android"
-New-Item -ItemType Directory -Force $tmp, $linkDest, $jniDest | Out-Null
-$jar = Join-Path $tmp $jarName
-Write-Host "Downloading $jarName"
-Invoke-WebRequest -UseBasicParsing $url -OutFile $jar
-Assert-Hash $jar $jarSha256
-
+New-Item -ItemType Directory -Force $tmp | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::OpenRead($jar)
-foreach ($name in "libmpv.so", "libmediakitandroidhelper.so") {
-  $entry = $zip.Entries | Where-Object { $_.FullName -eq "lib/arm64-v8a/$name" }
-  if (-not $entry) { $zip.Dispose(); throw "missing $name in jar" }
-  foreach ($dest in $linkDest, $jniDest) {
-    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dest $name), $true)
+
+foreach ($a in $artifacts) {
+  $linkDest = Join-Path $root "src-tauri\libmpv\android\$($a.Abi)"
+  $jniDest = Join-Path $root "src-tauri\gen\android\app\src\main\jniLibs\$($a.Abi)"
+  if ((Test-Path (Join-Path $linkDest "libmpv.so")) -and (Test-Path (Join-Path $jniDest "libmpv.so"))) {
+    Write-Host "libmpv-android $($a.Abi) already present"
+    continue
   }
+  New-Item -ItemType Directory -Force $linkDest, $jniDest | Out-Null
+  $jar = Join-Path $tmp $a.Jar
+  $url = "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/$($a.Jar)"
+  Write-Host "Downloading $($a.Jar)"
+  Invoke-WebRequest -UseBasicParsing $url -OutFile $jar
+  Assert-Hash $jar $a.Sha
+
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($jar)
+  foreach ($name in "libmpv.so", "libmediakitandroidhelper.so") {
+    $entry = $zip.Entries | Where-Object { $_.FullName -eq "lib/$($a.Abi)/$name" }
+    if (-not $entry) { $zip.Dispose(); throw "missing $name in jar" }
+    foreach ($dest in $linkDest, $jniDest) {
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dest $name), $true)
+    }
+  }
+  $zip.Dispose()
+  Write-Host "Wrote $($a.Abi) libmpv.so + helper"
 }
-$zip.Dispose()
-Write-Host "Wrote libmpv.so + libmediakitandroidhelper.so to $linkDest and $jniDest"

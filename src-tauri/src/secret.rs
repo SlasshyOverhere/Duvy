@@ -120,16 +120,18 @@ mod backend {
     /// Tauri initializes ndk-context, which the store builds on.
     #[cfg(target_os = "android")]
     fn ensure_store() -> Result<(), SecretError> {
-        static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-        INIT.get_or_init(|| {
-            let store: std::sync::Arc<
-                dyn keyring_core::api::CredentialStoreApi + Send + Sync,
-            > = android_native_keyring_store::Store::new().map_err(|error| error.to_string())?;
-            keyring_core::set_default_store(store);
-            Ok(())
-        })
-        .clone()
-        .map_err(SecretError::Store)
+        // Retry until it sticks: a too-early call must not poison later ones.
+        static INITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if INITED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let store: std::sync::Arc<dyn keyring_core::api::CredentialStoreApi + Send + Sync> =
+            android_native_keyring_store::Store::new().map_err(|error| {
+                SecretError::Store(format!("android keyring store init failed: {error}"))
+            })?;
+        keyring_core::set_default_store(store);
+        INITED.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn entry(key: &str) -> Result<Entry, SecretError> {
