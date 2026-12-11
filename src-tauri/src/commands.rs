@@ -1661,9 +1661,13 @@ fn release_window(app: &AppHandle) {
 /// Toggle the window's own drop shadow, which also decides whether the host
 /// insets the client rect for it.
 fn set_window_shadow(app: &AppHandle, on: bool) {
+    // Mobile has no window shadow to toggle (and no such API).
+    #[cfg(not(target_os = "android"))]
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_shadow(on);
     }
+    #[cfg(target_os = "android")]
+    let _ = (app, on);
 }
 
 #[tauri::command]

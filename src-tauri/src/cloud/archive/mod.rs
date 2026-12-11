@@ -7,6 +7,7 @@
 //! in-memory test fixtures.
 
 pub(crate) mod entry;
+#[cfg_attr(target_os = "android", path = "rar_stub.rs")]
 pub(crate) mod rar;
 pub(crate) mod sevenz;
 pub(crate) mod tar;

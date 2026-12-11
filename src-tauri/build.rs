@@ -136,12 +136,19 @@ const COMMANDS: &[&str] = &[
 fn main() {
     // libmpv2-sys emits `rustc-link-lib=mpv`; the import library and the
     // runtime DLL live here, outside git. See scripts/fetch-libmpv.ps1.
-    let lib = PathBuf::from("libmpv");
-    println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rerun-if-changed=libmpv/mpv.lib");
-    println!("cargo:rerun-if-changed=libmpv/libmpv-2.dll");
-
-    copy_runtime(&lib);
+    // Android links its own libmpv.so (scripts/fetch-libmpv-android.ps1);
+    // the Windows import library must not enter an NDK link.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let desktop = !target.contains("android") && !target.contains("ios");
+    if desktop {
+        let lib = PathBuf::from("libmpv");
+        println!("cargo:rustc-link-search=native={}", lib.display());
+        println!("cargo:rerun-if-changed=libmpv/mpv.lib");
+        println!("cargo:rerun-if-changed=libmpv/libmpv-2.dll");
+        copy_runtime(&lib);
+    } else {
+        println!("cargo:rerun-if-changed=libmpv/android");
+    }
     comctl6_for_tests();
 
     let attributes = tauri_build::Attributes::new()
@@ -155,6 +162,11 @@ fn main() {
 /// `rustc-link-arg-tests` is rejected and the general form is used.
 #[cfg(windows)]
 fn comctl6_for_tests() {
+    // The manifest dependency is a Windows-host concept; an NDK clang on a
+    // Windows host must never see the MSVC link arg.
+    if !std::env::var("TARGET").unwrap_or_default().contains("windows") {
+        return;
+    }
     println!(
         "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
          name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \

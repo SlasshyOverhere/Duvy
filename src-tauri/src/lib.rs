@@ -8,6 +8,7 @@ mod cloud;
 mod commands;
 mod db;
 mod debrid;
+#[cfg_attr(target_os = "android", path = "frame_stub.rs")]
 mod frame;
 mod json;
 mod meta;
@@ -15,6 +16,7 @@ mod models;
 mod nuvio_sync;
 mod parental;
 mod playback_log;
+#[cfg_attr(target_os = "android", path = "player_stub.rs")]
 mod player;
 mod redact;
 mod secret;
@@ -25,6 +27,7 @@ mod streams;
 mod stremio_sync;
 mod tmdb;
 mod trakt;
+#[cfg_attr(target_os = "android", path = "updates_stub.rs")]
 mod updates;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -689,19 +692,30 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
-        // First, before any window exists: a second launch hands its argv to the
-        // instance already running and exits, instead of opening a rival player
-        // onto the same database and window.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // First, before any window exists: a second launch hands its argv to the
+    // instance already running and exits, instead of opening a rival player
+    // onto the same database and window. Desktop-only: the plugin is an
+    // empty crate on mobile, and Android launches one instance anyway.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder = builder
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    // The updater installs desktop bundles; Android updates come from the
+    // store or a fresh APK, never from latest.json.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    let app = builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // First of all: a panic anywhere below must still leave a line behind.
@@ -764,6 +778,7 @@ pub fn run() {
             // the video surface); only the web layer is see-through, so the
             // picture mpv paints behind it is visible while the player route is
             // open and every other route paints its own background as usual.
+            #[cfg(not(target_os = "android"))]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             }
