@@ -15,7 +15,7 @@ const ALLOWED_PARAMS = new Set([
   "primary_release_year", "year", "region", "certification", "certification_country",
   "vote_average.gte", "vote_average.lte", "vote_count.gte", "search_type",
   "include_null_first_air_dates", "first_air_date_year", "air_date.gte", "air_date.lte",
-  "primary_release_date.gte", "primary_release_date.lte",
+  "primary_release_date.gte", "primary_release_date.lte", "external_source",
 ]);
 
 export default {
