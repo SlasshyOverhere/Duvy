@@ -22,8 +22,26 @@ const DRIVE_SCOPES = [
 ].join(' ');
 
 // No Origin is allowed: the desktop client sends none, and no CORS is granted.
+// The one browser exception is the sign-in interstitial's own form POST to
+// /auth/google/start: browsers always send Origin on a form POST, and it is
+// same-origin by construction (the form is served by this server).
+function sameOriginPost(req) {
+  if (req.method !== 'POST' || req.path !== '/auth/google/start') return false;
+  try {
+    const originHost = new URL(req.headers.origin).host;
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    return !!reqHost && originHost === reqHost;
+  } catch {
+    return false;
+  }
+}
+
 app.use((req, res, next) => {
-  if (req.headers.origin) return res.status(403).json({ error: 'forbidden_origin' });
+  if (req.headers.origin && !sameOriginPost(req)) {
+    return res.status(403).json({ error: 'forbidden_origin' });
+  }
   next();
 });
 
