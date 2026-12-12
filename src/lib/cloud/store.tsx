@@ -553,14 +553,14 @@ export interface CloudStore {
   scanAll: () => Promise<void>;
   checkChanges: () => Promise<void>;
   cancelScan: () => Promise<void>;
-  /** Reloads the library grid, stats and both home rows. */
-  refreshLibrary: () => Promise<void>;
-  loadFolders: () => Promise<void>;
+  /** Reloads the library grid, stats and both home rows. True when every read landed. */
+  refreshLibrary: () => Promise<boolean>;
+  loadFolders: () => Promise<boolean>;
   /** Opens a show (and closes any open details panel). */
   loadShow: (showId: number, seed?: CloudMedia) => Promise<void>;
   closeShow: () => void;
   /** Opens a movie or episode's details panel; a show behind it stays open. */
-  loadMedia: (id: number, seed?: CloudMedia) => Promise<void>;
+  loadMedia: (id: number, seed?: CloudMedia) => Promise<boolean>;
   closeMedia: () => void;
   /** Searches the Cloud library; an empty query clears the results. */
   searchLibrary: (query: string) => Promise<void>;
@@ -857,8 +857,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   // --- P1 loaders ---------------------------------------------------------
 
-  const loadFolders = useCallback(async (): Promise<void> => {
-    if (!available) return;
+  const loadFolders = useCallback(async (): Promise<boolean> => {
+    if (!available) return false;
     const run = ++folderGen.current;
     try {
       const next = normalizeFolders(await api.cloud.folders());
@@ -867,10 +867,12 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         setFolders(next);
         setError(null);
       }
+      return mounted.current && run === folderGen.current;
     } catch (e) {
       if (mounted.current && run === folderGen.current) {
         fail(errorMessage(e, "Could not load Drive folders."));
       }
+      return false;
     } finally {
       if (mounted.current && run === folderGen.current) setFoldersLoaded(true);
     }
@@ -930,16 +932,18 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     }
   }, [available, applyScanStatus]);
 
-  const loadStats = useCallback(async (): Promise<void> => {
-    if (!available) return;
+  const loadStats = useCallback(async (): Promise<boolean> => {
+    if (!available) return false;
     const run = ++statsGen.current;
     try {
       const next = normalizeStats(await api.cloud.stats());
       if (mounted.current && run === statsGen.current) setStats(next);
+      return mounted.current && run === statsGen.current;
     } catch (e) {
       if (mounted.current && run === statsGen.current) {
         fail(errorMessage(e, "Could not load Cloud stats."));
       }
+      return false;
     }
   }, [available, fail]);
 
@@ -982,9 +986,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     [runCacheAction],
   );
 
-  const loadHomeRows = useCallback(async (): Promise<void> => {
-    if (!available) return;
+  const loadHomeRows = useCallback(async (): Promise<boolean> => {
+    if (!available) return false;
     const run = ++rowsGen.current;
+    let ok = true;
     // Land each row as soon as its own fetch resolves: waiting for both
     // lets one slow invoke stall Recently Added behind the generation
     // guard, which is how the mounted view stayed stale while stats moved.
@@ -995,6 +1000,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         }
       },
       (error: unknown) => {
+        ok = false;
         if (mounted.current && run === rowsGen.current) {
           fail(errorMessage(error, "Could not load the Cloud home rows."));
         }
@@ -1007,17 +1013,19 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         }
       },
       (error: unknown) => {
+        ok = false;
         if (mounted.current && run === rowsGen.current) {
           fail(errorMessage(error, "Could not load the Cloud home rows."));
         }
       },
     );
     await Promise.allSettled([recent, cont]);
+    return ok && mounted.current && run === rowsGen.current;
   }, [available, fail]);
 
   const loadLibrary = useCallback(
-    async (filter: CloudLibraryFilter = { limit: LIBRARY_LIMIT }): Promise<void> => {
-      if (!available) return;
+    async (filter: CloudLibraryFilter = { limit: LIBRARY_LIMIT }): Promise<boolean> => {
+      if (!available) return false;
       const run = ++libraryGen.current;
       if (mounted.current) setLibraryLoading(true);
       try {
@@ -1026,10 +1034,12 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           setLibrary(next);
           setError(null);
         }
+        return mounted.current && run === libraryGen.current;
       } catch (e) {
         if (mounted.current && run === libraryGen.current) {
           fail(errorMessage(e, "Could not load the Cloud library."));
         }
+        return false;
       } finally {
         if (mounted.current && run === libraryGen.current) setLibraryLoading(false);
       }
@@ -1037,16 +1047,17 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     [available, fail],
   );
 
-  const refreshLibrary = useCallback(async (): Promise<void> => {
+  const refreshLibrary = useCallback(async (): Promise<boolean> => {
     if (!available) {
       fail(DESKTOP_ONLY);
-      return;
+      return false;
     }
-    await Promise.allSettled([
+    const results = await Promise.allSettled([
       loadLibrary({ limit: LIBRARY_LIMIT }),
       loadStats(),
       loadHomeRows(),
     ]);
+    return results.every((result) => result.status === "fulfilled" && result.value);
   }, [available, fail, loadHomeRows, loadLibrary, loadStats]);
 
   const loadLibraryData = useCallback(async (): Promise<void> => {
@@ -1375,7 +1386,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   }, [available, fail, loadScanStatus]);
 
   const loadShowEpisodes = useCallback(
-    async (id: number, readHeader: boolean): Promise<void> => {
+    async (id: number, readHeader: boolean): Promise<boolean> => {
       const run = ++showGen.current;
       if (mounted.current) {
         setShowLoading(true);
@@ -1385,7 +1396,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         api.cloud.episodes(id),
         readHeader ? api.cloud.mediaInfo(id) : Promise.resolve(null),
       ]);
-      if (!mounted.current || run !== showGen.current) return;
+      if (!mounted.current || run !== showGen.current) return false;
       if (episodesResult.status === "fulfilled") {
         setShowEpisodes(normalizeMediaList(episodesResult.value));
       }
@@ -1400,6 +1411,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       if (problem && problem.status === "rejected") {
         fail(errorMessage(problem.reason, "Could not load that show."));
       }
+      return !problem;
     },
     [fail],
   );
@@ -1437,10 +1449,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loadMedia = useCallback(
-    async (id: number, seed?: CloudMedia): Promise<void> => {
+    async (id: number, seed?: CloudMedia): Promise<boolean> => {
       if (!available) {
         fail(DESKTOP_ONLY);
-        return;
+        return false;
       }
       const run = ++mediaGen.current;
       if (mounted.current) {
@@ -1451,12 +1463,14 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       }
       try {
         const next = normalizeMedia(await api.cloud.mediaInfo(id));
-        if (!mounted.current || run !== mediaGen.current) return;
+        if (!mounted.current || run !== mediaGen.current) return false;
         if (next) setSelectedMedia(next);
+        return true;
       } catch (e) {
         if (run === mediaGen.current) {
           fail(errorMessage(e, "Could not load that title."));
         }
+        return false;
       } finally {
         if (mounted.current && run === mediaGen.current) setMediaLoading(false);
       }
@@ -2317,8 +2331,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
       if (mediaIdRef.current !== null) {
         jobs.push(loadMedia(mediaIdRef.current));
       }
-      await Promise.allSettled(jobs);
-      if (stamp !== null) librarySigRef.current = stamp;
+      const results = await Promise.allSettled(jobs);
+      // Stamp only a reload whose reads all landed. The loaders swallow
+      // errors into fail(), so success is their boolean, not settlement:
+      // stamping a failed reload absorbs the change and the poll never
+      // retries it. Unstamped, the next tick sees the same signature
+      // mismatch and reloads again.
+      const landed = results.every(
+        (result) => result.status === "fulfilled" && result.value === true,
+      );
+      if (landed && stamp !== null) librarySigRef.current = stamp;
     } finally {
       reloadRunning.current = false;
       if (reloadQueued.current) {
@@ -2421,9 +2443,13 @@ export function CloudProvider({ children }: { children: ReactNode }) {
         if (!mounted.current) return;
         const sig = librarySignature(statsRaw, recentRaw);
         if (librarySigRef.current === sig) return;
-        const first = librarySigRef.current === null;
-        librarySigRef.current = sig;
-        if (first) return;
+        // Baseline only: the initial load covers this signature. Later
+        // changes are stamped by reloadLibraryViews once its reads land,
+        // so a failed reload stays un-stamped and the next tick retries.
+        if (librarySigRef.current === null) {
+          librarySigRef.current = sig;
+          return;
+        }
         void reloadLibraryViews();
         void loadNotifications();
       } catch {
