@@ -16,13 +16,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-updater = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
-# Playback runs inside this process; see build.rs for the import library.
-libmpv2 = "7"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "gzip",
@@ -45,13 +42,30 @@ tokio = { version = "1", features = [
 url = "2"
 # OS protected storage: Credential Manager, Keychain, Secret Service.
 keyring = "4"
-tauri-plugin-single-instance = "2"
 # Cloud: PKCE (sha2 + base64) and the random verifier/state.
 sha2 = "0.10"
 base64 = "0.23"
 rand = "0.10"
 tar = "0.4.46"
 sevenz-rust = "0.6.1"
+
+# libmpv links the platform build from build.rs (Windows DLL on desktop,
+# Android .so on Android). Desktop-only: the updater and single-instance
+# plugins have no mobile implementation, and unrar's C++ fails under the NDK.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+libmpv2 = "7"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+android-native-keyring-store = "2"
+keyring-core = "1"
+rustls-platform-verifier = "0.7"
+rustls = "0.23"
+webpki-roots = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-single-instance = "2"
 unrar = "0.5.8"
 
 [target.'cfg(windows)'.dependencies]

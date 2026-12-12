@@ -158,7 +158,7 @@ fn same_origin(previous: &url::Url, next: &url::Url) -> bool {
 
 fn token_client() -> reqwest::Client {
     static SHARED: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let stays = attempt
@@ -170,7 +170,10 @@ fn token_client() -> reqwest::Client {
                 } else {
                     attempt.error("refusing to send a server token to another host")
                 }
-            }))
+            }));
+        #[cfg(target_os = "android")]
+        let builder = builder.use_preconfigured_tls(crate::android_tls_config());
+        builder
             .build()
             .expect("the media server client should build")
     });

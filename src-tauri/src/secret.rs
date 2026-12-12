@@ -1,7 +1,8 @@
 //! Credential storage.
 //!
 //! Secrets live in the OS protected store (Windows Credential Manager, macOS
-//! Keychain, Linux Secret Service) through `keyring`. SQLite only ever holds a
+//! Keychain, Linux Secret Service, Android Keystore) through `keyring`.
+//! SQLite only ever holds a
 //! `keyring:1` marker, never the value. When the store is missing or refuses a
 //! write the call fails: nothing is ever written in the clear.
 //!
@@ -110,12 +111,40 @@ fn from_hex(text: &str) -> Result<Vec<u8>, SecretError> {
 #[cfg(not(test))]
 mod backend {
     use super::SecretError;
-    use keyring::Entry;
+
+    // The keyring v1 wrapper hard-fails on Android by design (its own init
+    // returns Err for Android, so Entry::new never reaches the core store);
+    // use the core Entry directly there, over the Android Keystore store.
+    #[cfg(not(target_os = "android"))]
+    type PlatEntry = keyring::Entry;
+    #[cfg(target_os = "android")]
+    type PlatEntry = keyring_core::Entry;
 
     const SERVICE: &str = "duvy";
 
-    fn entry(key: &str) -> Result<Entry, SecretError> {
-        Entry::new(SERVICE, key).map_err(|error| SecretError::Store(error.to_string()))
+    /// Android has no Credential Manager/Keychain/Secret Service; secrets go
+    /// to SharedPreferences encrypted by an Android Keystore key instead.
+    /// Tauri initializes ndk-context, which the store builds on.
+    #[cfg(target_os = "android")]
+    fn ensure_store() -> Result<(), SecretError> {
+        // Retry until it sticks: a too-early call must not poison later ones.
+        static INITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if INITED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let store: std::sync::Arc<dyn keyring_core::api::CredentialStoreApi + Send + Sync> =
+            android_native_keyring_store::Store::new().map_err(|error| {
+                SecretError::Store(format!("android keyring store init failed: {error}"))
+            })?;
+        keyring_core::set_default_store(store);
+        INITED.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn entry(key: &str) -> Result<PlatEntry, SecretError> {
+        #[cfg(target_os = "android")]
+        ensure_store()?;
+        PlatEntry::new(SERVICE, key).map_err(|error| SecretError::Store(error.to_string()))
     }
 
     pub fn save(key: &str, value: &str) -> Result<(), SecretError> {

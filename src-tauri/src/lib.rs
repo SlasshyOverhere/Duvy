@@ -25,6 +25,7 @@ mod streams;
 mod stremio_sync;
 mod tmdb;
 mod trakt;
+#[cfg_attr(target_os = "android", path = "updates_stub.rs")]
 mod updates;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -267,6 +268,7 @@ fn set_window_frame(hwnd: isize, borderless: bool) {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn set_window_frame(_hwnd: isize, _borderless: bool) {}
 
 /// Toggle a borderless, monitor-filling window.
@@ -490,6 +492,14 @@ pub fn video_host(app: &tauri::AppHandle) -> Option<isize> {
     #[cfg(not(windows))]
     {
         let _ = window;
+        // Android: the Kotlin SurfaceView's global-ref Surface (player.rs).
+        #[cfg(target_os = "android")]
+        {
+            let surface = player::android_surface_ptr();
+            if surface != 0 {
+                return Some(surface);
+            }
+        }
         None
     }
 }
@@ -616,12 +626,31 @@ pub fn http_client() -> reqwest::Client {
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent("Duvy/0.1 (+https://github.com/SlasshyOverhere/Duvy)")
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(8))
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(16);
+    // Android: bundled WebPKI roots instead of the platform verifier, whose
+    // JNI/Kotlin init path proved device- and build-fragile (release R8,
+    // per-device behaviour) while every HTTPS host failed at once.
+    #[cfg(target_os = "android")]
+    let builder = builder.use_preconfigured_tls(android_tls_config());
+    builder
+}
+
+/// TLS config over bundled WebPKI roots for Android clients that must not
+/// depend on the platform verifier's JNI initialization.
+#[cfg(target_os = "android")]
+pub(crate) fn android_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|anchor| anchor.to_owned()));
+    rustls::ClientConfig::builder()
+        .with_root_certificates(std::sync::Arc::new(roots))
+        .with_no_client_auth()
 }
 
 /// Addon traffic: the shared tuning plus a resolver that refuses names pointing
@@ -689,19 +718,30 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
-        // First, before any window exists: a second launch hands its argv to the
-        // instance already running and exits, instead of opening a rival player
-        // onto the same database and window.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // First, before any window exists: a second launch hands its argv to the
+    // instance already running and exits, instead of opening a rival player
+    // onto the same database and window. Desktop-only: the plugin is an
+    // empty crate on mobile, and Android launches one instance anyway.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder = builder
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    // The updater installs desktop bundles; Android updates come from the
+    // store or a fresh APK, never from latest.json.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    let app = builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // First of all: a panic anywhere below must still leave a line behind.
@@ -764,6 +804,7 @@ pub fn run() {
             // the video surface); only the web layer is see-through, so the
             // picture mpv paints behind it is visible while the player route is
             // open and every other route paints its own background as usual.
+            #[cfg(not(target_os = "android"))]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             }

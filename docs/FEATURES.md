@@ -83,7 +83,8 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 | Windows | **Done** | MSI and NSIS built and released by CI on tag; updater bundles are signed, the installers carry no Authenticode signature |
 | Player | **Done** | libmpv bundled with the app, no download and no external player |
 | macOS / Linux | Untested | libmpv's own window fallback, no packaging support |
-| Android / iOS / TV | Out of scope | Desktop only |
+| Android (phone) | Beta | Tauri build: browsing, library, addons, sync and in-app libmpv playback (arm64 APK, sideload-signed). See [ANDROID.md](./ANDROID.md) |
+| iOS / TV | Out of scope | Desktop and Android phone only |
 
 ## Design choices
 

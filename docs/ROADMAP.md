@@ -10,6 +10,7 @@ Effort is a rough single-developer estimate, not a promise:
 
 | Change |
 | --- |
+| Android phone build: Tauri Android shell, libmpv on a Kotlin SurfaceView (gpu + mediacodec_embed fallback), Android Keystore secrets, platform-verifier TLS init |
 | Local P2P engine removed: torrent rows now play through a debrid account only |
 | Startup, playback and network latency pass: parallel fan-out with budgets, cached settings, merged progress writes, lighter Home |
 | Player runs in-process on libmpv; the external `mpv.exe` download is gone |
@@ -68,7 +69,7 @@ The five highest value-per-effort items, in order:
 | PL-19 | mpv decoder tuning | Engine, video output, decoder priority, software-fallback threads, DV7 to HEVC, VOD cache | M | Buffers, `hwdec-codecs=all` and peak detection shipped; the rest is a hardware toggle only |
 | PL-20 | HDR passthrough | `target-colorspace-hint`, `vo` fallback chain | S | HDR is detected and tone-mapped, never signalled to the panel |
 | PL-21 | Keyboard depth | Source and episode hotkeys, wheel seek | S | Wheel volume, next-episode and stream-info keys shipped |
-| PL-23 | Mobile gestures | Touch, double-tap seek, mobile PiP, iOS presets | - | Out of scope, desktop only |
+| PL-23 | Mobile gestures | Touch, double-tap seek, mobile PiP, iOS presets | - | Phone build shipped without gestures; touch targets and layout only |
 
 ## Sources, streams, debrid, servers
 

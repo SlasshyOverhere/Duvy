@@ -54,6 +54,18 @@ async fn fetch_json(url: &str) -> Result<Value, String> {
     fetch_json_within(url, None).await
 }
 
+/// The full error chain: reqwest's top line alone hides whether DNS, the
+/// connection, or TLS certificate verification actually failed.
+fn chain(error: &reqwest::Error) -> String {
+    let mut out = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        out.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    out
+}
+
 /// Far past any real addon reply, and enough to stop a hostile one from
 /// buffering the machine out of memory.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -98,7 +110,7 @@ async fn fetch_json_within(
     let mut response = request
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| format!("request failed: {}", chain(&e)))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
@@ -115,7 +127,7 @@ async fn fetch_json_within(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("request failed: {e}"))?
+        .map_err(|e| format!("request failed: {}", chain(&e)))?
     {
         if body.len() + chunk.len() > MAX_BODY {
             return Err(too_large());
@@ -1661,9 +1673,13 @@ fn release_window(app: &AppHandle) {
 /// Toggle the window's own drop shadow, which also decides whether the host
 /// insets the client rect for it.
 fn set_window_shadow(app: &AppHandle, on: bool) {
+    // Mobile has no window shadow to toggle (and no such API).
+    #[cfg(not(target_os = "android"))]
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_shadow(on);
     }
+    #[cfg(target_os = "android")]
+    let _ = (app, on);
 }
 
 #[tauri::command]

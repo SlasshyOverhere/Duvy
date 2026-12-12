@@ -1,0 +1,129 @@
+/* Android-only layer. Scoped to the platform marker App.tsx sets on <html>
+   at runtime, so desktop styles are untouched when this ships in the bundle. */
+
+html[data-platform="android"] body {
+  overscroll-behavior: none;
+}
+
+.m-root {
+  min-height: 100dvh;
+}
+
+.m-topbar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(52px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 12px 0;
+  background: linear-gradient(
+    to bottom,
+    rgba(5, 5, 5, 0.94) 0%,
+    rgba(5, 5, 5, 0.72) 62%,
+    transparent 100%
+  );
+}
+
+.m-topbar-spacer {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+}
+
+.m-word {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.m-view {
+  padding-bottom: calc(76px + env(safe-area-inset-bottom));
+}
+
+/* The desktop two-row dock drives its own generous top padding; the slim
+   mobile bar needs far less. */
+html[data-platform="android"] .page {
+  padding-top: calc(58px + env(safe-area-inset-top));
+}
+
+html[data-platform="android"] .hero-body {
+  padding-top: 84px;
+}
+
+html[data-platform="android"] .detail-hero {
+  padding-top: 150px;
+}
+
+.m-tabbar {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 40;
+  display: flex;
+  background: rgba(8, 8, 10, 0.92);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.m-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: calc(56px + env(safe-area-inset-bottom));
+  padding: 7px 0 calc(7px + env(safe-area-inset-bottom));
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  touch-action: manipulation;
+}
+
+.m-tab.is-active {
+  color: var(--text);
+}
+
+/* Player: touch-sized targets and a thumb-friendly seek strip. */
+html[data-platform="android"] .pv-cbtn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+html[data-platform="android"] .pv-track {
+  min-height: 28px;
+  min-width: 0;
+  touch-action: none;
+}
+
+/* The transport row outgrows a phone width with the skip buttons:
+   wrap the track/speed group under the playback pill instead of clipping. */
+html[data-platform="android"] .pv-controls {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+html[data-platform="android"] .pv-vslider {
+  flex: 0 1 4.5rem;
+  width: 4.5rem;
+}
+
+html[data-platform="android"] .pv-seek {
+  padding-block: 8px;
+}
+
+html[data-platform="android"] .pv-timeline {
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+}
+
+html[data-platform="android"] .toasts {
+  left: 12px;
+  right: 12px;
+  bottom: calc(72px + env(safe-area-inset-bottom));
+  max-width: none;
+}
