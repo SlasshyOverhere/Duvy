@@ -4846,6 +4846,8 @@ input[type="range"]::-webkit-slider-thumb {
 
 .toast-copy {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -5675,6 +5677,7 @@ input[type="range"]::-webkit-slider-thumb {
 
   .settings-nav-group {
     flex-direction: row;
+    flex: 0 0 auto;
     gap: 2px;
   }
 
@@ -5683,6 +5686,7 @@ input[type="range"]::-webkit-slider-thumb {
   }
 
   .settings-nav button {
+    flex: 0 0 auto;
     white-space: nowrap;
   }
 
@@ -5830,7 +5834,8 @@ input[type="range"]::-webkit-slider-thumb {
   }
 
   .page {
-    padding-top: calc(var(--nav-h) + 54px);
+    /* Two dock rows sit above the content; clear them fully. */
+    padding-top: calc(var(--nav-h) + 88px);
   }
 
   .hero-body {
