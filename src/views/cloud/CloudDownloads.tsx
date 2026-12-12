@@ -14,6 +14,7 @@ import { useApp } from "../../lib/store";
 
 function DownloadRow({ job }: { job: DownloadJob }) {
   const cloud = useCloud();
+  const { confirm } = useApp();
   const active = isDownloadActive(job.status);
   const percent = downloadPercent(job);
   const eta = downloadEtaSeconds(job);
@@ -92,10 +93,20 @@ function DownloadRow({ job }: { job: DownloadJob }) {
         <Button
           variant="text"
           icon="trash"
-          onClick={() => void cloud.deleteDownload(job.id)}
+          onClick={async () => {
+            const ok = await confirm({
+              title: "Remove this download?",
+              body: active
+                ? "The download stops and its partial file is deleted. Files already saved stay on this machine."
+                : "This removes the job from the list. The downloaded file stays on this machine.",
+              confirmLabel: active ? "Stop and remove" : "Remove from list",
+              danger: true,
+            });
+            if (ok) await cloud.deleteDownload(job.id);
+          }}
           disabled={cloud.downloadBusy}
         >
-          Delete
+          {active ? "Stop" : "Remove"}
         </Button>
       </div>
     </article>
@@ -135,7 +146,8 @@ export function CloudDownloads() {
       (isDownloadActive(job.status) ? active : finished).push(job);
     }
     const newest = (a: DownloadJob, b: DownloadJob) =>
-      (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+      (b.createdAt ?? b.updatedAt ?? 0) - (a.createdAt ?? a.updatedAt ?? 0) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     active.sort(newest);
     finished.sort(newest);
     return { active, finished };

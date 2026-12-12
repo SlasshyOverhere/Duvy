@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button, EmptyState, Icon, IconButton } from "../../components/ui";
 import {
   CLOUD_COLLECTION_FIELDS,
@@ -19,18 +19,19 @@ import { cloudMediaKey, type CloudMedia } from "../../lib/cloud/types";
 
 interface RuleRowProps {
   rule: CloudCollectionRule;
+  index: number;
   onChange: (rule: CloudCollectionRule) => void;
   onRemove: () => void;
 }
 
-function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
+function RuleRow({ rule, index, onChange, onRemove }: RuleRowProps) {
   const spec = collectionFieldSpec(rule.field);
 
   return (
     <div className="cloud-rule">
       <select
         className="cloud-rule-select"
-        aria-label="Rule field"
+        aria-label={`Rule ${index + 1} field`}
         value={rule.field}
         onChange={(event) =>
           onChange(retargetCollectionRule(rule, event.target.value as CloudCollectionField))
@@ -45,7 +46,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
 
       <select
         className="cloud-rule-select"
-        aria-label="Rule operator"
+        aria-label={`Rule ${index + 1} operator`}
         value={rule.operator}
         onChange={(event) =>
           onChange({ ...rule, operator: event.target.value as CloudCollectionOperator })
@@ -61,7 +62,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
       {spec.options ? (
         <select
           className="cloud-rule-select"
-          aria-label="Rule value"
+          aria-label={`Rule ${index + 1} value`}
           value={rule.value}
           onChange={(event) => onChange({ ...rule, value: event.target.value })}
         >
@@ -74,7 +75,7 @@ function RuleRow({ rule, onChange, onRemove }: RuleRowProps) {
       ) : (
         <input
           className="cloud-rule-value"
-          aria-label="Rule value"
+          aria-label={`Rule ${index + 1} value`}
           type={spec.kind === "number" ? "number" : "text"}
           inputMode={spec.kind === "number" ? "numeric" : undefined}
           placeholder={spec.placeholder ?? "value"}
@@ -107,6 +108,7 @@ export function CloudCollections({
 }: CloudCollectionsProps) {
   const [editing, setEditing] = useState<CloudCollection | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const deleteOpener = useRef<HTMLElement | null>(null);
 
   // One pass per collection so every row shows its live match count and preview.
   const matches = useMemo(() => {
@@ -226,6 +228,7 @@ export function CloudCollections({
               <RuleRow
                 key={index}
                 rule={rule}
+                index={index}
                 onChange={(next) => updateRule(index, next)}
                 onRemove={() => removeRule(index)}
               />
@@ -302,7 +305,14 @@ export function CloudCollections({
                         <Button variant="danger" onClick={() => remove(collection.id)}>
                           Delete
                         </Button>
-                        <Button variant="text" onClick={() => setConfirmId(null)}>
+                        <Button
+                          variant="text"
+                          autoFocus
+                          onClick={() => {
+                            setConfirmId(null);
+                            requestAnimationFrame(() => deleteOpener.current?.focus());
+                          }}
+                        >
                           Cancel
                         </Button>
                       </>
@@ -311,7 +321,10 @@ export function CloudCollections({
                         className="danger"
                         icon="trash"
                         label={`Delete ${collection.name}`}
-                        onClick={() => setConfirmId(collection.id)}
+                        onClick={(event) => {
+                          deleteOpener.current = event.currentTarget;
+                          setConfirmId(collection.id);
+                        }}
                       />
                     )}
                   </div>

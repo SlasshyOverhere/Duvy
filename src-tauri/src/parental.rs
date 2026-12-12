@@ -118,12 +118,15 @@ pub async fn guide(client: &reqwest::Client, meta_id: &str) -> Vec<ParentalWarni
     if !response.status().is_success() {
         return Vec::new();
     }
-    let warnings = response
-        .json::<Value>()
-        .await
-        .map(|value| parse(&value))
-        .unwrap_or_default();
-    if let Ok(mut entries) = cache().lock() {
+    // Only a well-formed response with an actual guide is cached: a
+    // malformed 200 must not pin an empty result for the whole process.
+    let Ok(value) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    let warnings = parse(&value);
+    if !warnings.is_empty()
+        && let Ok(mut entries) = cache().lock()
+    {
         if entries.len() >= CACHE_LIMIT {
             entries.clear();
         }

@@ -26,6 +26,17 @@ function Assert-Url([string]$url) {
   }
 }
 
+# Invoke-WebRequest truncates silently on flaky mirrors; curl retries instead. The pinned hash still decides trust.
+function Download-File([string]$url, [string]$out) {
+  $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+  if ($curl) {
+    & $curl.Source --fail --location --retry 3 --connect-timeout 30 -o $out $url
+    if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
+  } else {
+    Invoke-WebRequest -UseBasicParsing $url -OutFile $out -TimeoutSec 300
+  }
+}
+
 if ($SelfTest) {
   $probe = Join-Path $env:TEMP "duvy-hash-selftest"
   Set-Content $probe "selftest" -NoNewline
@@ -35,6 +46,13 @@ if ($SelfTest) {
   try { Assert-Hash $probe ("0" * 64) } catch { $rejected = $true }
   Remove-Item $probe -Force
   if (-not $rejected) { throw "the checksum gate accepted a wrong hash" }
+  foreach ($bad in @("https://evil.example/x", "https://sourceforge.net.evil.example/x", "http://downloads.sourceforge.net/x")) {
+    $rejected = $false
+    try { Assert-Url $bad } catch { $rejected = $true }
+    if (-not $rejected) { throw "the URL gate accepted $bad" }
+  }
+  Assert-Url "https://x.sourceforge.net/projects/mpv-player-windows/files/libmpv/archive.7z/download"
+  if ($archiveSha256 -notmatch '^[0-9A-F]{64}$') { throw "the pinned hash is not a SHA-256 hex digest" }
   Write-Host "Self-test passed: the pinned hash matches and a wrong hash fails closed."
   exit 0
 }
@@ -44,7 +62,9 @@ $dest = Join-Path $root "src-tauri\libmpv"
 
 New-Item -ItemType Directory -Force $dest | Out-Null
 
-if ((Test-Path (Join-Path $dest "mpv.lib")) -and (Test-Path (Join-Path $dest "libmpv-2.dll"))) {
+$stamp = Join-Path $dest "archive.sha256"
+if ((Test-Path (Join-Path $dest "mpv.lib")) -and (Test-Path (Join-Path $dest "libmpv-2.dll")) -and
+    (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq $archiveSha256)) {
   Write-Host "libmpv already present in $dest"
   exit 0
 }
@@ -56,13 +76,13 @@ $archive = Join-Path $tmp "mpv-dev.7z"
 
 Write-Host "Downloading $archiveName"
 $url = "https://sourceforge.net/projects/mpv-player-windows/files/libmpv/$archiveName/download"
-Invoke-WebRequest -UseBasicParsing $url -OutFile $archive
+Download-File $url $archive
 # SourceForge can answer with an HTML interstitial that meta-refreshes to the real file.
 if ((Get-Item $archive).Length -lt 1MB) {
   $next = [regex]::Match((Get-Content $archive -Raw), '(?i)url=([^"]+)"').Groups[1].Value -replace '&amp;', '&'
   if (-not $next) { throw "Unexpected download payload from SourceForge." }
   Assert-Url $next
-  Invoke-WebRequest -UseBasicParsing $next -OutFile $archive
+  Download-File $next $archive
 }
 # The pinned hash is the only thing that makes this binary trusted.
 Assert-Hash $archive $archiveSha256
@@ -70,6 +90,7 @@ Assert-Hash $archive $archiveSha256
 # The full path on purpose: a Git-for-Windows shell puts an MSYS tar first on
 # PATH, and that one cannot read a Windows path.
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $tmp
+if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract the archive" }
 
 $dll = Join-Path $tmp "libmpv-2.dll"
 if (-not (Test-Path $dll)) { throw "The archive did not contain libmpv-2.dll" }
@@ -106,5 +127,6 @@ try {
   Write-Warning "Could not copy libmpv-2.dll into $dest; playback will fail at runtime. $_"
   throw
 }
+Set-Content $stamp $archiveSha256 -NoNewline
 Write-Host "Wrote $dest\mpv.lib and $dest\libmpv-2.dll"
 Write-Host "Check the build's license before shipping: GPL builds cannot be bundled in a closed-source app."

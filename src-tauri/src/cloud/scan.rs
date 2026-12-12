@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -110,6 +110,10 @@ impl ScanState {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn token(&self) -> &AtomicBool {
+        &self.cancel
     }
 
     pub fn is_background(&self) -> bool {
@@ -227,9 +231,10 @@ async fn walk(
     folder_id: &str,
     out: &mut Vec<DriveEntry>,
     seen: &mut HashSet<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut complete = true;
     if out.len() >= MAX_FILES {
-        return Ok(());
+        return Ok(false);
     }
     seen.insert(folder_id.to_string());
     // (folder id, names from the tracked root to this folder, depth)
@@ -237,21 +242,30 @@ async fn walk(
     queue.push_back((folder_id.to_string(), Vec::new(), 0));
     while !queue.is_empty() {
         if state.cloud.scan.cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         let batch: Vec<(String, Vec<String>, usize)> = queue.drain(..).collect();
         let (listings, _stats) =
-            bounded_map_adaptive(batch, move |index, (id, path, depth)| async move {
+            bounded_map_adaptive(batch, state.cloud.scan.token(), move |index, (id, path, depth)| async move {
                 let result = drive::list_folder(state, &id).await;
                 let success = result.is_ok();
                 (index, (result, path, depth), success)
             })
             .await;
         for (result, path, depth) in listings {
-            let children = result?;
+            // One unreadable folder must not abort the whole walk or mark
+            // the folder fully scanned.
+            let children = match result {
+                Ok(children) => children,
+                Err(error) => {
+                    eprintln!("[cloud scan] folder listing failed: {error}");
+                    complete = false;
+                    continue;
+                }
+            };
             for child in children {
                 if out.len() >= MAX_FILES || state.cloud.scan.cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if !seen.insert(child.id.clone()) {
                     continue;
@@ -271,7 +285,7 @@ async fn walk(
             }
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 #[derive(Debug, Clone)]
@@ -485,7 +499,7 @@ async fn scan_folder(
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    walk(state, &folder.folder_id, &mut entries, &mut seen).await?;
+    let complete = walk(state, &folder.folder_id, &mut entries, &mut seen).await?;
     report.scanned = entries.len() as i64;
 
     let mut fresh_candidates = Vec::new();
@@ -558,6 +572,8 @@ async fn scan_folder(
         library::pending_failures(&conn, FAILURE_RETRY_LIMIT)?
     };
     let mut retry_candidates = Vec::new();
+    let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+        std::collections::HashMap::new();
     for failure in failures {
         if state.cloud.scan.cancelled() {
             break;
@@ -574,11 +590,9 @@ async fn scan_folder(
             }
             .unwrap_or_else(|| folder.folder_id.clone());
             report.scanned += 1;
-            retry_candidates.push(Candidate {
-                file,
-                folders: vec![folder.folder_name.clone()],
-                root,
-            });
+            let tracked_root: HashSet<String> = [root.clone()].into_iter().collect();
+            let folders = ancestor_names(state, &file, &tracked_root, &mut names_cache).await;
+            retry_candidates.push(Candidate { file, folders, root });
         }
     }
     retry_candidates.append(&mut fresh_candidates);
@@ -587,12 +601,15 @@ async fn scan_folder(
     index_candidates(app, state, candidates, &mut report, force_repair).await?;
     repair_pass(app, state, &mut report, force_repair).await?;
 
-    if !state.cloud.scan.cancelled() {
+    if complete && !state.cloud.scan.cancelled() {
         let conn = state.db.conn();
         library::mark_folder_scanned(&conn, folder.id, crate::db::now())
             .map_err(|error| error.to_string())?;
     }
     report.message = summary(&report);
+    if !complete && !state.cloud.scan.cancelled() {
+        report.message.push_str(" Some folders could not be read in full; scan again to finish.");
+    }
     if state.cloud.scan.cancelled() {
         report.message = format!("Scan cancelled. {}", report.message);
     }
@@ -688,6 +705,7 @@ pub(crate) struct AdaptiveStats {
 /// polled locally in this one loop, so callers may borrow non-'static state.
 pub(crate) async fn bounded_map_adaptive<I, O, F, Fut>(
     items: Vec<I>,
+    cancel: &AtomicBool,
     make: F,
 ) -> (Vec<O>, AdaptiveStats)
 where
@@ -699,7 +717,10 @@ where
     let mut inflight: Vec<Pin<Box<Fut>>> = Vec::new();
     let mut window = AdaptiveWindow::new();
     std::future::poll_fn(|cx: &mut Context<'_>| loop {
-        while inflight.len() < window.window {
+        // Stop launching new work on cancel; in-flight futures drain so
+        // finished slots stay aligned for the caller.
+        let cancelled = cancel.load(Ordering::SeqCst);
+        while !cancelled && inflight.len() < window.window {
             let Some((index, item)) = pending.next() else {
                 break;
             };
@@ -734,6 +755,84 @@ where
     .await;
     let results = slots.into_iter().flatten().collect();
     (results, window.stats())
+}
+
+/// Fetches each wanted show's full video list once, instead of once per
+/// episode inside the enrichment window.
+async fn show_video_map(
+    state: &AppState,
+    imdbs: Vec<String>,
+) -> Arc<HashMap<String, Vec<crate::addons::Video>>> {
+    if imdbs.is_empty() {
+        return Arc::new(HashMap::new());
+    }
+    let client = state.http.clone();
+    let (resolved, _stats) = bounded_map_adaptive(imdbs, state.cloud.scan.token(), {
+        let client = client.clone();
+        move |index, imdb| {
+            let client = client.clone();
+            async move {
+                let videos = enrich::show_videos(&client, &imdb).await;
+                let success = videos.is_some();
+                (index, (imdb, videos), success)
+            }
+        }
+    })
+    .await;
+    Arc::new(
+        resolved
+            .into_iter()
+            .filter_map(|(imdb, videos)| videos.map(|videos| (imdb, videos)))
+            .collect(),
+    )
+}
+
+fn prefetched_episode(
+    map: &HashMap<String, Vec<crate::addons::Video>>,
+    show: &enrich::MediaMetadata,
+    season: i64,
+    episode: i64,
+) -> Option<enrich::MediaMetadata> {
+    let imdb = show.imdb_id.as_deref()?;
+    enrich::episode_from_videos(map.get(imdb)?, season, episode)
+}
+
+/// find_or_create_show within one scan: the same show resolves once, not
+/// once per episode (each call used to re-SELECT and re-UPDATE the row).
+fn show_cache_key(
+    parsed: &parse::ParsedMedia,
+    metadata: Option<&enrich::MediaMetadata>,
+    folder: &str,
+) -> String {
+    let title = metadata
+        .map(|meta| meta.title.trim().to_string())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| parsed.title.clone());
+    let year = metadata.and_then(|meta| meta.year).or(parsed.year);
+    match metadata.and_then(|meta| meta.tmdb_id) {
+        Some(id) => format!("{folder}:tmdb:{id}"),
+        None => format!(
+            "{folder}:{}:{}",
+            parse::normalize_title(&title),
+            year.map_or_else(|| "any".to_string(), |year| year.to_string())
+        ),
+    }
+}
+
+fn find_or_create_cached(
+    conn: &rusqlite::Connection,
+    folder: &str,
+    parsed: &parse::ParsedMedia,
+    metadata: Option<&enrich::MediaMetadata>,
+    cache: &mut HashMap<String, i64>,
+) -> Result<i64, String> {
+    let key = show_cache_key(parsed, metadata, folder);
+    if let Some(id) = cache.get(&key) {
+        return Ok(*id);
+    }
+    let id = library::find_or_create_show(conn, Some(folder), parsed, metadata)?;
+    cache.insert(key, id);
+    Ok(id)
 }
 
 async fn index_candidates(
@@ -868,6 +967,7 @@ async fn index_candidates(
         return Ok(());
     }
 
+    let mut show_ids: HashMap<String, i64> = HashMap::new();
     // Phase 1 (SlasshyVault): land the parsed rows now so the library shows
     // the new files at detection time; enrichment below overwrites them.
     let mut landed = 0;
@@ -881,6 +981,7 @@ async fn index_candidates(
             media,
             None,
             &enrich::MediaMetadata::default(),
+            &mut show_ids,
         )
         .is_ok()
         {
@@ -906,7 +1007,7 @@ async fn index_candidates(
             show_requests.push((key, media.title.clone(), media.year));
         }
     }
-    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -949,16 +1050,44 @@ async fn index_candidates(
         cached
     };
 
-    let (enriched, _stats) = bounded_map_adaptive(parsed, {
+    // Fetch each wanted show's episode list once, and share the lookup maps
+    // by Arc so per-item clones stop copying both HashMaps.
+    let video_map = {
+        let mut wanted: Vec<String> = Vec::new();
+        for (_, media) in &parsed {
+            if media.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (media.season, media.episode) else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&media.title);
+            if cached.contains_key(&(show_key.clone(), season, episode)) {
+                continue;
+            }
+            if let Some(imdb) = shows.get(&show_key).and_then(|show| show.imdb_id.clone())
+                && !wanted.contains(&imdb)
+            {
+                wanted.push(imdb);
+            }
+        }
+        show_video_map(state, wanted).await
+    };
+    let shows = Arc::new(shows);
+    let cached = Arc::new(cached);
+
+    let (enriched, _stats) = bounded_map_adaptive(parsed, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
         let cached = cached.clone();
+        let video_map = video_map.clone();
         move |index, (candidate, media)| {
             let client = client.clone();
             let tmdb_key = tmdb_key.clone();
             let shows = shows.clone();
             let cached = cached.clone();
+            let video_map = video_map.clone();
             async move {
                 match media.kind {
                     parse::MediaKind::Movie => {
@@ -982,9 +1111,24 @@ async fn index_candidates(
                         let playable = match cached.get(&(show_key, season, episode)) {
                             Some(metadata) => metadata.clone(),
                             None => match &show {
-                                Some(show) => enrich::episode_metadata(&client, show, season, episode)
-                                    .await
-                                    .unwrap_or_default(),
+                                Some(show) => match prefetched_episode(
+                                    &video_map,
+                                    show,
+                                    season,
+                                    episode,
+                                ) {
+                                    Some(metadata) => metadata,
+                                    None => {
+                                        enrich::episode_metadata(
+                                            &client,
+                                            show,
+                                            season,
+                                            episode,
+                                        )
+                                        .await
+                                        .unwrap_or_default()
+                                    }
+                                },
                                 None => enrich::MediaMetadata::default(),
                             },
                         };
@@ -1003,7 +1147,7 @@ async fn index_candidates(
         if state.cloud.scan.cancelled() {
             break;
         }
-        match write_candidate(state, &candidate, &media, show.as_ref(), &playable) {
+        match write_candidate(state, &candidate, &media, show.as_ref(), &playable, &mut show_ids) {
             Ok(()) => {
                 report.indexed += 1;
                 report.names.push(if playable.title.trim().is_empty() {
@@ -1047,7 +1191,7 @@ async fn repair_pass(
     }
     let rows = {
         let conn = state.db.conn();
-        library::suspicious_top_level(&conn)?
+        library::suspicious_top_level(&conn, !force_repair)?
     };
     if rows.is_empty() {
         return Ok(());
@@ -1059,6 +1203,8 @@ async fn repair_pass(
         &format!("Repairing {} titles", rows.len()),
     );
     let mut candidates = Vec::new();
+    let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+        std::collections::HashMap::new();
     let mut archives: Vec<(drive::DriveFile, String)> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for row in rows {
@@ -1071,14 +1217,32 @@ async fn repair_pass(
         if !seen_files.insert(file_id.clone()) {
             continue;
         }
+        // Budget before any network call: rows whose repair attempts are
+        // spent must not cost a Drive fetch on every 5s poll.
+        if !force_repair {
+            let spent = [format!("repair:{file_id}"), format!("repair-archive:{file_id}")]
+                .iter()
+                .any(|key| {
+                    let conn = state.db.conn();
+                    library::kv_get(&conn, key)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .is_some_and(|attempts| attempts >= 3)
+                });
+            if spent {
+                continue;
+            }
+        }
         if let Ok(file) = drive::file_meta(state, &file_id).await {
             let root = row.folder_id.unwrap_or_else(|| "root".to_string());
             match classify(&file) {
-                FileKind::Video => candidates.push(Candidate {
-                    file,
-                    folders: Vec::new(),
-                    root,
-                }),
+                FileKind::Video => {
+                    let tracked_root: HashSet<String> = [root.clone()].into_iter().collect();
+                    let folders =
+                        ancestor_names(state, &file, &tracked_root, &mut names_cache).await;
+                    candidates.push(Candidate { file, folders, root });
+                }
                 FileKind::Archive => archives.push((file, root)),
                 FileKind::Other => {}
             }
@@ -1125,6 +1289,7 @@ fn write_candidate(
     media: &parse::ParsedMedia,
     show: Option<&enrich::MediaMetadata>,
     playable: &enrich::MediaMetadata,
+    show_ids: &mut HashMap<String, i64>,
 ) -> Result<(), String> {
     let conn = state.db.conn();
     let file_size = candidate
@@ -1158,7 +1323,8 @@ fn write_candidate(
             library::upsert_media(&conn, &row)?;
         }
         parse::MediaKind::Episode => {
-            let show_id = library::find_or_create_show(&conn, Some(&candidate.root), media, show)?;
+            let show_id =
+                find_or_create_cached(&conn, &candidate.root, media, show, show_ids)?;
             let season = media.season.unwrap_or(1);
             let episode = media.episode.unwrap_or(0);
             let row = library::MediaRow {
@@ -1201,15 +1367,17 @@ fn archive_row(
     entry: &archive::IndexedEntry,
     show: Option<&enrich::MediaMetadata>,
     playable: &enrich::MediaMetadata,
+    show_ids: &mut HashMap<String, i64>,
 ) -> Result<library::MediaRow, String> {
     let season = entry.parsed.season.unwrap_or(1);
     let episode = entry.parsed.episode.unwrap_or(0);
     let parent_id = if entry.parsed.kind == parse::MediaKind::Episode {
-        Some(library::find_or_create_show(
+        Some(find_or_create_cached(
             conn,
-            root,
+            root.unwrap_or("root"),
             &entry.parsed,
             show,
+            show_ids,
         )?)
     } else {
         None
@@ -1270,7 +1438,7 @@ async fn index_archive(
     file: &drive::DriveFile,
     root: Option<String>,
     report: &mut CloudScanReport,
-) -> Result<archive::CloudArchiveReport, String> {
+) -> Result<(), String> {
     publish(
         app,
         &state.cloud.scan,
@@ -1289,12 +1457,12 @@ async fn index_archive(
         skipped: _,
     } = analysis;
 
+    let mut show_ids: HashMap<String, i64> = HashMap::new();
     // Phase 1 (SlasshyVault): land the parsed entries now so a whole series
     // zip is browsable the moment it is detected; enrichment overwrites them.
     {
         let conn = state.db.conn();
         library::upsert_zip_archive(&conn, &record)?;
-        library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
         let mut rows = Vec::new();
         for entry in &entries {
             if state.cloud.scan.cancelled() {
@@ -1307,9 +1475,13 @@ async fn index_archive(
                 entry,
                 None,
                 &enrich::MediaMetadata::default(),
+                &mut show_ids,
             )?);
         }
-        if !rows.is_empty() {
+        // A cancelled phase 1 must not write its partial row set (the write
+        // deletes every row outside it) and must not stamp the archive as
+        // current: the next scan re-indexes it in full.
+        if !state.cloud.scan.cancelled() && !rows.is_empty() {
             library::index_archive_entries(&conn, &file.id, &rows)?;
         }
     }
@@ -1332,7 +1504,7 @@ async fn index_archive(
     let client = state.http.clone();
     let tmdb_key = settings::tmdb_key_for(state);
 
-    let (resolved, _stats) = bounded_map_adaptive(show_requests, {
+    let (resolved, _stats) = bounded_map_adaptive(show_requests, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         move |index, (show_key, title, year)| {
@@ -1375,16 +1547,44 @@ async fn index_archive(
         cached
     };
 
-    let (enriched, _stats) = bounded_map_adaptive(entries, {
+    let video_map = {
+        let mut wanted: Vec<String> = Vec::new();
+        for entry in &entries {
+            if entry.parsed.kind != parse::MediaKind::Episode {
+                continue;
+            }
+            let (Some(season), Some(episode)) = (entry.parsed.season, entry.parsed.episode)
+            else {
+                continue;
+            };
+            let show_key = parse::normalize_title(&entry.parsed.title);
+            if cached.contains_key(&(show_key.clone(), season, episode)) {
+                continue;
+            }
+            if let Some(imdb) = shows.get(&show_key).and_then(|show| show.imdb_id.clone())
+                && !wanted.contains(&imdb)
+            {
+                wanted.push(imdb);
+            }
+        }
+        show_video_map(state, wanted).await
+    };
+    let shows = Arc::new(shows);
+    let cached = Arc::new(cached);
+
+    let entry_count = entries.len();
+    let (enriched, _stats) = bounded_map_adaptive(entries, state.cloud.scan.token(), {
         let client = client.clone();
         let tmdb_key = tmdb_key.clone();
         let shows = shows.clone();
         let cached = cached.clone();
+        let video_map = video_map.clone();
         move |index, entry| {
             let client = client.clone();
             let tmdb_key = tmdb_key.clone();
             let shows = shows.clone();
             let cached = cached.clone();
+            let video_map = video_map.clone();
             async move {
                 match entry.parsed.kind {
                     parse::MediaKind::Movie => {
@@ -1409,9 +1609,22 @@ async fn index_archive(
                             Some(metadata) => metadata.clone(),
                             None => match &show {
                                 Some(show) => {
-                                    enrich::episode_metadata(&client, show, season, episode)
+                                    match prefetched_episode(
+                                        &video_map,
+                                        show,
+                                        season,
+                                        episode,
+                                    ) {
+                                        Some(metadata) => metadata,
+                                        None => enrich::episode_metadata(
+                                            &client,
+                                            show,
+                                            season,
+                                            episode,
+                                        )
                                         .await
-                                        .unwrap_or_default()
+                                        .unwrap_or_default(),
+                                    }
                                 }
                                 None => enrich::MediaMetadata::default(),
                             },
@@ -1428,7 +1641,6 @@ async fn index_archive(
     // Short DB scope: no await while the connection is held.
     let conn = state.db.conn();
     library::upsert_zip_archive(&conn, &record)?;
-    library::kv_set(&conn, library::PARSE_VERSION_KEY, library::PARSE_VERSION)?;
     let mut rows = Vec::new();
     let mut episode_metadata = Vec::new();
     for (entry, show, playable) in enriched {
@@ -1454,6 +1666,7 @@ async fn index_archive(
             &entry,
             show.as_ref(),
             &playable,
+            &mut show_ids,
         )?);
         if entry.parsed.kind == parse::MediaKind::Episode
             && let Some(tmdb_id) = show.as_ref().and_then(|show| show.tmdb_id)
@@ -1461,34 +1674,112 @@ async fn index_archive(
             episode_metadata.push((tmdb_id, season, episode, playable));
         }
     }
-    let written = library::index_archive_entries(&conn, &file.id, &rows)?;
-    for (tmdb_id, season, episode, playable) in episode_metadata {
-        let _ = library::save_episode_metadata(&conn, tmdb_id, season, episode, &playable);
-    }
-    let _ = library::clear_failure(&conn, &file.id);
+    // Only a complete pass writes and stamps: a cancelled one would leave a
+    // partial row set behind under a current stamp, losing entries forever.
+    let complete = !state.cloud.scan.cancelled() && rows.len() == entry_count;
+    let written = if complete {
+        let written = library::index_archive_entries(&conn, &file.id, &rows)?;
+        library::stamp_parse_version(&conn, &file.id)?;
+        for (tmdb_id, season, episode, playable) in episode_metadata {
+            let _ = library::save_episode_metadata(&conn, tmdb_id, season, episode, &playable);
+        }
+        let _ = library::clear_failure(&conn, &file.id);
+        written
+    } else {
+        0
+    };
     drop(conn);
 
-    report.indexed += 1;
+    report.indexed += written as i64;
     let summary_text = format!(
         "Indexed {written} of {} video entries in {}.",
         record.video_entries, file.name
     );
     publish(app, &state.cloud.scan, report, &summary_text);
 
-    Ok(archive::CloudArchiveReport {
-        archive_file_id: file.id.clone(),
-        filename: file.name.clone(),
-        entries: record.total_entries,
-        video_entries: record.video_entries,
-        indexed: written as i64,
-        skipped: record.skipped_entries,
-        message: summary_text,
-    })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Change sync
 // ---------------------------------------------------------------------------
+
+/// Folder names from just below the tracked root down to the file's parent,
+/// for parsers that read season/show context out of folder names. Walking
+/// parents upward (Drive folders form a near-chain) with a per-scan cache.
+async fn ancestor_names(
+    state: &AppState,
+    file: &drive::DriveFile,
+    tracked: &HashSet<String>,
+    cache: &mut std::collections::HashMap<String, (String, Vec<String>)>,
+) -> Vec<String> {
+    // First-parent chain as the fallback when no tracked ancestor is
+    // reachable (the repair path passes row folders that may not be Drive
+    // ancestors of the file at all).
+    let mut fallback: Vec<String> = Vec::new();
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut current: Option<String> = file.parents.first().cloned();
+        while let Some(id) = current {
+            if tracked.contains(&id) || !seen.insert(id.clone()) {
+                break;
+            }
+            let (name, parents) = match cache.get(&id) {
+                Some(hit) => hit.clone(),
+                None => match drive::file_meta(state, &id).await {
+                    Ok(meta) => {
+                        let hit = (meta.name.clone(), meta.parents.clone());
+                        cache.insert(id.clone(), hit.clone());
+                        hit
+                    }
+                    Err(_) => break,
+                },
+            };
+            fallback.push(name);
+            current = parents.first().cloned();
+            if fallback.len() > MAX_DEPTH {
+                break;
+            }
+        }
+        fallback.reverse();
+    }
+
+    // Multi-parent files: search every parent chain for the tracked root
+    // instead of trusting parents.first() to lead there.
+    use std::collections::VecDeque;
+    let mut queue: VecDeque<(String, Vec<String>)> = file
+        .parents
+        .iter()
+        .cloned()
+        .map(|id| (id, Vec::new()))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some((id, mut upward)) = queue.pop_front() {
+        if tracked.contains(&id) {
+            upward.reverse();
+            return upward;
+        }
+        if !seen.insert(id.clone()) || upward.len() > MAX_DEPTH {
+            continue;
+        }
+        let (name, parents) = match cache.get(&id) {
+            Some(hit) => hit.clone(),
+            None => match drive::file_meta(state, &id).await {
+                Ok(meta) => {
+                    let hit = (meta.name.clone(), meta.parents.clone());
+                    cache.insert(id.clone(), hit.clone());
+                    hit
+                }
+                Err(_) => continue,
+            },
+        };
+        upward.push(name);
+        for parent in parents {
+            queue.push_back((parent, upward.clone()));
+        }
+    }
+    fallback
+}
 
 async fn under_tracked(
     state: &AppState,
@@ -1602,6 +1893,8 @@ async fn sync_changes(
                 }
             }
             let mut cache = HashMap::new();
+            let mut names_cache: std::collections::HashMap<String, (String, Vec<String>)> =
+                std::collections::HashMap::new();
             let mut candidates = Vec::new();
             let mut pending_archives: Vec<(drive::DriveFile, String)> = Vec::new();
             let mut deleted_any = false;
@@ -1633,9 +1926,11 @@ async fn sync_changes(
                     let conn = state.db.conn();
                     library::folder_of_cloud_file(&conn, &file.id)?
                 };
+                // A stored root that is no longer tracked must not keep the
+                // file indexing on every poll; re-derive it or skip.
                 let root = match known {
-                    Some(root) => Some(root),
-                    None => under_tracked(state, &file, &tracked, &mut cache).await?,
+                    Some(root) if tracked.contains(&root) => Some(root),
+                    _ => under_tracked(state, &file, &tracked, &mut cache).await?,
                 };
                 let Some(root) = root else {
                     continue;
@@ -1658,11 +1953,8 @@ async fn sync_changes(
                     }
                     continue;
                 }
-                candidates.push(Candidate {
-                    file,
-                    folders: Vec::new(),
-                    root,
-                });
+                let folders = ancestor_names(state, &file, &tracked, &mut names_cache).await;
+                candidates.push(Candidate { file, folders, root });
             }
             if deleted_any {
                 emit_library(app);
@@ -1681,7 +1973,11 @@ async fn sync_changes(
             }
             index_candidates(app, state, candidates, &mut report, force_repair).await?;
             repair_pass(app, state, &mut report, force_repair).await?;
-            if let Some(token) = new_token {
+            // A cancelled batch must not consume its changes token: the same
+            // batch is re-fetched next poll and every write is idempotent.
+            if let Some(token) = new_token
+                && !state.cloud.scan.cancelled()
+            {
                 let conn = state.db.conn();
                 library::kv_set(&conn, CHANGES_TOKEN_KEY, &token)?;
             }
@@ -1755,6 +2051,7 @@ pub async fn cloud_check_changes(
 pub(crate) async fn background_poll(app: AppHandle) {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let mut last_error: Option<String> = None;
+    let mut failures: u64 = 0;
     loop {
         let state = app.state::<AppState>();
         let interval: u64 = 5;
@@ -1767,6 +2064,7 @@ pub(crate) async fn background_poll(app: AppHandle) {
             match run_scan(&app, &state, ScanScope::Changes, true).await {
                 Ok(reports) => {
                     last_error = None;
+                    failures = 0;
                     let indexed: i64 = reports.iter().map(|report| report.indexed).sum();
                     let failed: i64 = reports.iter().map(|report| report.failed).sum();
                     if indexed > 0 {
@@ -1797,14 +2095,23 @@ pub(crate) async fn background_poll(app: AppHandle) {
                     }
                 }
                 Err(error) => {
-                    if error != SCAN_LOCKED && last_error.as_deref() != Some(error.as_str()) {
-                        eprintln!("[cloud bg] poll error: {error}");
+                    if error != SCAN_LOCKED {
+                        failures = failures.saturating_add(1).min(6);
+                        if last_error.as_deref() != Some(error.as_str()) {
+                            eprintln!("[cloud bg] poll error: {error}");
+                        }
                     }
                     last_error = Some(error);
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        // Back off while Drive keeps failing instead of hammering quota.
+        let backoff = if failures == 0 {
+            interval
+        } else {
+            (interval << failures).min(300)
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
     }
 }
 
@@ -1819,30 +2126,6 @@ pub async fn cloud_scan_status(
 pub async fn cloud_cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
     state.cloud.scan.cancel();
     Ok(())
-}
-
-/// Re-indexes one archive on demand. `media_id` is a `cloud_media.id` of any
-/// movie or episode that belongs to the archive; the archive's Drive id is
-/// resolved from that row.
-#[tauri::command]
-pub async fn cloud_archive_index(
-    media_id: i64,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<archive::CloudArchiveReport, String> {
-    let _guard = state.cloud.scan.begin("Indexing archive", false)?;
-    let (file_id, root) = {
-        let conn = state.db.conn();
-        let file_id = library::archive_id_for_media(&conn, media_id)?
-            .ok_or_else(|| "That Cloud item is not inside an archive.".to_string())?;
-        let root = library::folder_of_cloud_file(&conn, &file_id)?;
-        (file_id, root)
-    };
-    let file = drive::file_meta(&state, &file_id).await?;
-    let mut report = CloudScanReport::default();
-    let result = index_archive(&app, &state, &file, root, &mut report).await;
-    publish_done(&app, &state.cloud.scan, &report);
-    result
 }
 
 fn validate_delete_target(

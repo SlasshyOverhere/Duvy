@@ -16,7 +16,7 @@ use tauri::State;
 const REFRESH_EARLY_SECS: i64 = 600;
 const REFRESH_WAIT: Duration = Duration::from_millis(100);
 /// 100 ticks is ten seconds of waiting on the one in-flight refresh.
-const REFRESH_WAIT_TICKS: u32 = 100;
+const REFRESH_WAIT_TICKS: u32 = 300;
 
 pub(crate) const NOT_CONNECTED: &str = "Connect Google Drive first.";
 pub(crate) const RECONNECT: &str =
@@ -33,6 +33,12 @@ pub(crate) struct DriveToken {
     pub via_server: bool,
     #[serde(default)]
     pub server_url: String,
+    /// OAuth client pair the token was issued to. Settings edits after
+    /// connecting must not silently change what a refresh presents.
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -96,40 +102,92 @@ pub(crate) fn refresh_via_server(token: &DriveToken) -> bool {
     token.via_server && !token.server_url.trim().is_empty()
 }
 
+static TOKEN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Epoch-checked token write under the session lock: the check and the write
+/// are one atomic step against disconnect/connect, so a session change
+/// landing between them cannot resurrect the old token or clobber the new
+/// account's session.
+fn write_token_if_epoch(state: &AppState, token: &DriveToken, epoch: u64) -> Result<(), String> {
+    let _guard = super::lock(&TOKEN_WRITE_LOCK);
+    if state.cloud.session_epoch.load(Ordering::SeqCst) != epoch {
+        return Err("The Drive session changed while refreshing. Try again.".into());
+    }
+    let conn = state.db.conn();
+    write_token(&conn, token)
+}
+
 /// Keeps the old refresh token and email when Google does not resend them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_session(
     state: &AppState,
     tokens: &oauth::TokenResponse,
     email: Option<String>,
     via_server: bool,
     server_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    expected_epoch: Option<u64>,
 ) -> Result<CloudDriveStatus, String> {
+    // Epoch check and token write under one lock (see write_token_if_epoch);
+    // expected_epoch is the epoch captured when the flow started.
+    let _guard = super::lock(&TOKEN_WRITE_LOCK);
+    if let Some(epoch) = expected_epoch
+        && state.cloud.session_epoch.load(Ordering::SeqCst) != epoch
+    {
+        return Err("This sign-in was superseded. Start it again.".into());
+    }
     let conn = state.db.conn();
     let previous = read_token(&conn)?;
+    // Inherit the previous refresh token/email only for the SAME account:
+    // pairing a new access token with the old account's refresh token would
+    // silently impersonate the previous user under the new email.
+    let same_account = match (&email, &previous) {
+        (Some(new), Some(prev)) => prev
+            .email
+            .as_deref()
+            .is_some_and(|old| old.eq_ignore_ascii_case(new)),
+        _ => previous.is_none(),
+    };
     let refresh_token = tokens
         .refresh_token
         .clone()
         .filter(|refresh| !refresh.is_empty())
         .or_else(|| {
-            previous
-                .as_ref()
-                .map(|token| token.refresh_token.clone())
-                .filter(|refresh| !refresh.is_empty())
+            if same_account {
+                previous
+                    .as_ref()
+                    .map(|token| token.refresh_token.clone())
+                    .filter(|refresh| !refresh.is_empty())
+            } else {
+                None
+            }
         })
         .unwrap_or_default();
     let cleaned_url = server_url.trim().trim_end_matches('/');
     let via_server = via_server && !cleaned_url.is_empty();
+    let settings = settings::read(&conn).unwrap_or_default();
     let token = DriveToken {
         access_token: tokens.access_token.clone(),
         refresh_token,
         expires_at: expiry_from(now_secs(), tokens.expires_in),
-        email: email.or_else(|| previous.and_then(|token| token.email)),
+        email: if same_account {
+            email.or_else(|| previous.and_then(|token| token.email))
+        } else {
+            email
+        },
         via_server,
         server_url: if via_server {
             cleaned_url.to_string()
         } else {
             String::new()
         },
+        client_id: client_id.trim().to_string(),
+        // The pair the flow actually used, captured at flow start: a settings
+        // edit during sign-in must not store a mismatched secret.
+        client_secret: client_secret
+            .map(|secret| secret.trim().to_string())
+            .unwrap_or_else(|| settings.drive_client_secret.trim().to_string()),
     };
     write_token(&conn, &token)?;
     Ok(status_of(Some(&token)))
@@ -141,7 +199,17 @@ pub(crate) fn store_session(
 
 /// Clears the session on `invalid_grant`; a transient error keeps it.
 pub(crate) fn handle_refresh_failure(conn: &Connection, status: u16, body: &str) -> String {
-    if body.contains("invalid_grant") {
+    // Only a real invalid_grant verdict (parsed error field on a 4xx) kills
+    // the session; a 5xx body merely mentioning the string must not.
+    let invalid_grant = (400..500).contains(&status)
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value.get("error").and_then(serde_json::Value::as_str).map(str::to_string)
+            })
+            .as_deref()
+            == Some("invalid_grant");
+    if invalid_grant {
         let _ = remove_token(conn);
         return RECONNECT.to_string();
     }
@@ -166,6 +234,16 @@ pub(crate) async fn ensure_access_token(state: &AppState) -> Result<String, Stri
     if !token.access_token.is_empty() && !needs_refresh(token.expires_at, now_secs()) {
         return Ok(token.access_token);
     }
+    // A refresh that just failed is shared for a short cooldown: every
+    // waiter retrying the token endpoint in turn is a self-inflicted storm.
+    {
+        let slot = super::lock(&state.cloud.refresh_error);
+        if let Some((at, message)) = slot.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(10)
+        {
+            return Err(message.clone());
+        }
+    }
 
     let mut waited = 0u32;
     while state
@@ -187,13 +265,32 @@ pub(crate) async fn ensure_access_token(state: &AppState) -> Result<String, Stri
         }
     }
     let _flight = Flight(&state.cloud.refreshing);
-    refresh(state).await
+    // Re-check the shared failure under the flight: waiters queued behind a
+    // failed leader must share its cooldown instead of each becoming the
+    // next leader and re-hitting the token endpoint in turn.
+    {
+        let slot = super::lock(&state.cloud.refresh_error);
+        if let Some((at, message)) = slot.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(10)
+        {
+            return Err(message.clone());
+        }
+    }
+    let epoch = state.cloud.session_epoch.load(Ordering::SeqCst);
+    let result = refresh(state, epoch).await;
+    let mut slot = super::lock(&state.cloud.refresh_error);
+    match &result {
+        Err(message) => *slot = Some((std::time::Instant::now(), message.clone())),
+        Ok(_) => *slot = None,
+    }
+    result
 }
 
 async fn refresh_via_broker(
     state: &AppState,
     token: DriveToken,
     now: i64,
+    epoch: u64,
 ) -> Result<String, String> {
     if token.refresh_token.is_empty() {
         return Err(RECONNECT.into());
@@ -229,12 +326,11 @@ async fn refresh_via_broker(
     updated.access_token = tokens.access_token;
     updated.expires_at = expiry_from(now, tokens.expires_in);
     let access = updated.access_token.clone();
-    let conn = state.db.conn();
-    write_token(&conn, &updated)?;
+    write_token_if_epoch(state, &updated, epoch)?;
     Ok(access)
 }
 
-async fn refresh(state: &AppState) -> Result<String, String> {
+async fn refresh(state: &AppState, epoch: u64) -> Result<String, String> {
     let now = now_secs();
     let (client_id, client_secret, token) = {
         let conn = state.db.conn();
@@ -244,18 +340,28 @@ async fn refresh(state: &AppState) -> Result<String, String> {
         if !token.access_token.is_empty() && !needs_refresh(token.expires_at, now) {
             return Ok(token.access_token);
         }
-        let loaded = settings::read(&conn)?;
-        (
-            loaded.drive_client_id.trim().to_string(),
-            loaded.drive_client_secret.trim().to_string(),
-            token,
-        )
+        // Refresh with the client pair the token was issued to; settings
+        // edits afterwards must not change what a refresh presents.
+        if !token.client_id.is_empty() {
+            (
+                token.client_id.clone(),
+                token.client_secret.clone(),
+                token,
+            )
+        } else {
+            let loaded = settings::read(&conn)?;
+            (
+                loaded.drive_client_id.trim().to_string(),
+                loaded.drive_client_secret.trim().to_string(),
+                token,
+            )
+        }
     };
     if token.refresh_token.is_empty() {
         return Err(RECONNECT.into());
     }
     if refresh_via_server(&token) {
-        return refresh_via_broker(state, token, now).await;
+        return refresh_via_broker(state, token, now, epoch).await;
     }
     if client_id.is_empty() {
         return Err("Google Drive needs its OAuth client id in Cloud settings.".into());
@@ -269,7 +375,7 @@ async fn refresh(state: &AppState) -> Result<String, String> {
     if !client_secret.is_empty() {
         form.push(("client_secret", client_secret.as_str()));
     }
-    let response = state.http.post(TOKEN_URL).form(&form).send().await
+    let response = crate::credential_client().post(TOKEN_URL).form(&form).send().await
         .map_err(|error| format!("Google Drive token refresh failed: {error}"))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
@@ -290,8 +396,7 @@ async fn refresh(state: &AppState) -> Result<String, String> {
     updated.access_token = tokens.access_token;
     updated.expires_at = expiry_from(now, tokens.expires_in);
     let access = updated.access_token.clone();
-    let conn = state.db.conn();
-    write_token(&conn, &updated)?;
+    write_token_if_epoch(state, &updated, epoch)?;
     Ok(access)
 }
 
@@ -312,26 +417,76 @@ async fn get_json_status(
     url: &str,
     token: &str,
 ) -> Result<Value, (u16, String)> {
-    let response = http
-        .get(url)
-        .header("authorization", format!("Bearer {token}"))
-        .header("accept", "application/json")
-        .send()
-        .await
-        .map_err(|error| (0, format!("Google Drive request failed: {error}")))?;
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    if !(200..300).contains(&status) {
-        return Err((
-            status,
-            format!(
-                "Google Drive answered {status}: {}",
-                oauth::google_detail(&body)
-            ),
-        ));
+    // Bounded retries on rate limiting, honoring Retry-After within a cap.
+    let mut attempt = 0u32;
+    loop {
+        let response = http
+            .get(url)
+            .header("authorization", format!("Bearer {token}"))
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| (0, format!("Google Drive request failed: {error}")))?;
+        let status = response.status().as_u16();
+        if status == 429 && attempt < 2 {
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(1u64 << attempt)
+                .min(30);
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+            continue;
+        }
+        let body = crate::read_capped_text(response, 16 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err((
+                status,
+                format!(
+                    "Google Drive answered {status}: {}",
+                    oauth::google_detail(&body)
+                ),
+            ));
+        }
+        return serde_json::from_str(&body)
+            .map_err(|_| (status, "Google Drive returned an unreadable response.".to_string()));
     }
-    serde_json::from_str(&body)
-        .map_err(|_| (status, "Google Drive returned an unreadable response.".to_string()))
+}
+
+/// Authenticated Drive GET with one forced refresh on 401: a revoked token
+/// or a skewed clock must not fail every call until local expiry passes.
+async fn get_json_authed(
+    state: &AppState,
+    url: &str,
+) -> Result<Value, (u16, String)> {
+    let token = ensure_access_token(state)
+        .await
+        .map_err(|message| (0, message))?;
+    match get_json_status(&state.http, url, &token).await {
+        Err((401, _)) => {
+            {
+                // Only zero the expiry of the very token that just 401'd; a
+                // concurrent refresh may already have stored a fresh one.
+                let _guard = super::lock(&TOKEN_WRITE_LOCK);
+                let conn = state.db.conn();
+                if let Ok(Some(mut stored)) = read_token(&conn)
+                    && stored.access_token == token
+                {
+                    stored.expires_at = 0;
+                    let _ = write_token(&conn, &stored);
+                }
+            }
+            let token = ensure_access_token(state)
+                .await
+                .map_err(|message| (401, message))?;
+            get_json_status(&state.http, url, &token).await
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn email_from_userinfo(value: &Value) -> Option<String> {
@@ -597,7 +752,6 @@ pub(crate) async fn list_folder(
     if !valid_drive_id(folder_id) {
         return Err("That is not a Google Drive folder id.".into());
     }
-    let token = ensure_access_token(state).await?;
     let mut files = Vec::new();
     let mut page: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -613,7 +767,7 @@ pub(crate) async fn list_folder(
                 pairs.append_pair("pageToken", page);
             }
         }
-        let value = get_json(&state.http, url.as_str(), &token).await?;
+        let value = get_json_authed(state, url.as_str()).await.map_err(|(_, message)| message)?;
         let (mut page_files, next) = files_from_json(&value);
         files.append(&mut page_files);
         match next {
@@ -627,7 +781,6 @@ pub(crate) async fn list_folder(
 /// Every folder in the account, for the folder picker. One query across all
 /// drives, paged and sorted by name; bounded by MAX_PAGES like list_folder.
 pub(crate) async fn list_all_folders(state: &AppState) -> Result<Vec<DriveFile>, String> {
-    let token = ensure_access_token(state).await?;
     let mut folders = Vec::new();
     let mut page: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -647,7 +800,7 @@ pub(crate) async fn list_all_folders(state: &AppState) -> Result<Vec<DriveFile>,
                 pairs.append_pair("pageToken", page);
             }
         }
-        let value = get_json(&state.http, url.as_str(), &token).await?;
+        let value = get_json_authed(state, url.as_str()).await.map_err(|(_, message)| message)?;
         let (mut page_files, next) = files_from_json(&value);
         folders.append(&mut page_files);
         match next {
@@ -662,14 +815,13 @@ pub(crate) async fn file_meta(state: &AppState, file_id: &str) -> Result<DriveFi
     if !valid_drive_id(file_id) {
         return Err("That is not a Google Drive file id.".into());
     }
-    let token = ensure_access_token(state).await?;
     let mut url = drive_url(&format!("/files/{file_id}"))?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("fields", FILE_FIELDS);
         pairs.append_pair("supportsAllDrives", "true");
     }
-    let value = get_json(&state.http, url.as_str(), &token).await?;
+    let value = get_json_authed(state, url.as_str()).await.map_err(|(_, message)| message)?;
     DriveFile::from_json(&value)
         .ok_or_else(|| "Google Drive returned an unreadable file.".to_string())
 }
@@ -767,7 +919,7 @@ pub(crate) async fn get_range_response(
             )
         })?;
     let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
+    if !matches!(status, 200 | 206) {
         return Err(format!(
             "Google Drive answered {status} for that byte range."
         ));
@@ -784,23 +936,36 @@ pub(crate) async fn range_bytes(
     end: u64,
 ) -> Result<Vec<u8>, String> {
     let response = get_range_response(state, file_id, start, end).await?;
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| {
-            format!(
-                "Google Drive sent an unreadable byte range: {}",
-                crate::redact::text(&error.without_url().to_string())
-            )
-        })
+    let status = response.status().as_u16();
+    let wanted = (end - start + 1) as usize;
+    // A 200 answer carries the whole file from byte 0; cap the read at the
+    // end of the wanted window and slice, instead of trusting offsets.
+    let cap = if status == 206 {
+        wanted
+    } else {
+        (end as usize).saturating_add(1)
+    };
+    let bytes = crate::read_capped(response, cap).await.map_err(|error| {
+        format!("Google Drive sent an unreadable byte range: {error}")
+    })?;
+    if status == 206 {
+        if bytes.len() != wanted {
+            return Err("Google Drive sent a truncated byte range.".into());
+        }
+        Ok(bytes)
+    } else {
+        let start = start as usize;
+        if bytes.len() < end as usize + 1 {
+            return Err("Google Drive sent a truncated byte range.".into());
+        }
+        Ok(bytes[start..start + wanted].to_vec())
+    }
 }
 
 pub(crate) async fn start_page_token(state: &AppState) -> Result<String, String> {
-    let token = ensure_access_token(state).await?;
     let mut url = drive_url("/changes/startPageToken")?;
     url.query_pairs_mut().append_pair("supportsAllDrives", "true");
-    let value = get_json(&state.http, url.as_str(), &token).await?;
+    let value = get_json_authed(state, url.as_str()).await.map_err(|(_, message)| message)?;
     value
         .get("startPageToken")
         .and_then(Value::as_str)
@@ -821,7 +986,6 @@ pub(crate) async fn changes(
     if page_token.is_empty() || page_token.len() > MAX_TOKEN_LEN {
         return Err("That Drive change token is not valid.".into());
     }
-    let token = ensure_access_token(state).await?;
     let mut all = Vec::new();
     let mut page = page_token.to_string();
     for _ in 0..MAX_CHANGE_PAGES {
@@ -839,7 +1003,7 @@ pub(crate) async fn changes(
                 &format!("nextPageToken,newStartPageToken,changes(fileId,removed,file({FILE_FIELDS}))"),
             );
         }
-        let value = match get_json_status(&state.http, url.as_str(), &token).await {
+        let value = match get_json_authed(state, url.as_str()).await {
             Ok(value) => value,
             Err((status, message)) => {
                 let expired = status == 410
@@ -885,26 +1049,39 @@ pub async fn cloud_drive_account(state: State<'_, AppState>) -> Result<CloudDriv
 pub async fn cloud_drive_disconnect(
     state: State<'_, AppState>,
 ) -> Result<CloudDriveStatus, String> {
-    if let Some(token) = load_token(&state)? {
-        let revoke = if token.refresh_token.is_empty() {
+    // Snapshot the token to revoke, then invalidate locally FIRST: a sign-in
+    // completing during the revoke round-trip must not be cancelled by this
+    // disconnect or have its fresh token deleted underneath it.
+    let revoke = load_token(&state)?.map(|token| {
+        if token.refresh_token.is_empty() {
             token.access_token
         } else {
             token.refresh_token
-        };
-        if !revoke.is_empty() {
-            // Best effort: forgetting the token locally still disconnects.
-            let _ = state
-                .http
-                .post(REVOKE_URL)
-                .timeout(Duration::from_secs(5))
-                .form(&[("token", revoke.as_str())])
-                .send()
-                .await;
         }
-    }
+    });
+    state
+        .cloud
+        .session_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     oauth::cancel_pending(&state);
-    let conn = state.db.conn();
-    remove_token(&conn)?;
+    {
+        let _guard = super::lock(&TOKEN_WRITE_LOCK);
+        let conn = state.db.conn();
+        remove_token(&conn)?;
+        let _ = super::library::kv_delete(&conn, super::scan::CHANGES_TOKEN_KEY);
+        let _ = super::library::kv_delete_prefix(&conn, "repair:");
+        let _ = super::library::kv_delete_prefix(&conn, "repair-archive:");
+    }
+    if let Some(revoke) = revoke.filter(|token| !token.is_empty()) {
+        // Best effort: forgetting the token locally already disconnected.
+        let _ = state
+            .http
+            .post(REVOKE_URL)
+            .timeout(Duration::from_secs(5))
+            .form(&[("token", revoke.as_str())])
+            .send()
+            .await;
+    }
     Ok(CloudDriveStatus {
         connected: false,
         email: None,
@@ -930,6 +1107,8 @@ mod tests {
             email: Some("me@example.com".into()),
             via_server: false,
             server_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
         }
     }
 

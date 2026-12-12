@@ -40,7 +40,8 @@
 
 /* ---- top strip ---------------------------------------------------------- */
 
-.pv:not(.pv--awake) .pv-timeline {
+.pv:not(.pv--awake) .pv-timeline,
+.pv:not(.pv--awake) .pv-top {
   opacity: 0;
   transform: translateY(10px);
   /* Hidden chrome leaves the tab order too, not just the eye. */
@@ -1515,14 +1516,12 @@
 
 @keyframes pv-guide-in {
   from {
-    opacity: 0;
     transform: translateY(-6px);
   }
 }
 
 @keyframes pv-guide-row-in {
   from {
-    opacity: 0;
     transform: translateX(-10px);
   }
 }
@@ -2012,7 +2011,6 @@
 
 @keyframes pv-now-in {
   from {
-    opacity: 0;
     transform: translateY(12px);
   }
 }
@@ -2123,7 +2121,6 @@
 /* Lands from below with a touch of scale, so it reads as an arrival. */
 @keyframes pv-upnext-in {
   from {
-    opacity: 0;
     transform: translateY(18px) scale(0.94);
   }
   to {
@@ -2218,7 +2215,6 @@
 
 @keyframes pv-upnext-fade {
   from {
-    opacity: 0;
     transform: translateY(6px);
   }
   to {

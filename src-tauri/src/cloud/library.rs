@@ -139,13 +139,6 @@ pub struct CloudStats {
     pub bytes: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudResume {
-    pub position: f64,
-    pub duration: f64,
-    pub percent: f64,
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -186,6 +179,15 @@ fn iso_now() -> String {
 // ---------------------------------------------------------------------------
 // cloud_kv
 // ---------------------------------------------------------------------------
+
+pub(crate) fn kv_delete_prefix(conn: &Connection, prefix: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM cloud_kv WHERE key LIKE ?1",
+        params![format!("{prefix}%")],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
 
 pub(crate) fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row(
@@ -520,41 +522,48 @@ pub(crate) fn find_or_create_show(
     let year = metadata.and_then(|meta| meta.year).or(parsed.year);
     let tmdb_id = metadata.and_then(|meta| meta.tmdb_id);
 
+    // Title alone is not an identity (remakes share titles): a title match
+    // also needs a compatible year unless either side has none.
     let existing: Option<i64> = conn
         .query_row(
             "SELECT m.id FROM cloud_media m
              WHERE m.media_type = 'tvshow'
                AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
-                    OR lower(m.title) = lower(?2)
-                    OR lower(m.title) = lower(?3))
-             ORDER BY CASE WHEN ?1 IS NOT NULL AND m.tmdb_id = ?1 THEN 0 ELSE 1 END, m.id
+                    OR ((lower(m.title) = lower(?2) OR lower(m.title) = lower(?3))
+                        AND (?4 IS NULL OR m.year IS NULL OR m.year = ?4)))
+             ORDER BY CASE WHEN ?1 IS NOT NULL AND m.tmdb_id = ?1 THEN 0 ELSE 1 END,
+                      CASE WHEN m.year = ?4 THEN 0 ELSE 1 END, m.id
              LIMIT 1",
-            params![tmdb_id, title, parsed.title],
+            params![tmdb_id, title, parsed.title, year],
             |row| row.get(0),
         )
         .optional()
         .map_err(|error| error.to_string())?;
 
     if let Some(id) = existing {
+        // New non-null values win: a wrong first match must be correctable by
+        // later, better enrichment instead of sticking forever.
         conn.execute(
             "UPDATE cloud_media SET
-               year = COALESCE(year, ?2),
-               overview = COALESCE(overview, ?3),
-               poster_path = COALESCE(poster_path, ?4),
-               cast_names = COALESCE(cast_names, ?5),
-               director = COALESCE(director, ?6),
-               tmdb_id = COALESCE(tmdb_id, ?7),
-               imdb_id = COALESCE(imdb_id, ?8),
-               cloud_folder_id = COALESCE(cloud_folder_id, ?9),
-               indexed_at = ?10
+               title = ?2,
+               year = COALESCE(?3, year),
+               overview = COALESCE(?4, overview),
+               poster_path = COALESCE(?7, poster_path),
+               cast_names = COALESCE(?5, cast_names),
+               director = COALESCE(?6, director),
+               tmdb_id = COALESCE(?8, tmdb_id),
+               imdb_id = COALESCE(?9, imdb_id),
+               cloud_folder_id = COALESCE(cloud_folder_id, ?10),
+               indexed_at = ?11
              WHERE id = ?1",
             params![
                 id,
+                title,
                 year,
                 metadata.and_then(|meta| meta.overview.clone()),
-                metadata.and_then(|meta| meta.poster.clone()),
                 metadata.and_then(|meta| meta.cast_names.clone()),
                 metadata.and_then(|meta| meta.director.clone()),
+                metadata.and_then(|meta| meta.poster.clone()),
                 tmdb_id,
                 metadata.and_then(|meta| meta.imdb_id.clone()),
                 folder_id,
@@ -750,20 +759,6 @@ pub(crate) fn zip_archive(
 
 /// Resolves the archive behind one indexed entry row. `media_id` is a
 /// `cloud_media.id`: any movie or episode that belongs to the archive.
-pub(crate) fn archive_id_for_media(
-    conn: &Connection,
-    media_id: i64,
-) -> Result<Option<String>, String> {
-    conn.query_row(
-        "SELECT COALESCE(parent_zip_id, cloud_file_id) FROM cloud_media WHERE id = ?1",
-        params![media_id],
-        |row| row.get::<_, Option<String>>(0),
-    )
-    .optional()
-    .map(|value| value.flatten())
-    .map_err(|error| error.to_string())
-}
-
 /// Writes every entry row for one archive and removes the rows whose entry is
 /// no longer in the archive. The unique identity index makes a re-index land on
 /// the same rows, so progress is kept.
@@ -772,15 +767,24 @@ pub(crate) fn archive_id_for_media(
 /// Parser version stamped into `cloud_kv` after every successful archive
 /// indexing. Bump when title parsing changes so old archives re-index once
 /// instead of keeping titles parsed by the old rules forever.
-pub(crate) const PARSE_VERSION_KEY: &str = "parse_version";
 pub(crate) const PARSE_VERSION: &str = "8";
+
+fn parse_version_key(archive_id: &str) -> String {
+    format!("parse_version:{archive_id}")
+}
+
+/// Stamps the parse version for ONE archive. A single global stamp let the
+/// first archive after an upgrade flip the flag for every other archive.
+pub(crate) fn stamp_parse_version(conn: &Connection, archive_id: &str) -> Result<(), String> {
+    kv_set(conn, &parse_version_key(archive_id), PARSE_VERSION)
+}
 
 pub(crate) fn archive_indexed_current(
     conn: &Connection,
     archive_id: &str,
     size: Option<u64>,
 ) -> Result<bool, String> {
-    if kv_get(conn, PARSE_VERSION_KEY)?.as_deref() != Some(PARSE_VERSION) {
+    if kv_get(conn, &parse_version_key(archive_id))?.as_deref() != Some(PARSE_VERSION) {
         return Ok(false);
     }
     let row = conn
@@ -861,10 +865,20 @@ pub(crate) struct RepairRow {
 
 /// Top-level rows whose stored title/metadata looks wrong: no poster and no
 /// TMDB id, or a title still containing release-quality tags.
-pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT COALESCE(m.cloud_file_id,
+pub(crate) fn suspicious_top_level(
+    conn: &Connection,
+    exclude_spent: bool,
+) -> Result<Vec<RepairRow>, String> {
+    // Background polls skip rows whose repair budget is spent; excluding them
+    // in SQL (not just in the loop) keeps the LIMIT window from starving
+    // every later row behind one unfixable title. Forced repairs keep them.
+    let spent_filter = if exclude_spent {
+        "AND NOT EXISTS (SELECT 1 FROM cloud_kv kv WHERE (kv.key = 'repair:' || COALESCE(m.cloud_file_id, (SELECT c.cloud_file_id FROM cloud_media c WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL ORDER BY c.id LIMIT 1)) OR kv.key = 'repair-archive:' || COALESCE(m.cloud_file_id, (SELECT c.cloud_file_id FROM cloud_media c WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL ORDER BY c.id LIMIT 1))) AND CAST(kv.value AS INTEGER) >= 3) "
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT COALESCE(m.cloud_file_id,
                         (SELECT c.cloud_file_id FROM cloud_media c
                          WHERE c.parent_id = m.id AND c.cloud_file_id IS NOT NULL
                          ORDER BY c.id LIMIT 1)),
@@ -889,9 +903,10 @@ pub(crate) fn suspicious_top_level(conn: &Connection) -> Result<Vec<RepairRow>, 
                     OR lower(m.title) LIKE '%atmos%'
                     OR lower(m.title) LIKE '%remux%'
                )
-             ORDER BY m.id",
-        )
-        .map_err(|error| error.to_string())?;
+             {spent_filter}ORDER BY m.id
+             LIMIT 50"
+    );
+    let mut stmt = conn.prepare(&query).map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map([], |row| {
             Ok(RepairRow {
@@ -1261,28 +1276,6 @@ pub(crate) fn stats(conn: &Connection) -> Result<CloudStats, String> {
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn resume_info(conn: &Connection, id: i64) -> Result<CloudResume, String> {
-    let (position, duration): (f64, Option<f64>) = conn
-        .query_row(
-            "SELECT resume_position_seconds, duration_seconds FROM cloud_media WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get::<_, Option<f64>>(0)?.unwrap_or(0.0), row.get(1)?)),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "That Cloud item no longer exists.".to_string())?;
-    let duration = duration.unwrap_or(0.0).max(0.0);
-    let percent = if duration > 0.0 {
-        (position / duration * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    Ok(CloudResume {
-        position,
-        duration,
-        percent,
-    })
-}
 
 /// SV parity: at 93% the resume point clears and the title counts as watched.
 pub(crate) fn update_progress(
@@ -1584,14 +1577,6 @@ pub async fn cloud_search(
     search(&conn, &query)
 }
 
-#[tauri::command]
-pub async fn cloud_resume_info(
-    id: i64,
-    state: State<'_, AppState>,
-) -> Result<CloudResume, String> {
-    let conn = state.db.conn();
-    resume_info(&conn, id)
-}
 
 #[tauri::command]
 pub async fn cloud_update_progress(

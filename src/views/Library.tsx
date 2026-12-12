@@ -50,7 +50,7 @@ export function LibraryView() {
     const tally: Record<Filter, number> = { all: library.length, movie: 0, series: 0 };
     for (const item of library) {
       if (item.type === "movie") tally.movie += 1;
-      else tally.series += 1;
+      else if (item.type === "series") tally.series += 1;
     }
     return tally;
   }, [library]);
@@ -130,9 +130,9 @@ export function LibraryView() {
       <header className="page-head">
         <div>
           <nav className="page-tabs" aria-label="Library">
-            <button type="button" className="is-active" aria-current="page">
+            <span className="is-active" aria-current="page">
               Library
-            </button>
+            </span>
             <button type="button" onClick={() => navigate({ name: "watched" })}>
               Watched
             </button>

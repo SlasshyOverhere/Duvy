@@ -29,6 +29,9 @@ pub struct Track {
     pub external: bool,
     /// Signs and songs only, not the dialogue.
     pub forced: bool,
+    /// Source path for external tracks, when mpv reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_filename: Option<String>,
     /// Channels and codec, e.g. "5.1 · Dolby Digital".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
@@ -153,12 +156,23 @@ pub struct Player {
     final_saved: Arc<AtomicBool>,
     /// Exactly what mpv was handed, so frame previews decode the same stream.
     source: String,
+    /// The viewer's track choices, reapplied when a dropped stream reopens.
+    chosen: Arc<Mutex<ChosenTracks>>,
     /// Stamped on every snapshot and event, so the UI can drop a dead player's.
     generation: u64,
 }
 
 /// One id per player, so stale events can never be mistaken for the new one.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Track choices the viewer made this playback: audio id, subtitle id
+/// (-1 = off, None = never chosen) and any added external subtitle.
+#[derive(Default, Clone)]
+pub(crate) struct ChosenTracks {
+    audio: Option<i64>,
+    sub: Option<i64>,
+    external_sub: Option<(String, String)>,
+}
 
 fn number_value(value: Option<&Value>, what: &str) -> Result<f64, String> {
     value
@@ -242,6 +256,12 @@ fn parse_tracks(value: &Value) -> (Vec<Track>, Vec<Track>, Option<i64>, Option<i
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0),
             );
+            let external_filename = track
+                .get("external-filename")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             let entry = Track {
                 id,
                 label,
@@ -249,6 +269,7 @@ fn parse_tracks(value: &Value) -> (Vec<Track>, Vec<Track>, Option<i64>, Option<i
                 selected,
                 external,
                 forced,
+                external_filename,
                 details,
             };
             if kind == "audio" {
@@ -292,21 +313,20 @@ fn remove_sub_tracks(mpv: &Mpv, ids: &[i64]) {
 /// The embedded subtitle in one of the preferred languages, so it can be turned
 /// on at load instead of leaving the viewer to hunt for the track.
 fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
-    // "eng", "en-GB" and "en" all mean the same track.
-    let short = |code: &str| -> String {
+    // "eng", "en-GB" and "en" all mean the same track, but truncation to two
+    // letters would conflate "est" (Estonian) with "es" (Spanish). Compare
+    // full primary subtags and their canonical names instead.
+    let primary = |code: &str| -> String {
         code.split(['-', '_'])
             .next()
             .unwrap_or(code)
-            .chars()
-            .take(2)
-            .collect::<String>()
+            .trim()
             .to_lowercase()
     };
     let wanted: Vec<String> = slang
         .split(',')
-        .map(str::trim)
+        .map(primary)
         .filter(|code| !code.is_empty())
-        .map(short)
         .collect();
     let names: Vec<String> = wanted
         .iter()
@@ -318,9 +338,12 @@ fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
             if track.external || track.forced {
                 return false;
             }
-            let lang = track.lang.as_deref().map(short).unwrap_or_default();
+            let lang = track.lang.as_deref().map(primary).unwrap_or_default();
+            let lang_name = language_name(&lang).map(str::to_lowercase);
             let label = track.label.to_lowercase();
-            wanted.contains(&lang) || names.iter().any(|name| label.contains(name))
+            wanted.contains(&lang)
+                || lang_name.is_some_and(|name| names.contains(&name))
+                || names.iter().any(|name| label.contains(name))
         })
         .map(|track| track.id)
 }
@@ -621,6 +644,13 @@ pub fn validate_media_url(url: &str) -> Result<(), String> {
     }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
+        // mpv resolves and follows redirects itself, outside the guarded
+        // client, so literal internal addresses are refused here. Loopback
+        // and LAN stay allowed: user-configured servers and local addons
+        // legitimately live there.
+        if crate::addons::outbound_url_blocked(url) {
+            return Err("refusing to play from an internal address".into());
+        }
         return Ok(());
     }
     // The pickers return a bare path; a file URL is decoded to the same thing.
@@ -672,10 +702,12 @@ fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
     let value = value.max(1) as u64;
     match unit {
         "sec" | "min" => {
-            let secs = (value * if unit == "min" { 60 } else { 1 }).min(86_400);
-            (cap_mb(secs * 8), Some(secs))
+            let secs = value
+                .saturating_mul(if unit == "min" { 60 } else { 1 })
+                .min(86_400);
+            (cap_mb(secs.saturating_mul(8)), Some(secs))
         }
-        "gb" => (cap_mb(value * 1024), None),
+        "gb" => (cap_mb(value.saturating_mul(1024)), None),
         _ => (cap_mb(value), None),
     }
 }
@@ -684,8 +716,8 @@ fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
 fn back_cache(value: i64, unit: &str) -> u64 {
     let value = value.max(1) as u64;
     match unit {
-        "sec" | "min" => cap_mb(value * if unit == "min" { 60 } else { 1 }),
-        "gb" => cap_mb(value * 1024),
+        "sec" | "min" => cap_mb(value.saturating_mul(if unit == "min" { 60 } else { 1 })),
+        "gb" => cap_mb(value.saturating_mul(1024)),
         _ => cap_mb(value),
     }
 }
@@ -871,6 +903,7 @@ impl Player {
         let final_saved = Arc::new(AtomicBool::new(false));
         // One budget for every reopen, whichever thread asks for it.
         let recovery = Arc::new(Mutex::new(Recovery::default()));
+        let chosen = Arc::new(Mutex::new(ChosenTracks::default()));
 
         spawn_events(
             app.clone(),
@@ -880,6 +913,7 @@ impl Player {
             Arc::clone(&mpv),
             request.url.clone(),
             Arc::clone(&recovery),
+            Arc::clone(&chosen),
         );
         spawn_ticker(TickerArgs {
             app: app.clone(),
@@ -901,6 +935,7 @@ impl Player {
             session,
             final_saved,
             source: request.url.clone(),
+            chosen,
             generation,
         })
     }
@@ -919,6 +954,10 @@ impl Player {
 
     pub fn handle(&self) -> Arc<Mpv> {
         Arc::clone(&self.mpv)
+    }
+
+    pub fn chosen(&self) -> Arc<Mutex<ChosenTracks>> {
+        Arc::clone(&self.chosen)
     }
 
     /// mpv reported a dead source, so further actions have nothing to drive.
@@ -951,6 +990,7 @@ impl Player {
     pub fn send_action(
         mpv: &Mpv,
         generation: u64,
+        chosen: &Arc<Mutex<ChosenTracks>>,
         action: &str,
         value: Option<Value>,
     ) -> Result<(), String> {
@@ -964,16 +1004,16 @@ impl Player {
                 apply(mpv.set_property("pause", paused))
             }
             "seek" => {
-                let position = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let position = number_value(value.as_ref(), "Seek position")?.max(0.0);
                 apply(mpv.set_property("time-pos", position))
             }
             "seek-rel" => {
-                let delta = value.and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let delta = number_value(value.as_ref(), "Seek delta")?.clamp(-3600.0, 3600.0);
                 let delta = format!("{delta}");
                 apply(mpv.command("seek", &[delta.as_str(), "relative+exact"]))
             }
             "volume" => {
-                let volume = value.and_then(|v| v.as_f64()).unwrap_or(100.0);
+                let volume = number_value(value.as_ref(), "Volume")?.clamp(0.0, 200.0);
                 apply(mpv.set_property("volume", volume))
             }
             "mute" => {
@@ -984,28 +1024,64 @@ impl Player {
                 apply(mpv.set_property("mute", muted))
             }
             "speed" => {
-                let speed = value.and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let speed = number_value(value.as_ref(), "Speed")?.clamp(0.05, 16.0);
                 apply(mpv.set_property("speed", speed))
             }
             "audio" => {
-                let id = value.and_then(|v| v.as_i64());
+                let id = match &value {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("audio track id must be a number")?),
+                };
                 apply(mpv.set_property(
                     "aid",
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
-                ))
+                ))?;
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.audio = Some(id.unwrap_or(-1));
+                }
+                Ok(())
             }
             "sub" => {
-                let id = value.and_then(|v| v.as_i64());
+                let id = match &value {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("subtitle track id must be a number")?),
+                };
                 let (_, subs, _, _) = read_track_state(mpv);
-                if id.is_none_or(|id| subs.iter().any(|track| track.id == id)) {
-                    let keep =
-                        id.filter(|id| subs.iter().any(|track| track.id == *id && track.external));
-                    remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
+                if let Some(id) = id
+                    && !subs.iter().any(|track| track.id == id)
+                {
+                    return Err(format!("no subtitle track {id}"));
                 }
+                let keep =
+                    id.filter(|id| subs.iter().any(|track| track.id == *id && track.external));
+                // Switch first: a failed set must not lose the current track.
                 apply(mpv.set_property(
                     "sid",
                     id.map(|n| n.to_string()).unwrap_or_else(|| "no".into()),
-                ))
+                ))?;
+                remove_sub_tracks(mpv, &stale_external_subs(&subs, keep));
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.sub = Some(id.unwrap_or(-1));
+                    let picked_track =
+                        id.and_then(|id| subs.iter().find(|track| track.id == id));
+                    match picked_track {
+                        Some(track) if track.external => {
+                            // The picked external is the source to restore on
+                            // reload, not whatever was sub-added earlier.
+                            if let Some(source) = track.external_filename.clone() {
+                                let label = if track.label.is_empty() {
+                                    "Subtitle".to_string()
+                                } else {
+                                    track.label.clone()
+                                };
+                                picked.external_sub = Some((source, label));
+                            }
+                        }
+                        Some(_) => picked.external_sub = None,
+                        None => picked.external_sub = None,
+                    }
+                }
+                Ok(())
             }
             "sub-ass-override" => {
                 // ASS tracks keep their own styling until a control is moved.
@@ -1075,6 +1151,10 @@ impl Player {
                     .collect::<Vec<_>>();
                 apply(mpv.command("sub-add", &[url.as_str(), "select", label.as_str()]))?;
                 remove_sub_tracks(mpv, &old);
+                if let Ok(mut picked) = chosen.lock() {
+                    picked.external_sub = Some((url, label));
+                    picked.sub = None;
+                }
                 Ok(())
             }
             "video-mode" => {
@@ -1123,6 +1203,7 @@ impl Drop for Player {
 
 /// The event thread owns the handle it waits on, while commands and property
 /// reads use the shared one.
+#[allow(clippy::too_many_arguments)]
 fn spawn_events(
     app: AppHandle,
     events: Mpv,
@@ -1131,6 +1212,7 @@ fn spawn_events(
     mpv: Arc<Mpv>,
     url: String,
     recovery: Arc<Mutex<Recovery>>,
+    chosen: Arc<Mutex<ChosenTracks>>,
 ) {
     thread::spawn(move || {
         let mut ended = false;
@@ -1149,7 +1231,7 @@ fn spawn_events(
                             if *code == libmpv2::mpv_error::LoadingFailed
                     );
                     if dead {
-                        if reopen(&recovery, &mpv, &snapshot, &url) {
+                        if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
                             continue;
                         }
                         end_stream(&app, &snapshot, &stop, &mpv, "error");
@@ -1236,15 +1318,65 @@ fn spawn_events(
                 }
                 Event::FileLoaded => {
                     let media = read_media(&mpv);
+                    let (audio, subs, _, active_sub) = read_track_state(&mpv);
+                    // A reopened stream should come back the way the viewer
+                    // left it, not with mpv's defaults.
+                    let was_reload = recovery
+                        .lock()
+                        .map(|mut budget| std::mem::take(&mut budget.awaiting_reload))
+                        .unwrap_or(false);
+                    let chosen_now = chosen.lock().map(|c| c.clone()).unwrap_or_default();
+                    let reapplied = if was_reload {
+                        let mut done = false;
+                        // An explicit OFF (chosen -1) is a choice too: keep it
+                        // off instead of letting the preferred-track logic
+                        // below turn subtitles back on.
+                        match chosen_now.audio {
+                            Some(id) if id >= 0 => {
+                                if audio.iter().any(|track| track.id == id) {
+                                    done |= mpv.set_property("aid", id).is_ok();
+                                }
+                            }
+                            Some(_) => done |= mpv.set_property("aid", "no").is_ok(),
+                            None => {}
+                        }
+                        if let Some((url, label)) = &chosen_now.external_sub {
+                            // Drop an autoloaded copy of the same file first so
+                            // the reload does not end up with duplicate tracks.
+                            let stale: Vec<i64> = subs
+                                .iter()
+                                .filter(|track| {
+                                    track.external
+                                        && track.external_filename.as_deref() == Some(url.as_str())
+                                })
+                                .map(|track| track.id)
+                                .collect();
+                            remove_sub_tracks(&mpv, &stale);
+                            done |= mpv.command("sub-add", &[url.as_str(), "select", label.as_str()]).is_ok();
+                        } else {
+                            match chosen_now.sub {
+                                Some(id) if id >= 0 => {
+                                    if subs.iter().any(|track| track.id == id && !track.external) {
+                                        done |= mpv.set_property("sid", id).is_ok();
+                                    }
+                                }
+                                Some(_) => done |= mpv.set_property("sid", "no").is_ok(),
+                                None => {}
+                            }
+                        }
+                        done
+                    } else {
+                        false
+                    };
                     // A file that carries the preferred subtitles has them on
                     // already: nobody should have to go looking for the track.
-                    let (_, subs, _, active_sub) = read_track_state(&mpv);
                     // An addon track the page handed over early is never better
                     // synced than the file's own, so the file wins.
                     let borrowed = active_sub
                         .and_then(|id| subs.iter().find(|track| track.id == id))
                         .is_some_and(|track| track.external);
-                    if (active_sub.is_none() || borrowed)
+                    if !reapplied
+                        && (active_sub.is_none() || borrowed)
                         && let Some(id) = preferred_sub(&subs, &slang)
                     {
                         let _ = mpv.set_property("sid", id);
@@ -1273,7 +1405,18 @@ fn spawn_events(
                 }
                 Event::EndFile(reason) => {
                     let reason = end_reason(reason);
-                    if reason == "error" && reopen(&recovery, &mpv, &snapshot, &url) {
+                    // Our own reload's replace ends the old file with a stop:
+                    // that is not a terminal end while a FileLoaded is due.
+                    let awaiting = recovery
+                        .lock()
+                        .map(|budget| budget.awaiting_reload)
+                        .unwrap_or(false);
+                    if awaiting && reason != "error" {
+                        continue;
+                    }
+                    if reason == "error"
+                        && reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading
+                    {
                         continue;
                     }
                     end_stream(&app, &snapshot, &stop, &mpv, reason);
@@ -1311,7 +1454,7 @@ fn end_reason(reason: libmpv2::EndFileReason) -> &'static str {
 /// An eof well short of the duration is a dropped stream, not the credits.
 /// Same threshold as the playback watchdog.
 fn ended_early(snap: &Snapshot) -> bool {
-    snap.duration > 60.0 && snap.position / snap.duration < 0.85
+    snap.duration > 10.0 && snap.position / snap.duration < 0.85
 }
 
 /// A stall worth reopening from: anywhere but the opening seconds and the
@@ -1327,6 +1470,20 @@ fn reopen_position(snap: &Snapshot) -> Option<f64> {
 struct Recovery {
     last: Option<Instant>,
     attempts: u32,
+    /// A reload is between the budget grant and its loadfile: the other
+    /// thread must wait for it instead of declaring the stream dead.
+    reopening: bool,
+    /// Set when a reload was issued; consumed by the next FileLoaded so the
+    /// viewer's track choices can be reapplied to the new file.
+    awaiting_reload: bool,
+}
+
+#[derive(PartialEq)]
+enum Reopen {
+    /// A reload is in flight (ours, or the other thread's).
+    Reloading,
+    /// Not worth it, or out of budget.
+    Denied,
 }
 
 /// A dead CDN connection deserves a retry; a source that keeps dying does not.
@@ -1356,15 +1513,61 @@ fn reopen(
     mpv: &Mpv,
     snapshot: &Arc<Mutex<Snapshot>>,
     url: &str,
-) -> bool {
+) -> Reopen {
+    // Another thread is already reloading (or a reload is issued and its
+    // FileLoaded is still due): that is in flight, not a denial. Treating
+    // it as denial ended the stream underneath a successful reload. The
+    // awaiting window ends at FileLoaded; one that outlives the recover gap
+    // without it counts as a failed reload and falls through to a new try.
+    {
+        let Ok(mut budget) = recovery.lock() else {
+            return Reopen::Denied;
+        };
+        if budget.awaiting_reload
+            && budget
+                .last
+                .is_some_and(|at| at.elapsed() < RECOVER_GAP)
+        {
+            return Reopen::Reloading;
+        }
+        if budget.awaiting_reload {
+            budget.awaiting_reload = false;
+        }
+        if budget.reopening {
+            return Reopen::Reloading;
+        }
+    }
     // Checked before the budget is spent: a source that never started is not
     // worth one of the three attempts.
     let worth_it = snapshot.lock().is_ok_and(|snap| reopen_position(&snap).is_some());
     if !worth_it {
-        return false;
+        return Reopen::Denied;
     }
-    let allowed = recovery.lock().map(|mut budget| budget.allow()).unwrap_or(false);
-    allowed && reopen_stream(mpv, snapshot, url)
+    let granted = match recovery.lock() {
+        Ok(mut budget) => {
+            if budget.reopening {
+                return Reopen::Reloading;
+            }
+            if budget.allow() {
+                budget.reopening = true;
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !granted {
+        return Reopen::Denied;
+    }
+    let ok = reopen_stream(mpv, snapshot, url);
+    if let Ok(mut budget) = recovery.lock() {
+        budget.reopening = false;
+        if ok {
+            budget.awaiting_reload = true;
+        }
+    }
+    if ok { Reopen::Reloading } else { Reopen::Denied }
 }
 
 /// Reload the same URL from the position the stream died at. Returns false when
@@ -1486,10 +1689,11 @@ fn as_text<'a>(data: &PropertyData<'a>) -> Option<&'a str> {
 
 /// Rebuild the track list in the shape `parse_tracks` already reads.
 fn read_tracks(mpv: &Mpv) -> Value {
+    // A hostile file controls this count; never allocate or loop unbounded.
     let count = mpv
         .get_property::<i64>("track-list/count")
         .unwrap_or(0)
-        .max(0);
+        .clamp(0, 4096);
     let mut list = Vec::with_capacity(count as usize);
     for index in 0..count {
         let text = |name: &str| {
@@ -1514,6 +1718,8 @@ fn read_tracks(mpv: &Mpv) -> Value {
             "demux-channel-count": number("demux-channel-count"),
             "selected": flag("selected"),
             "external": flag("external"),
+            "forced": flag("forced"),
+            "external-filename": text("external-filename"),
         }));
     }
     Value::Array(list)
@@ -1523,7 +1729,7 @@ fn read_chapters(mpv: &Mpv) -> Value {
     let count = mpv
         .get_property::<i64>("chapter-list/count")
         .unwrap_or(0)
-        .max(0);
+        .clamp(0, 10_000);
     let mut list = Vec::with_capacity(count as usize);
     for index in 0..count {
         let time = mpv
@@ -1627,6 +1833,7 @@ fn spawn_ticker(args: TickerArgs) {
             let mut send: Option<Snapshot> = None;
             let state;
             let mut stalled = false;
+            let mut first_frame: Option<f64> = None;
             let tick = match snapshot.lock() {
                 Ok(mut snap) => {
                     // The first tick with a real position is the moment the
@@ -1634,7 +1841,7 @@ fn spawn_ticker(args: TickerArgs) {
                     if !started && snap.position > 0.0 {
                         started = true;
                         snap.started = true;
-                        crate::playback_log::mark(format!("first frame at {:.2}s", snap.position));
+                        first_frame = Some(snap.position);
                     }
                     let now = Instant::now();
                     if !snap.playing || snap.paused || snap.ended {
@@ -1662,8 +1869,12 @@ fn spawn_ticker(args: TickerArgs) {
                 }
                 Err(_) => break,
             };
+            // Logged after the snapshot guard drops: mark does file IO.
+            if let Some(at) = first_frame {
+                crate::playback_log::mark(format!("first frame at {at:.2}s"));
+            }
             if stalled {
-                if reopen(&recovery, &mpv, &snapshot, &url) {
+                if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
                     crate::playback_log::mark("picture frozen, reopened the stream");
                     frozen = None;
                     waiting_since = None;

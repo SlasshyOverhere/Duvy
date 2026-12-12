@@ -35,7 +35,10 @@ function Prompt({ version, current }: { version: string; current: string }) {
     let disposed = false;
     let stop: (() => void) | undefined;
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy.current) dismiss();
+      if (event.key !== "Escape" || busy.current) return;
+      // Escape belongs to whatever dialog or drawer is open, not to this card.
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      dismiss();
     };
     window.addEventListener("keydown", escape);
     void listen<{ downloaded: number; total: number | null }>("update:progress", (event) => {
@@ -64,6 +67,9 @@ function Prompt({ version, current }: { version: string; current: string }) {
     setError(null);
     try {
       await api.updates.install();
+      // Remember the install so coming back from the player does not offer
+      // the same update again.
+      dismissed = version;
       setInstalling(false);
       setInstalled(true);
     } catch (e) {
@@ -97,11 +103,14 @@ function Prompt({ version, current }: { version: string; current: string }) {
             className="update-meter"
             role="progressbar"
             aria-label="Update download"
-            aria-valuemin={0}
-            aria-valuemax={100}
+            aria-valuemin={share != null ? 0 : undefined}
+            aria-valuemax={share != null ? 100 : undefined}
             aria-valuenow={share ?? undefined}
           >
-            <span style={{ transform: `scaleX(${(share ?? 0) / 100})` }} />
+            <span
+              className={share == null ? "update-indeterminate" : undefined}
+              style={share == null ? undefined : { transform: `scaleX(${share / 100})` }}
+            />
           </div>
           <p className="update-bytes">
             {progress?.total

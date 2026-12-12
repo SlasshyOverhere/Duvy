@@ -162,6 +162,8 @@ export function Onboarding({
         if (id === "nuvio") await api.nuvio.signIn(email.trim(), password, false);
         else await api.stremio.signIn(email.trim(), password);
         done.push(id);
+        // A landed password leaves state the moment it is spent.
+        setCreds((current) => ({ ...current, [id]: { ...current[id], password: "" } }));
       } catch (e) {
         failed.push(`${PROVIDERS.find((item) => item.id === id)?.name ?? id}: ${errorMessage(e)}`);
       }

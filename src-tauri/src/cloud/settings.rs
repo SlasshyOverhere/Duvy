@@ -14,29 +14,43 @@ pub(crate) const DEFAULT_DRIVE_CLIENT_ID: &str =
 /// Built-in client secret for that Desktop client. Google requires it on the
 /// token endpoint even for installed apps, where it is not confidential.
 pub(crate) const DEFAULT_DRIVE_CLIENT_SECRET: &str = "";
-/// Hosted auth broker: holds the Google client secret; empty disables it.
-pub const DEFAULT_AUTH_SERVER_URL: &str = "https://duvy-auth.onrender.com";
 
-/// Trims and validates a broker base URL; anything unusable falls back.
+/// Trims and validates a broker base URL. Empty disables the broker (the
+/// direct loopback PKCE flow runs instead); anything unusable also disables
+/// it rather than silently pointing credentials at a default host. Only an
+/// origin survives: no path, query, fragment or userinfo.
 pub(crate) fn sanitize_auth_server_url(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return DEFAULT_AUTH_SERVER_URL.to_string();
+        return String::new();
     }
     let Ok(parsed) = url::Url::parse(trimmed) else {
-        return DEFAULT_AUTH_SERVER_URL.to_string();
+        return String::new();
     };
     let allowed = match parsed.scheme() {
         "https" => parsed.host_str().is_some(),
-        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1")),
+        "http" => matches!(
+            parsed.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        ),
         _ => false,
     };
-    if allowed {
-        trimmed.to_string()
+    let shape_ok = allowed
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.path().chars().all(|ch| ch == '/');
+    if shape_ok {
+        parsed.origin().ascii_serialization()
     } else {
-        DEFAULT_AUTH_SERVER_URL.to_string()
+        String::new()
     }
 }
+
+/// What a settings read returns in place of a stored secret; writing it back
+/// keeps the stored value instead of replacing it with the mask.
+pub(crate) const MASKED_SECRET: &str = "••••••••";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -50,8 +64,6 @@ pub struct CloudSettings {
     pub archive_cache_max_gb: i64,
     pub archive_cache_expiry_days: i64,
     pub resume_prompt: bool,
-    pub preferred_audio_language: String,
-    pub preferred_subtitle_language: String,
     /// Cloud-scoped TMDB key; Duvy's own key stays in Duvy's settings.
     pub tmdb_api_key: String,
 }
@@ -61,13 +73,11 @@ impl Default for CloudSettings {
         Self {
             drive_client_id: DEFAULT_DRIVE_CLIENT_ID.to_string(),
             drive_client_secret: DEFAULT_DRIVE_CLIENT_SECRET.to_string(),
-            auth_server_url: DEFAULT_AUTH_SERVER_URL.to_string(),
+            auth_server_url: String::new(),
             archive_cache_dir: String::new(),
             archive_cache_max_gb: 20,
             archive_cache_expiry_days: 7,
             resume_prompt: true,
-            preferred_audio_language: String::new(),
-            preferred_subtitle_language: String::new(),
             tmdb_api_key: String::new(),
         }
     }
@@ -131,7 +141,14 @@ pub(crate) fn tmdb_key_for(state: &AppState) -> String {
 
 #[tauri::command]
 pub async fn cloud_settings_get(state: State<'_, AppState>) -> Result<CloudSettings, String> {
-    load(&state)
+    let mut settings = load(&state)?;
+    if !settings.drive_client_secret.is_empty() {
+        settings.drive_client_secret = MASKED_SECRET.to_string();
+    }
+    if !settings.tmdb_api_key.is_empty() {
+        settings.tmdb_api_key = MASKED_SECRET.to_string();
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -140,7 +157,29 @@ pub async fn cloud_settings_set(
     state: State<'_, AppState>,
 ) -> Result<CloudSettings, String> {
     let conn = state.db.conn();
-    write(&conn, settings)
+    // The mask is not a secret: writing it back keeps the stored value.
+    let mut settings = settings;
+    // Anything still wearing the mask (even edited) keeps the stored secret.
+    if settings.drive_client_secret.trim().starts_with(MASKED_SECRET)
+        || settings.tmdb_api_key.trim().starts_with(MASKED_SECRET)
+    {
+        let stored = read(&conn).unwrap_or_default();
+        if settings.drive_client_secret.trim().starts_with(MASKED_SECRET) {
+            settings.drive_client_secret = stored.drive_client_secret;
+        }
+        if settings.tmdb_api_key.trim().starts_with(MASKED_SECRET) {
+            settings.tmdb_api_key = stored.tmdb_api_key;
+        }
+    }
+    let mut saved = write(&conn, settings)?;
+    // The response mirrors the get: secrets travel masked.
+    if !saved.drive_client_secret.is_empty() {
+        saved.drive_client_secret = MASKED_SECRET.to_string();
+    }
+    if !saved.tmdb_api_key.is_empty() {
+        saved.tmdb_api_key = MASKED_SECRET.to_string();
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -160,13 +199,11 @@ mod tests {
         let settings = CloudSettings::default();
         assert_eq!(settings.drive_client_id, DEFAULT_DRIVE_CLIENT_ID);
         assert_eq!(settings.drive_client_secret, DEFAULT_DRIVE_CLIENT_SECRET);
-        assert_eq!(settings.auth_server_url, DEFAULT_AUTH_SERVER_URL);
+        assert_eq!(settings.auth_server_url, "");
         assert_eq!(settings.archive_cache_dir, "");
         assert_eq!(settings.archive_cache_max_gb, 20);
         assert_eq!(settings.archive_cache_expiry_days, 7);
         assert!(settings.resume_prompt);
-        assert_eq!(settings.preferred_audio_language, "");
-        assert_eq!(settings.preferred_subtitle_language, "");
         assert_eq!(settings.tmdb_api_key, "");
     }
 
@@ -224,8 +261,8 @@ mod tests {
 
     #[test]
     fn auth_server_url_sanitizes_to_the_default_or_a_valid_base() {
-        assert_eq!(sanitize_auth_server_url(""), DEFAULT_AUTH_SERVER_URL);
-        assert_eq!(sanitize_auth_server_url("  "), DEFAULT_AUTH_SERVER_URL);
+        assert_eq!(sanitize_auth_server_url(""), "");
+        assert_eq!(sanitize_auth_server_url("  "), "");
         assert_eq!(
             sanitize_auth_server_url(" https://broker.example.com/ "),
             "https://broker.example.com"
@@ -236,19 +273,19 @@ mod tests {
         );
         assert_eq!(
             sanitize_auth_server_url("http://example.com"),
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
         assert_eq!(
             sanitize_auth_server_url("http://192.168.1.10:3000"),
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
         assert_eq!(
             sanitize_auth_server_url("ftp://broker.example.com"),
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
         assert_eq!(
             sanitize_auth_server_url("not a url"),
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
         assert_eq!(
             sanitize_auth_server_url("http://localhost:3000/"),
@@ -271,7 +308,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             read(&conn).unwrap().auth_server_url,
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
 
         db::write_secret_kv(
@@ -282,7 +319,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             read(&conn).unwrap().auth_server_url,
-            DEFAULT_AUTH_SERVER_URL
+            ""
         );
     }
 

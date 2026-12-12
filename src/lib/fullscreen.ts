@@ -48,6 +48,7 @@ export function createFullscreenController(
     },
     sync(on) {
       current = on;
+      onChange(on);
     },
     get current() {
       return current;

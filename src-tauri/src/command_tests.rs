@@ -116,7 +116,8 @@ fn player_slot_recovers_from_a_real_poisoned_lock() {
         db: db::Db(Mutex::new(db::open(temp.path()).expect("database opens"))),
         http: reqwest::Client::new(),
         player: PlayerSlot::new(),
-        settings: RwLock::new(None),
+        settings: RwLock::new((0, None)),
+        search_gen: std::sync::atomic::AtomicU64::new(0),
         cloud: crate::cloud::CloudState::new(),
     };
 

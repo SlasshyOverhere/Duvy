@@ -15,14 +15,16 @@ export interface CloudDriveAccount {
 export interface CloudSettings {
   /** Google OAuth desktop client id; built-in default, user-overridable. */
   driveClientId: string;
+  /** Google OAuth client secret; masked on read, empty keeps the stored value. */
+  driveClientSecret: string;
+  /** Hosted sign-in broker base URL; empty means direct loopback sign-in. */
+  authServerUrl: string;
   /** Where prepared archive entries are cached; empty uses the app data dir. */
   archiveCacheDir: string;
   archiveCacheMaxGb: number;
   archiveCacheExpiryDays: number;
   /** Ask before resuming an unfinished title. */
   resumePrompt: boolean;
-  preferredAudioLanguage: string;
-  preferredSubtitleLanguage: string;
   /** Optional own TMDB key; empty uses Duvy's built-in catalog. */
   tmdbApiKey: string;
 }
@@ -31,12 +33,12 @@ export interface CloudSettings {
 export const DEFAULT_CLOUD_SETTINGS: CloudSettings = {
   driveClientId:
     "857685953420-m7r1thueekha6vhm0ff85k82n8stuv5k.apps.googleusercontent.com",
+  driveClientSecret: "",
+  authServerUrl: "",
   archiveCacheDir: "",
   archiveCacheMaxGb: 20,
   archiveCacheExpiryDays: 7,
   resumePrompt: true,
-  preferredAudioLanguage: "",
-  preferredSubtitleLanguage: "",
   tmdbApiKey: "",
 };
 
@@ -75,16 +77,6 @@ export interface CloudDriveFolder {
 /** The tracked-folder id for the whole of My Drive. */
 export const WHOLE_DRIVE_FOLDER_ID = "root";
 
-/** What one scan did. `folderId` is absent for a scan-all or change sync. */
-export interface CloudScanReport {
-  folderId?: number | null;
-  scanned: number;
-  indexed: number;
-  skipped: number;
-  failed: number;
-  message: string;
-}
-
 /** Live scan state, mirrored from the `cloud:scan` event. */
 export interface CloudScanStatus {
   running: boolean;
@@ -114,8 +106,6 @@ export interface CloudLibraryFilter {
   parentId?: number;
   limit?: number;
 }
-
-export const EMPTY_LIBRARY_FILTER: CloudLibraryFilter = {};
 
 /** SlasshyVault's media kinds: a movie, a series, or one episode of one. */
 export type CloudMediaType = "movie" | "tvshow" | "tvepisode";
@@ -179,13 +169,6 @@ export const EMPTY_CLOUD_STATS: CloudStats = {
   episodes: 0,
   bytes: 0,
 };
-
-/** Where an unfinished title left off. */
-export interface CloudResume {
-  position: number;
-  duration: number;
-  percent: number;
-}
 
 /**
  * A prepared Cloud stream. `url` is the loopback proxy, `startAt` the resume the
@@ -310,13 +293,6 @@ export interface DdlValidation {
   acceptsRanges: boolean;
 }
 
-export const EMPTY_DDL_VALIDATION: DdlValidation = {
-  url: "",
-  status: 0,
-  size: 0,
-  acceptsRanges: false,
-};
-
 /** One indexed direct-link archive. Entries are ordinary CloudMedia rows. */
 export interface DdlSource {
   id: string;
@@ -359,15 +335,6 @@ export interface DownloadJob {
   updatedAt: number | null;
 }
 
-/** The coalesced `cloud:download` event payload. */
-export interface DownloadEvent {
-  id: string;
-  status: DownloadStatus;
-  received: number;
-  total: number;
-  speed: number;
-}
-
 export const DOWNLOAD_STATUS_LABELS: Record<DownloadStatus, string> = {
   queued: "Queued",
   preparing: "Preparing",
@@ -389,10 +356,6 @@ const ACTIVE_DOWNLOAD_STATUSES: ReadonlySet<DownloadStatus> = new Set([
 
 export function isDownloadActive(status: DownloadStatus): boolean {
   return ACTIVE_DOWNLOAD_STATUSES.has(status);
-}
-
-export function isDownloadFinished(status: DownloadStatus): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 /** 0-100 for a download's meter, or null when the total is unknown. */

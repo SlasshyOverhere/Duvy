@@ -51,40 +51,12 @@ fn load(conn: &rusqlite::Connection) -> Result<Store, String> {
         .map_err(|error| format!("the stored skip markers could not be read: {error}"))
 }
 
-fn save(conn: &rusqlite::Connection, store: &Store) -> Result<(), String> {
-    let value = serde_json::to_value(store).map_err(|e| e.to_string())?;
-    db::write_kv(conn, KEY, &value).map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 pub fn skip_get(meta_id: String, state: State<'_, AppState>) -> Result<Option<SkipEntry>, String> {
     let conn = state.db.conn();
     Ok(load(&conn)?.get(&meta_id).cloned())
 }
 
-#[tauri::command]
-pub fn skip_set(
-    meta_id: String,
-    entry: SkipEntry,
-    state: State<'_, AppState>,
-) -> Result<Option<SkipEntry>, String> {
-    if meta_id.trim().is_empty() {
-        return Err("missing meta id".into());
-    }
-    validate(&entry)?;
-    let conn = state.db.conn();
-    let mut store = load(&conn)?;
-
-    if entry.is_empty() {
-        store.remove(&meta_id);
-        save(&conn, &store)?;
-        return Ok(None);
-    }
-
-    store.insert(meta_id, entry.clone());
-    save(&conn, &store)?;
-    Ok(Some(entry))
-}
 
 /// Community markers from IntroDB for one episode, or none when it has no entry.
 #[tauri::command]
@@ -94,7 +66,10 @@ pub async fn skip_lookup(
     episode: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Option<SkipEntry>, String> {
-    if !imdb_id.starts_with("tt") || !imdb_id[2..].bytes().all(|b| b.is_ascii_digit()) {
+    if !imdb_id.starts_with("tt")
+        || imdb_id[2..].is_empty()
+        || !imdb_id[2..].bytes().all(|b| b.is_ascii_digit())
+    {
         return Ok(None);
     }
     let mut url = format!("{INTRODB}?imdb_id={imdb_id}");
@@ -102,7 +77,9 @@ pub async fn skip_lookup(
         (Some(season), Some(episode)) => {
             url.push_str(&format!("&season={season}&episode={episode}"))
         }
-        _ => url.push_str("&is_movie=true"),
+        (None, None) => url.push_str("&is_movie=true"),
+        // Half an episode address is not a movie either.
+        _ => return Ok(None),
     }
     let response = state
         .http
@@ -126,10 +103,12 @@ pub async fn skip_lookup(
 fn from_segments(value: &serde_json::Value) -> SkipEntry {
     let seg = |key: &str| -> Option<(f64, f64)> {
         let seg = value.get(key)?;
-        Some((
-            seg.get("start_sec")?.as_f64()?,
-            seg.get("end_sec")?.as_f64()?,
-        ))
+        let start = seg.get("start_sec")?.as_f64()?;
+        let end = seg.get("end_sec")?.as_f64()?;
+        // Community data is untrusted: backwards or non-finite windows would
+        // seek the viewer to nowhere.
+        (start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
+            .then_some((start, end))
     };
     let mut entry = SkipEntry::default();
     if let Some((start, end)) = seg("recap") {
@@ -153,38 +132,6 @@ fn from_segments(value: &serde_json::Value) -> SkipEntry {
     entry
 }
 
-fn validate(entry: &SkipEntry) -> Result<(), String> {
-    for value in [
-        entry.recap_start,
-        entry.recap_end,
-        entry.intro_start,
-        entry.intro_end,
-        entry.outro_start,
-        entry.outro_end,
-        entry.post_credits_start,
-        entry.post_credits_end,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !value.is_finite() || value < 0.0 {
-            return Err("skip markers must be finite and non-negative".into());
-        }
-    }
-    for (start, end) in [
-        (entry.recap_start, entry.recap_end),
-        (entry.intro_start, entry.intro_end),
-        (entry.outro_start, entry.outro_end),
-        (entry.post_credits_start, entry.post_credits_end),
-    ] {
-        if let (Some(start), Some(end)) = (start, end)
-            && end <= start
-        {
-            return Err("a segment must end after it starts".into());
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -199,27 +146,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invalid_markers_are_rejected() {
-        assert!(validate(&entry((10.0, 70.0), None)).is_ok());
-        assert!(
-            validate(&SkipEntry {
-                intro_start: Some(-1.0),
-                ..SkipEntry::default()
-            })
-            .is_err()
-        );
-        assert!(validate(&entry((f64::NAN, 70.0), None)).is_err());
-        assert!(validate(&entry((70.0, 70.0), None)).is_err());
-        assert!(
-            validate(&SkipEntry {
-                recap_start: Some(80.0),
-                recap_end: Some(20.0),
-                ..SkipEntry::default()
-            })
-            .is_err()
-        );
-    }
 
     #[test]
     fn segments_map_to_markers() {

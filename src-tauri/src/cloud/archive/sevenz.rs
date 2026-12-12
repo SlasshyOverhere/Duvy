@@ -40,12 +40,13 @@ pub(crate) async fn extract_entry(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let file = drive::file_meta(reader.state, reader.file_id).await?;
     let file_size = file
         .size
         .ok_or_else(|| "Google Drive did not report the archive size.".to_string())?;
-    extract_entry_with(reader, file_size, entry, password, out).await
+    extract_entry_with(reader, file_size, entry, password, out, cancel).await
 }
 
 async fn analyze_with<R: RangeReader>(
@@ -55,12 +56,12 @@ async fn analyze_with<R: RangeReader>(
     file_size: u64,
     password: Option<&str>,
 ) -> Result<ArchiveAnalysis, String> {
-    let temp = download_archive(reader, file_size).await?;
+    let temp = download_archive(reader, file_size, &|| false).await?;
     let archive_reader = SevenZReader::open(&temp.path, password_of(password))
         .map_err(|error| archive_error(error, password))?;
     let archive = archive_reader.archive();
 
-    let (indexed, skipped) = plan_entries(&archive.files);
+    let (indexed, skipped) = plan_entries(&archive.files)?;
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
         filename: filename.to_string(),
@@ -89,14 +90,17 @@ async fn extract_entry_with<R: RangeReader>(
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     let limit = entry.uncompressed_size.min(super::MAX_EXTRACTED_BYTES);
-    let temp = download_archive(reader, archive_size).await?;
+    let temp = download_archive(reader, archive_size, cancel).await?;
     let mut archive_reader = SevenZReader::open(&temp.path, password_of(password))
         .map_err(|error| archive_error(error, password))?;
 
     let mut found = false;
     let mut failure: Option<String> = None;
+    // One cumulative budget for every skipped solid entry in this pass.
+    let mut drain_budget = entry::MAX_ENTRY_SIZE_BYTES;
     archive_reader
         .for_each_entries(|file, data| {
             if found || failure.is_some() {
@@ -106,12 +110,19 @@ async fn extract_entry_with<R: RangeReader>(
             // never point outside the archive even if it uses `\` or `..`.
             if sanitize_entry_path(&file.name).as_deref() != Some(entry.path.as_str()) {
                 // Solid blocks decode in order: skip by draining, not by seeking.
-                drain(data)?;
+                drain(data, cancel, &mut drain_budget)?;
                 return Ok(true);
             }
             found = true;
+            let expected = file.size;
             match copy_capped(data, out, limit) {
-                Ok(()) => Ok(false),
+                Ok(written) if expected == 0 || written == expected => Ok(false),
+                Ok(written) => {
+                    failure = Some(format!(
+                        "The 7z entry was truncated: expected {expected} bytes, wrote {written}."
+                    ));
+                    Ok(false)
+                }
                 Err(error) => {
                     failure = Some(error);
                     Ok(false)
@@ -133,12 +144,23 @@ async fn extract_entry_with<R: RangeReader>(
 }
 
 /// Keeps video entries, sanitizes their paths and applies the shared caps.
-fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<RejectedEntry>) {
+fn plan_entries(
+    files: &[SevenZArchiveEntry],
+) -> Result<(Vec<IndexedEntry>, Vec<RejectedEntry>), String> {
     let mut indexed = Vec::new();
     let mut rejected = Vec::new();
 
+    let mut processed = 0usize;
     for file in files {
-        if file.is_directory || !entry::is_video_path(&file.name) {
+        processed += 1;
+        if processed > entry::MAX_ENTRIES {
+            return Err(format!(
+                "The 7z archive has over {} entries, over the {} entry cap.",
+                processed,
+                entry::MAX_ENTRIES
+            ));
+        }
+        if file.is_directory || file.is_anti_item || !entry::is_video_path(&file.name) {
             continue;
         }
         let Some(path) = sanitize_entry_path(&file.name) else {
@@ -156,7 +178,7 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
             continue;
         }
         let name = entry::entry_name(&path).to_string();
-        let Some(parsed) = parse::parse_file_name(&name) else {
+        let Some(parsed) = parse::parse_entry_path(&path) else {
             rejected.push(RejectedEntry {
                 path,
                 reason: SkipReason::UnreadableName,
@@ -187,7 +209,7 @@ fn plan_entries(files: &[SevenZArchiveEntry]) -> (Vec<IndexedEntry>, Vec<Rejecte
         });
     }
 
-    (indexed, rejected)
+    Ok((indexed, rejected))
 }
 
 /// Rejects absolute paths, drive letters, UNC prefixes and `..` components,
@@ -256,7 +278,11 @@ fn archive_error(error: sevenz_rust::Error, password: Option<&str>) -> String {
 
 /// Downloads the whole archive by ranges into a temp file, never allocating
 /// from the reported size.
-async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempArchive, String> {
+async fn download_archive<R: RangeReader>(
+    reader: &R,
+    size: u64,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<TempArchive, String> {
     if size == 0 {
         return Err("The 7z archive is empty.".into());
     }
@@ -270,6 +296,9 @@ async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempA
     let (temp, mut file) = TempArchive::create()?;
     let mut offset = 0u64;
     while offset < size {
+        if cancel() {
+            return Err("The download was cancelled.".into());
+        }
         let end = offset.saturating_add(DOWNLOAD_CHUNK).min(size) - 1;
         let bytes = reader
             .read_range(offset, end)
@@ -291,13 +320,38 @@ async fn download_archive<R: RangeReader>(reader: &R, size: u64) -> Result<TempA
     Ok(temp)
 }
 
-fn drain(reader: &mut dyn Read) -> Result<(), sevenz_rust::Error> {
-    std::io::copy(reader, &mut std::io::sink())
-        .map(|_| ())
-        .map_err(sevenz_rust::Error::from)
+fn drain(
+    reader: &mut dyn Read,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+    budget: &mut u64,
+) -> Result<(), sevenz_rust::Error> {
+    // Skipped solid-block entries are decompressed too: poll cancellation and
+    // charge every skipped entry against one cumulative budget, so a crafted
+    // run of preceding entries cannot burn unbounded CPU/disk.
+    let mut buffer = [0u8; COPY_BUFFER];
+    loop {
+        if cancel() {
+            return Err(sevenz_rust::Error::Other("cancelled".into()));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let read = read as u64;
+        if read > *budget {
+            return Err(sevenz_rust::Error::Other(
+                "skipped 7z entries decompress past the size cap".into(),
+            ));
+        }
+        *budget -= read;
+    }
 }
 
-fn copy_capped(reader: &mut dyn Read, out: &mut (dyn Write + Send), limit: u64) -> Result<(), String> {
+fn copy_capped(
+    reader: &mut dyn Read,
+    out: &mut (dyn Write + Send),
+    limit: u64,
+) -> Result<u64, String> {
     let mut buffer = [0u8; COPY_BUFFER];
     let mut written = 0u64;
     loop {
@@ -317,7 +371,7 @@ fn copy_capped(reader: &mut dyn Read, out: &mut (dyn Write + Send), limit: u64) 
             ));
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 #[derive(Debug)]
@@ -331,14 +385,30 @@ impl TempArchive {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "duvy-7z-{}-{nanos}-{counter}.tmp",
-            std::process::id()
-        ));
-        let file = std::fs::File::create(&path).map_err(|error| {
-            format!("Could not create a temporary file for the 7z archive: {error}")
-        })?;
+        let _ = nanos;
+        let mut file = None;
+        let mut path = PathBuf::new();
+        for _ in 0..16 {
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let entropy: u64 = rand::random();
+            path = std::env::temp_dir().join(format!(
+                "duvy-7z-{}-{entropy:016x}-{counter}.tmp",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(created) => {
+                    file = Some(created);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "Could not create a temporary file for the 7z archive: {error}"
+                    ));
+                }
+            }
+        }
+        let file = file.ok_or("Could not create a temporary file for the 7z archive.")?;
         Ok((Self { path }, file))
     }
 }
@@ -452,7 +522,7 @@ mod tests {
             .unwrap();
 
         let mut out = Vec::new();
-        extract_entry_with(&reader, size, target, None, &mut out)
+        extract_entry_with(&reader, size, target, None, &mut out, &|| false)
             .await
             .unwrap();
         assert_eq!(out, b"second episode!");
@@ -470,7 +540,7 @@ mod tests {
         limited.uncompressed_size = 3;
 
         let mut out = Vec::new();
-        let error = extract_entry_with(&reader, size, &limited, None, &mut out)
+        let error = extract_entry_with(&reader, size, &limited, None, &mut out, &|| false)
             .await
             .unwrap_err();
         assert!(error.contains("declared"), "{error}");
@@ -480,11 +550,11 @@ mod tests {
     #[tokio::test]
     async fn the_download_cap_and_empty_archives_are_refused() {
         let reader = MemoryReader::new(Vec::new());
-        let too_big = download_archive(&reader, MAX_ARCHIVE_DOWNLOAD_BYTES + 1)
+        let too_big = download_archive(&reader, MAX_ARCHIVE_DOWNLOAD_BYTES + 1, &|| false)
             .await
             .unwrap_err();
         assert!(too_big.contains("download cap"), "{too_big}");
-        let empty = download_archive(&reader, 0).await.unwrap_err();
+        let empty = download_archive(&reader, 0, &|| false).await.unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
     }
 
@@ -537,7 +607,7 @@ mod tests {
         fine.name = "Show/Show.S01E03.mkv".into();
         fine.size = 10;
 
-        let (plans, rejected) = plan_entries(&[big, unsafe_path, fine]);
+        let (plans, rejected) = plan_entries(&[big, unsafe_path, fine]).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].path, "Show/Show.S01E03.mkv");
         assert_eq!(rejected.len(), 2);

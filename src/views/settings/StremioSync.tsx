@@ -46,7 +46,11 @@ export function StremioSync() {
       // The backend starts the first sync but does not fail sign-in when it
       // trips, so the sync timestamp, not this note, says whether it landed.
       setNote("Signed in.");
-      await Promise.all([refreshProgress(), refreshLibrary(), refreshAddons()]);
+      try {
+        await Promise.all([refreshProgress(), refreshLibrary(), refreshAddons()]);
+      } catch {
+        setNote("Signed in, but the library did not refresh.");
+      }
       await refresh();
     } catch (e) {
       setError(errorMessage(e));
@@ -81,7 +85,8 @@ export function StremioSync() {
       await api.stremio.signOut();
       await refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      const message = errorMessage(e);
+      if (!/cancelled/i.test(message)) setError(message);
     } finally {
       setBusy(null);
     }
@@ -198,7 +203,7 @@ export function StremioSync() {
             <Toggle
               checked={settings?.stremioAutoSync ?? false}
               onChange={(value) =>
-                void saveSettings({ stremioAutoSync: value }).catch((e) => setError(errorMessage(e)))
+                saveSettings({ stremioAutoSync: value }).catch((e) => setError(errorMessage(e)))
               }
               label="Sync automatically"
             />

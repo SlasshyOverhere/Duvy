@@ -22,8 +22,8 @@ path native:
   search, streams and subtitles fan out on parallel Tokio tasks.
 - **One local SQLite file in WAL mode** holds addons, library, progress and settings, while
   credentials go to Windows Credential Manager through the OS keyring. No account is required.
-  Release builds send anonymous usage counts, which can be switched off, and crash reports are
-  opt-in.
+  There is no telemetry, analytics or crash reporting in any build; diagnostics stay on this
+  machine in `playback.log`.
 
 ## What it does
 
@@ -37,6 +37,10 @@ path native:
 - Optional TMDB enrichment, IMDb parents guide, Trakt scrobbling, and Nuvio Cloud or Stremio
   account sync; signed updates.
 - Four accent themes, settings with grouped navigation and search.
+- Cloud (optional): connect Google Drive, index plain videos and ZIP/RAR/TAR/TGZ/7z archives,
+  direct links and downloads in a separate section with its own library, resume (93%) and
+  smart collections. See `docs/CLOUD.md`. Cloud enrichment also has a built-in
+  TMDB key fallback, so it works with no key at all.
 
 Status per feature, including what is narrower or not built, is in
 [docs/FEATURES.md](docs/FEATURES.md). Planned work is in [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -76,7 +80,7 @@ production install.
 ```bash
 bun run check      # tsc --noEmit
 bun run build      # tsc && vite build
-bun run test       # player HUD, regression, crash-report and usage-count checks
+bun run test       # player HUD, regression and cloud checks
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
@@ -92,6 +96,8 @@ add, servers you connect, or files you open:
 - **Metadata and catalogs:** Cinemeta is installed on first launch; add more from the Addons panel.
 - **Streams:** an addon returning HTTP(S) links, magnets or info hashes. A magnet or info hash is
   resolved by a connected debrid account; with none connected the row is reported as unplayable.
+- **Cloud playback** resolves its own library through a loopback-only proxy on an ephemeral
+  port; the player itself stays in-process.
 - **Optional keys and accounts:** TMDB, a debrid provider, Trakt, a Nuvio Cloud account or a
   Stremio account. Each uses that provider's backend and may break without notice.
 
@@ -105,20 +111,22 @@ accounts have their own terms.
 
 ## Privacy and local data
 
-- Everything is stored locally in one SQLite file. Release builds send anonymous usage counts to
-  PostHog: launches, playbacks (media type, seconds watched, finished or not), library and addon
-  counts, and how many requests each backend host answered, plus a random install id. Never a
-  title, an account, a link or a request path. The switch is in Settings, Privacy, and a build
-  without a key counts nothing. Crash reports are opt-in and off by default.
+- Everything is stored locally in one SQLite file. There is no telemetry, analytics or crash
+  reporting in any build. Diagnostics stay on this machine: Settings, Privacy shows the local
+  `playback.log` and nothing leaves the device.
 - Credentials are written to Windows Credential Manager, not to the database, so a copied
   `duvy.db` carries no secret values.
 - Network requests go to the addons and services you configure, plus IntroDB for skip markers,
-  IMDb for the parents guide, GitHub for the update feed, PostHog for usage counts and Sentry when
-  crash reports are on.
+  IMDb for the parents guide, GitHub for the update feed, TMDB through Duvy's built-in proxy (or your own key),
+and Google Drive (plus the optional
+  sign-in broker in `auth-server/`) for Cloud. Nothing about usage,
+  playback or failures is sent anywhere.
 - Data lives in `%APPDATA%\app.duvy.desktop`: `duvy.db`, `mpv.log` and `playback.log`. Seek-bar
-  preview frames go to the system temp directory. Delete the database to reset the app.
+  preview frames go to the system temp directory. Cloud downloads go to a `downloads`
+  folder there, and the archive cache lives under `%LOCALAPPDATA%\Duvy\cloud-cache`.
+  Delete the database to reset the app.
 
-What a crash report carries, and how it is scrubbed, is described in
+What stays local, and how credentials are kept out of logs, is described in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#privacy-and-trust-boundaries).
 
 ## Project layout

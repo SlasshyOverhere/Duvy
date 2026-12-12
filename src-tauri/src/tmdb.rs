@@ -145,10 +145,9 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Value, String> {
             response.status()
         ));
     }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|e| format!("metadata response was not JSON: {}", e.without_url()))
+    let bytes = crate::read_capped(response, 8 * 1024 * 1024).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("metadata response was not JSON: {e}"))
 }
 
 fn items_of(value: &Value) -> Vec<MetaPreview> {
@@ -245,9 +244,18 @@ fn tmdb_kind(media_type: &str) -> &'static str {
 async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) -> Vec<MetaPreview> {
     let count = items.len();
     let mut set = tokio::task::JoinSet::new();
+    // Bounded fan-out: home rows enrich in parallel, so cap total detail calls.
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut skipped: Vec<(usize, MetaPreview)> = Vec::new();
     for (slot, item) in items.into_iter().enumerate() {
         let (client, key) = (client.clone(), key.to_string());
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            // Semaphore closed: keep the unenriched item rather than drop it.
+            skipped.push((slot, item));
+            continue;
+        };
         set.spawn(async move {
+            let _permit = permit;
             let Some((kind, tmdb_id)) = item
                 .id
                 .strip_prefix("tmdb:")
@@ -256,6 +264,9 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
             else {
                 return (slot, item);
             };
+            if !valid_tmdb_id(&tmdb_id) {
+                return (slot, item);
+            }
             let detail = get(
                 &client,
                 &key,
@@ -277,6 +288,9 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
         if let Ok((slot, item)) = joined {
             slots[slot] = Some(item);
         }
+    }
+    for (slot, item) in skipped {
+        slots[slot] = Some(item);
     }
     slots.into_iter().flatten().collect()
 }
@@ -347,7 +361,9 @@ fn best_logo(value: &Value) -> Option<String> {
         })
         .max_by_key(|(rank, _)| *rank)
         .map(|(_, path)| path)?;
-    Some(format!("{IMG}/original{best}"))
+    // w780 is plenty for a title logo at any hero size and far lighter than
+    // the full-resolution original most logos ship as.
+    Some(format!("{IMG}/w780{best}"))
 }
 
 async fn logo_for(
@@ -356,6 +372,9 @@ async fn logo_for(
     kind: &str,
     tmdb_id: &str,
 ) -> Option<String> {
+    if !valid_tmdb_id(tmdb_id) {
+        return None;
+    }
     let kind = tmdb_kind(kind);
     let value = match get(
         client,
@@ -379,6 +398,7 @@ async fn logo_for(
 /// TMDB list payloads carry no title art, so the row on screen asks for it.
 async fn attach_logos(client: &reqwest::Client, key: &str, items: &mut [MetaPreview]) {
     let mut set = tokio::task::JoinSet::new();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     for (slot, item) in items.iter().enumerate() {
         let Some((kind, tmdb_id)) = item.id.strip_prefix("tmdb:").and_then(|r| r.split_once(':'))
         else {
@@ -386,7 +406,11 @@ async fn attach_logos(client: &reqwest::Client, key: &str, items: &mut [MetaPrev
         };
         let (kind, tmdb_id) = (kind.to_string(), tmdb_id.to_string());
         let (client, key) = (client.clone(), key.to_string());
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            continue;
+        };
         set.spawn(async move {
+            let _permit = permit;
             (slot, logo_for(&client, &key, &kind, &tmdb_id).await)
         });
     }
@@ -468,12 +492,21 @@ async fn cinemeta_search(client: &reqwest::Client, query: &str) -> Vec<MetaPrevi
     movies.into_iter().chain(series).collect()
 }
 
+/// TMDB ids are short digit strings; anything else would move the request
+/// to a different endpoint when interpolated into a path.
+fn valid_tmdb_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 async fn get(
     client: &reqwest::Client,
     key: &str,
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<Value, String> {
+    if path.contains("..") || path.contains('?') || path.contains('#') || path.contains('%') {
+        return Err("invalid TMDB path".into());
+    }
     let (base, key) = route(key).ok_or("TMDB is not configured")?;
     let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|e| e.to_string())?;
     {
@@ -653,6 +686,15 @@ fn trailer_links(value: &Value) -> Vec<TrailerLink> {
                 .filter(|video| video.get("site").and_then(Value::as_str) == Some("YouTube"))
                 .filter_map(|video| {
                     let key = video.get("key").and_then(Value::as_str)?;
+                    // Only a plain YouTube id may be interpolated into URLs.
+                    if key.is_empty()
+                        || key.len() > 64
+                        || !key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return None;
+                    }
                     Some(TrailerLink {
                         name: video
                             .get("name")
@@ -1005,6 +1047,9 @@ pub async fn details(
     media_type: &str,
     tmdb_id: &str,
 ) -> Result<MetaDetails, String> {
+    if !valid_tmdb_id(tmdb_id) {
+        return Err("invalid TMDB id".into());
+    }
     let kind = tmdb_kind(media_type);
     // Shows keep one row per actor with every season's role under
     // `aggregate_credits`, so the cast list is the whole company. Ratings live
@@ -1134,7 +1179,7 @@ pub async fn details(
                 .or_else(|| arr.first())
         })
         .and_then(|v| v.get("key").and_then(|k| k.as_str()))
-        .map(|k| format!("https://www.youtube.com/watch?v={k}"));
+        .and_then(crate::meta::trailer_url);
 
     let imdb_id = value
         .get("external_ids")
@@ -1275,7 +1320,7 @@ mod catalog_tests {
         });
         assert_eq!(
             best_logo(&payload).as_deref(),
-            Some("https://image.tmdb.org/t/p/original/en-high.png")
+            Some("https://image.tmdb.org/t/p/w780/en-high.png")
         );
         assert_eq!(best_logo(&serde_json::json!({})), None);
     }
@@ -1328,7 +1373,7 @@ mod catalog_tests {
         );
         assert_eq!(
             filled.logo.as_deref(),
-            Some("https://image.tmdb.org/t/p/original/en.png")
+            Some("https://image.tmdb.org/t/p/w780/en.png")
         );
     }
 

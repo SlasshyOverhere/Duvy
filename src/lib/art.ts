@@ -19,7 +19,10 @@ function readArt(): Record<string, string> {
   try {
     const raw = window.localStorage.getItem(ART_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : null;
-    memory = parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+    memory =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, string>)
+        : {};
   } catch {
     memory = {};
   }

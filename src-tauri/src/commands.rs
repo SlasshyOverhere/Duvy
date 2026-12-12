@@ -40,9 +40,42 @@ const DEFAULT_ADDONS: &[&str] = &["https://v3-cinemeta.strem.io"];
 // ---------------------------------------------------------------------------
 
 fn parse_manifest(addon: &StoredAddon) -> Manifest {
-    // Deserialized straight from the stored value: cloning the whole manifest
-    // per catalog row would copy the entire JSON tree on every home load.
-    Manifest::deserialize(&addon.manifest).unwrap_or_default()
+    // Deserialized straight from the stored value, cached by content hash:
+    // hot commands re-read every manifest per keystroke otherwise.
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Manifest>>> = OnceLock::new();
+    let text = addon.manifest.to_string();
+    let mut hasher = DefaultHasher::new();
+    addon.url.hash(&mut hasher);
+    text.hash(&mut hasher);
+    let key = format!("{}:{:x}", addon.url, hasher.finish());
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(manifest) = map.get(&key)
+    {
+        return manifest.clone();
+    }
+    let manifest = match Manifest::deserialize(&addon.manifest) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            // A structurally invalid manifest is not cached as a default:
+            // the failure stays visible until the addon actually changes.
+            eprintln!(
+                "[addons] manifest for {} does not parse: {error}",
+                crate::redact::url(&addon.url)
+            );
+            return Manifest::default();
+        }
+    };
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, manifest.clone());
+    }
+    manifest
 }
 
 pub(crate) fn load_settings(state: &AppState) -> Settings {
@@ -60,6 +93,12 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 
 fn is_http_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
+/// Artwork is fetched by the webview with no click; internal literal hosts
+/// are dropped before they reach it.
+fn artwork(value: Option<String>) -> Option<String> {
+    value.filter(|url| !crate::addons::outbound_url_blocked(url))
 }
 
 /// Reject targets the addon layer has no business reaching: non-HTTP schemes
@@ -98,7 +137,7 @@ async fn fetch_json_within(
     let mut response = request
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
@@ -115,7 +154,7 @@ async fn fetch_json_within(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("request failed: {e}"))?
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?
     {
         if body.len() + chunk.len() > MAX_BODY {
             return Err(too_large());
@@ -157,7 +196,7 @@ fn meta_details_from_meta(meta: Meta, source: &str) -> MetaDetails {
         .iter()
         .find(|t| t.kind == "Trailer" || t.kind == "trailer")
         .or_else(|| trailers.first())
-        .map(|t| format!("https://www.youtube.com/watch?v={}", t.source));
+        .and_then(|t| crate::meta::trailer_url(&t.source));
     let cast = cast
         .unwrap_or_default()
         .into_iter()
@@ -182,9 +221,9 @@ fn meta_details_from_meta(meta: Meta, source: &str) -> MetaDetails {
         id: preview.id,
         media_type: preview.media_type,
         name: preview.name,
-        poster: preview.poster,
-        background: preview.background,
-        logo: preview.logo,
+        poster: artwork(preview.poster),
+        background: artwork(preview.background),
+        logo: artwork(preview.logo),
         description: preview.description,
         release_info: preview.release_info,
         year,
@@ -357,6 +396,8 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
     let mut done: Vec<usize> = Vec::new();
     let drain = async {
         while let Some(joined) = set.join_next().await {
+            // A panicked task (Err) loses its index; the budget timeout below
+            // settles for the best answer in hand.
             if let Ok((index, meta)) = joined {
                 done.push(index);
                 if let Some(meta) = meta
@@ -366,10 +407,10 @@ async fn addon_meta(addons: &[StoredAddon], id: &str, media_type: &str) -> Optio
                 }
             }
             // Every addon ranked ahead of the winner has answered, so a slow
-            // one behind it cannot change the page.
-            if let Some((first, _)) = &best
-                && (0..*first).all(|index| done.contains(&index))
-            {
+            // one behind it cannot change the page. A lost task's index is
+            // unknowable, so it never triggers this early exit: the budget
+            // timeout below settles that case instead.
+            if let Some((first, _)) = &best && (0..*first).all(|index| done.contains(&index)) {
                 break;
             }
         }
@@ -405,7 +446,14 @@ pub async fn app_info(app: AppHandle) -> Result<AppInfo, String> {
 
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> Result<Settings, String> {
-    Ok(load_settings(&state))
+    let mut settings = load_settings(&state);
+    if !settings.tmdb_api_key.is_empty() {
+        settings.tmdb_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    if !settings.nuvio_api_key.is_empty() {
+        settings.nuvio_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -415,6 +463,13 @@ pub async fn settings_set(patch: Value, state: State<'_, AppState>) -> Result<Se
     settings.apply_patch(patch)?;
     settings.save(&conn)?;
     drop(conn);
+    // The response mirrors settings_get: secrets travel masked.
+    if !settings.tmdb_api_key.is_empty() {
+        settings.tmdb_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
+    if !settings.nuvio_api_key.is_empty() {
+        settings.nuvio_api_key = crate::settings::MASKED_SECRET.to_string();
+    }
     crate::settings::invalidate(&state);
     Ok(settings)
 }
@@ -437,7 +492,7 @@ fn addon_info(addon: &StoredAddon) -> AddonInfo {
         },
         version: manifest.version.clone(),
         description: manifest.description.clone(),
-        logo: manifest.logo.clone(),
+        logo: artwork(manifest.logo.clone()),
         enabled: addon.enabled,
         types: manifest.types.clone(),
         // Sorted, so the tag row keeps its order between refreshes.
@@ -621,9 +676,10 @@ pub async fn addons_set_enabled(url: String, enabled: bool, app: AppHandle) -> R
 #[tauri::command]
 pub async fn home_feed(state: State<'_, AppState>) -> Result<HomeFeed, String> {
     let (settings, addons, progress) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
             db::list_continue_watching(&conn).map_err(|e| e.to_string())?,
         )
@@ -826,6 +882,7 @@ pub async fn cast_photos(
             }
         }
     }
+    photos.retain(|_, photo| !crate::addons::outbound_url_blocked(photo));
     if pending.is_empty() {
         return Ok(photos);
     }
@@ -846,6 +903,7 @@ pub async fn cast_photos(
         let Ok((name, key, photo)) = joined else {
             continue;
         };
+        let photo = photo.filter(|url| !crate::addons::outbound_url_blocked(url));
         if let Some(photo) = photo.as_ref() {
             photos.insert(name, photo.clone());
         }
@@ -860,6 +918,7 @@ pub async fn cast_photos(
         }
         let _ = tx.commit();
     }
+    photos.retain(|_, photo| !crate::addons::outbound_url_blocked(photo));
     Ok(photos)
 }
 
@@ -991,21 +1050,28 @@ pub async fn similar(
 #[tauri::command]
 pub async fn search(
     query: String,
+    run_id: Option<i64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MetaPreview>, String> {
+    // A new search supersedes the previous one's background stream, even
+    // an empty one (which must still abort the run it replaces).
+    let generation = state
+        .search_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let query = query.trim().to_string();
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let (settings, addons) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
         )
     };
-
     let mut set: JoinSet<(String, Result<CatalogResponse, String>)> = JoinSet::new();
     let key = settings.tmdb_api_key.trim().to_string();
     let tmdb_task = if !tmdb::available(&key) {
@@ -1018,9 +1084,14 @@ pub async fn search(
         }))
     };
 
-    for addon in addons.iter().filter(|a| a.enabled) {
+    let mut spawned = 0usize;
+    'addons: for addon in addons.iter().filter(|a| a.enabled) {
         let manifest = parse_manifest(addon);
         for catalog in &manifest.catalogs {
+            // A manifest can declare thousands of catalogs; the fan-out is capped.
+            if spawned >= 32 {
+                break 'addons;
+            }
             if catalog.media_type != "movie" && catalog.media_type != "series" {
                 continue;
             }
@@ -1031,6 +1102,7 @@ pub async fn search(
             extra.insert("search".to_string(), query.clone());
             let url = addons::catalog_url(&addon.url, &catalog.media_type, &catalog.id, &extra);
             let name = addon.name.clone();
+            spawned += 1;
             set.spawn(async move {
                 let result = fetch_json(&url).await.and_then(|value| {
                     serde_json::from_value::<CatalogResponse>(value).map_err(|e| e.to_string())
@@ -1045,7 +1117,18 @@ pub async fn search(
     let streamed_query = query.clone();
     tauri::async_runtime::spawn(async move {
         let mut painted = false;
+        let mut stale = false;
         while let Some(joined) = set.join_next().await {
+            if app
+                .state::<AppState>()
+                .search_gen
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != generation
+            {
+                stale = true;
+                set.abort_all();
+                break;
+            }
             let items = match joined {
                 Ok((_addon, Ok(response))) => response.metas,
                 _ => Vec::new(),
@@ -1053,15 +1136,16 @@ pub async fn search(
             painted = true;
             let _ = app.emit(
                 "search:addons",
-                json!({ "query": streamed_query, "items": items, "done": set.is_empty() }),
+                json!({ "query": streamed_query, "id": run_id, "items": items, "done": set.is_empty() }),
             );
         }
         // No addon had a search catalog: still close the wait in the UI.
-        if !painted {
+        if !painted && !stale {
             let _ = app.emit(
                 "search:addons",
                 json!({
                     "query": streamed_query,
+                    "id": run_id,
                     "items": Vec::<MetaPreview>::new(),
                     "done": true,
                 }),
@@ -1074,6 +1158,9 @@ pub async fn search(
         Some(task) => task.await.ok().and_then(Result::ok).unwrap_or_default(),
         None => Vec::new(),
     };
+    if state.search_gen.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        return Ok(Vec::new());
+    }
 
     let mut seen = HashSet::new();
     results.retain(|item| {
@@ -1094,9 +1181,10 @@ pub async fn meta_details(
     state: State<'_, AppState>,
 ) -> Result<MetaDetails, String> {
     let (settings, addons) = {
+        let settings = load_settings(&state);
         let conn = state.db.conn();
         (
-            Settings::load(&conn),
+            settings,
             db::list_addons(&conn).map_err(|e| e.to_string())?,
         )
     };
@@ -1243,10 +1331,7 @@ pub async fn person_details(
     id: i64,
     state: State<'_, AppState>,
 ) -> Result<PersonDetails, String> {
-    let settings = {
-        let conn = state.db.conn();
-        Settings::load(&conn)
-    };
+    let settings = load_settings(&state);
     let key = settings.tmdb_api_key.trim().to_string();
     if !tmdb::available(&key) {
         return Err("Person pages need TMDB. Add a TMDB API key in Settings → Integrations.".into());
@@ -1348,7 +1433,7 @@ pub async fn streams(
                 }
             }
             Ok((addon, Err(e))) => errors.push(format!("{addon}: {e}")),
-            Err(_) => {}
+            Err(_) => errors.push("a stream source failed unexpectedly".into()),
         }
     }
 
@@ -1380,11 +1465,13 @@ pub async fn streams(
     });
     let mut seen = HashSet::new();
     options.retain(|option| {
-        let key = option
-            .url
-            .clone()
-            .or_else(|| option.info_hash.clone())
-            .unwrap_or_else(|| format!("{:?}", option.title));
+        // Two files of one torrent are different streams; a bare info hash
+        // would collapse them into one unreachable row.
+        let key = match (&option.info_hash, &option.url) {
+            (Some(hash), _) => format!("hash:{}:{}", hash.to_ascii_lowercase(), option.file_idx.unwrap_or(-1)),
+            (None, Some(url)) => url.clone(),
+            (None, None) => format!("{:?}", option.title),
+        };
         seen.insert(key)
     });
     Ok(options)
@@ -1437,8 +1524,11 @@ pub async fn subtitles(
         while let Some(joined) = set.join_next().await {
             if let Ok((addon, Ok(response))) = joined {
                 for subtitle in response.subtitles {
-                    // mpv plays these directly, so only hand it http(s) targets.
-                    if !is_http_url(&subtitle.url) {
+                    // mpv plays these directly, so only hand it http(s) targets
+                    // that are not internal addresses.
+                    if !is_http_url(&subtitle.url)
+                        || crate::addons::outbound_url_blocked(&subtitle.url)
+                    {
                         continue;
                     }
                     tracks.push(SubtitleTrack {
@@ -1524,15 +1614,6 @@ pub async fn watched_marks(
 pub async fn watched_keys(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let conn = state.db.conn();
     db::all_watched_keys(&conn).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn progress_for(key: String, app: AppHandle) -> Result<Option<ProgressItem>, String> {
-    crate::db_blocking(app, move |state| {
-        let conn = state.db.conn();
-        db::get_progress(&conn, &key).map_err(|e| e.to_string())
-    })
-    .await
 }
 
 #[tauri::command]
@@ -1701,15 +1782,20 @@ pub async fn player_control(
     }
     // Never hold the player slot across a command: libmpv can wedge on a dying
     // source, and that blocked the next play for good.
-    let (handle, failed, generation) = {
+    let (handle, failed, generation, chosen) = {
         let guard = crate::player_slot(&state);
         let player = guard.as_ref().ok_or("Nothing is playing")?;
-        (player.handle(), player.failed(), player.generation())
+        (
+            player.handle(),
+            player.failed(),
+            player.generation(),
+            player.chosen(),
+        )
     };
     if failed {
         return Err("Playback has stopped. Choose another source.".into());
     }
-    Player::send_action(&handle, generation, &action, value)
+    Player::send_action(&handle, generation, &chosen, &action, value)
 }
 
 #[tauri::command]
@@ -1745,17 +1831,18 @@ pub async fn player_subtitle(
 ) -> Result<(), String> {
     // The picker hands over a local path, so both paths are accepted.
     player::validate_media_url(&url)?;
-    let (handle, generation) = {
+    let (handle, generation, chosen) = {
         let guard = crate::player_slot(&state);
         let player = guard.as_ref().ok_or("Nothing is playing")?;
         if player.failed() {
             return Err("Playback has stopped. Choose another source.".into());
         }
-        (player.handle(), player.generation())
+        (player.handle(), player.generation(), player.chosen())
     };
     Player::send_action(
         &handle,
         generation,
+        &chosen,
         "sub-add",
         Some(json!({ "url": url, "label": label.unwrap_or_else(|| "Subtitle".into()) })),
     )
@@ -1890,7 +1977,8 @@ pub async fn stremio_sign_out(app: AppHandle) -> Result<(), String> {
     ) {
         return Err("Sign out cancelled".into());
     }
-    crate::db_blocking(app, crate::stremio_sync::sign_out).await
+    let state = app.state::<AppState>();
+    crate::stremio_sync::sign_out(&state).await
 }
 
 #[tauri::command]

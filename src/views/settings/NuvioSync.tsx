@@ -29,7 +29,12 @@ export function NuvioSync() {
       setError(null);
       setEmail((current) => current || next.email);
       if (next.signedIn) {
-        setProfiles(await api.nuvio.profiles().catch(() => []));
+        setProfiles(
+          await api.nuvio.profiles().catch((e: unknown) => {
+            setError(errorMessage(e));
+            return [];
+          }),
+        );
       } else {
         setProfiles([]);
       }
@@ -52,7 +57,11 @@ export function NuvioSync() {
       // The backend starts the first sync but does not fail sign-in when it
       // trips, so the sync timestamp, not this note, says whether it landed.
       setNote("Signed in.");
-      await Promise.all([refreshProgress(), refreshLibrary(), refreshAddons()]);
+      try {
+        await Promise.all([refreshProgress(), refreshLibrary(), refreshAddons()]);
+      } catch {
+        setNote("Signed in, but the library did not refresh.");
+      }
       await refresh();
     } catch (e) {
       setError(errorMessage(e));
@@ -87,7 +96,8 @@ export function NuvioSync() {
       await api.nuvio.signOut();
       await refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      const message = errorMessage(e);
+      if (!/cancelled/i.test(message)) setError(message);
     } finally {
       setBusy(null);
     }
@@ -267,7 +277,7 @@ export function NuvioSync() {
             <Toggle
               checked={settings?.nuvioAutoSync ?? false}
               onChange={(value) =>
-                void saveSettings({ nuvioAutoSync: value }).catch((e) => setError(errorMessage(e)))
+                saveSettings({ nuvioAutoSync: value }).catch((e) => setError(errorMessage(e)))
               }
               label="Sync automatically"
             />

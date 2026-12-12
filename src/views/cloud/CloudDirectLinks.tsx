@@ -39,6 +39,17 @@ function DdlEntry({ entry, onOpen }: { entry: CloudMedia; onOpen: () => void }) 
 function DdlEntries({ source }: { source: DdlSource }) {
   const cloud = useCloud();
   const entries = cloud.ddlMedia[source.id];
+  const loadError = cloud.ddlErrors[source.id];
+  if (loadError && !entries) {
+    return (
+      <div className="cloud-ddl-entries-note" role="alert">
+        <p>{loadError}</p>
+        <Button variant="text" onClick={() => void cloud.loadDdlMedia(source.id)}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   if (!entries) {
     return (
       <p className="cloud-ddl-entries-note" role="status">
@@ -52,6 +63,14 @@ function DdlEntries({ source }: { source: DdlSource }) {
   }
   return (
     <div className="cloud-ddl-entries">
+      {loadError ? (
+        <p className="cloud-ddl-entries-note" role="alert">
+          {loadError}{" "}
+          <Button variant="text" onClick={() => void cloud.loadDdlMedia(source.id)}>
+            Try again
+          </Button>
+        </p>
+      ) : null}
       {entries.map((entry) => (
         <DdlEntry
           key={entry.id}

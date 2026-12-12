@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 /// Every command the window may invoke. The ACL refuses any other name.
 const COMMANDS: &[&str] = &[
     "app_info",
-    "net_stats",
     "playback_log",
     "settings_get",
     "settings_set",
@@ -30,7 +29,6 @@ const COMMANDS: &[&str] = &[
     "library_list",
     "library_toggle",
     "progress_list",
-    "progress_for",
     "progress_clear",
     "watched_set",
     "watched_list",
@@ -55,10 +53,8 @@ const COMMANDS: &[&str] = &[
     "stremio_sync_now",
     "sync_all",
     "scrobble",
-    "check_cache",
     "skip_get",
     "skip_lookup",
-    "skip_set",
     "srv_list",
     "srv_add",
     "srv_remove",
@@ -93,7 +89,6 @@ const COMMANDS: &[&str] = &[
     "cloud_continue_watching",
     "cloud_stats",
     "cloud_search",
-    "cloud_resume_info",
     "cloud_update_progress",
     "cloud_clear_progress",
     "cloud_mark_complete",
@@ -104,7 +99,6 @@ const COMMANDS: &[&str] = &[
     "cloud_check_changes",
     "cloud_scan_status",
     "cloud_cancel_scan",
-    "cloud_archive_index",
     "cloud_delete_from_drive",
     "cloud_stream_url",
     "cloud_streams_for",
@@ -125,12 +119,6 @@ const COMMANDS: &[&str] = &[
     "cloud_download_delete",
     "cloud_download_clear",
     "cloud_download_open",
-    "cloud_duplicates",
-    "cloud_merge_duplicates",
-    "cloud_sync_validate",
-    "cloud_sync_fix",
-    "cloud_cleanup_missing_metadata",
-    "cloud_repair_paths",
 ];
 
 fn main() {

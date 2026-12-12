@@ -367,6 +367,11 @@ export function Button({
   title,
   type = "button",
   full,
+  "aria-expanded": ariaExpanded,
+  "aria-controls": ariaControls,
+  "aria-pressed": ariaPressed,
+  "aria-haspopup": ariaHaspopup,
+  autoFocus,
 }: {
   children?: ReactNode;
   onClick?: () => void;
@@ -376,6 +381,11 @@ export function Button({
   title?: string;
   type?: "button" | "submit";
   full?: boolean;
+  "aria-expanded"?: boolean;
+  "aria-controls"?: string;
+  "aria-pressed"?: boolean;
+  "aria-haspopup"?: boolean | "menu" | "dialog" | "true" | "false";
+  autoFocus?: boolean;
 }) {
   return (
     <button
@@ -384,6 +394,11 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
+      aria-pressed={ariaPressed}
+      aria-haspopup={ariaHaspopup}
+      autoFocus={autoFocus}
     >
       {icon ? <Icon name={icon} size={17} /> : null}
       {children ? <span>{children}</span> : null}
@@ -516,9 +531,16 @@ export function ContextMenu({
     node.focus({ preventScroll: true });
   }, [x, y]);
 
+  const keyboardClose = useRef(false);
   useEffect(
     () => () => {
-      // An outside click already placed focus; only a keyboard close hands it back.
+      // Keyboard closes hand focus back to the opener (activeElement is the
+      // dying menu at cleanup time, so record the intent when it happens);
+      // an outside click already placed focus somewhere deliberate.
+      if (keyboardClose.current) {
+        opener.current?.focus?.({ preventScroll: true });
+        return;
+      }
       const at = document.activeElement;
       if (!at || at === document.body) opener.current?.focus?.();
     },
@@ -531,7 +553,11 @@ export function ContextMenu({
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // A modal dialog above the menu owns this Escape (same-node capture
+      // listeners cannot defer to each other via stopPropagation).
+      if (document.querySelector('[aria-modal="true"]')) return;
       event.stopPropagation();
+      keyboardClose.current = true;
       onClose();
     };
     window.addEventListener("pointerdown", onPointer, true);
@@ -562,6 +588,7 @@ export function ContextMenu({
         if (event.key === "Tab") {
           // Tab leaves the menu and hands focus back to whatever opened it.
           event.preventDefault();
+          keyboardClose.current = true;
           onClose();
           return;
         }
@@ -592,7 +619,10 @@ export function ContextMenu({
           role="menuitem"
           className={`ctx-item${action.icon === "play" ? " is-primary" : ""}${action.danger ? " is-danger" : ""}`}
           disabled={action.disabled}
-          onClick={() => {
+          onClick={(event) => {
+            // Only a keyboard activation (detail 0) restores focus to the
+            // opener; a mouse pick leaves focus where the action put it.
+            if (event.detail === 0) keyboardClose.current = true;
             onClose();
             action.onSelect();
           }}
@@ -617,6 +647,16 @@ export function Toggle({
   label: string;
   disabled?: boolean;
 }) {
+  // A handler that returns its save promise disables the switch until the
+  // save lands, so rapid clicks cannot re-send the same value or lose intent.
+  const [busy, setBusy] = useState(false);
+  const click = () => {
+    const result: unknown = onChange(!checked);
+    if (result instanceof Promise) {
+      setBusy(true);
+      void result.finally(() => setBusy(false));
+    }
+  };
   return (
     <button
       type="button"
@@ -625,8 +665,8 @@ export function Toggle({
       aria-label={label}
       title={label}
       className={`toggle${checked ? " is-on" : ""}`}
-      onClick={() => onChange(!checked)}
-      disabled={disabled}
+      onClick={click}
+      disabled={disabled || busy}
     >
       <span className="toggle-knob" />
     </button>

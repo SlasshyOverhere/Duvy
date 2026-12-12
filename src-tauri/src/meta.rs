@@ -41,6 +41,17 @@ fn https(value: Option<&Value>) -> Option<String> {
     text(value).filter(|url| url.starts_with("https://") && !url.contains(char::is_whitespace))
 }
 
+/// A trailer id is interpolated into a youtube.com URL; anything outside
+/// the id alphabet would inject query params, so it is dropped instead.
+pub(crate) fn trailer_url(id: &str) -> Option<String> {
+    let valid = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    valid.then(|| format!("https://www.youtube.com/watch?v={id}"))
+}
+
 /// Cinemeta HTML-escapes names ("Emma D&apos;Arcy"), which then fails to match
 /// anything else. Seven entities cover the whole catalogue.
 pub(crate) fn clean(value: &str) -> String {
@@ -67,9 +78,15 @@ async fn json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
     if response.content_length().is_some_and(|len| len > MAX_BODY) {
         return Err("the response was too large".into());
     }
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BODY {
-        return Err("the response was too large".into());
+    // Stream the read with a running cap: the length header can lie, and
+    // decompression happens before bytes() would hand anything back.
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_BODY {
+            return Err("the response was too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
@@ -175,7 +192,7 @@ async fn cinemeta(client: &reqwest::Client, imdb: &str, media_type: &str) -> Loo
                 .or_else(|| list.first())
         })
         .and_then(|t| text(t.get("source")))
-        .map(|id| format!("https://www.youtube.com/watch?v={id}"));
+        .and_then(|id| trailer_url(&id));
 
     Lookup::Found(Box::new(MetaDetails {
         id: imdb.to_string(),

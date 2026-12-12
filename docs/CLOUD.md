@@ -1,8 +1,9 @@
 # Cloud: the SlasshyVault section in Duvy
 
-Status: scoping complete. This document is the migration plan and the Cloud section spec.
+Status: shipped in 0.1.18 (PR #50). This document is now the as-built record; the plan
+sections below describe the original design and are kept for history, with corrections noted
+where the shipped code differs.
 Sources: SlasshyVault `18c8093` (v3.0.61, 2026-07-22), Duvy `35c0af0` (v0.1.17).
-Read-only analysis; no code from either tree has been moved yet.
 
 ## 1. What Cloud is
 
@@ -84,13 +85,13 @@ frontend TS/TSX files (~1.36 MB) and 51 Vitest files.
 
 | Capability | Duvy state |
 | --- | --- |
-| Google Drive library, indexing, streaming proxy | None |
-| Archive/ZIP playback | None |
-| Download manager / offline cache | None (roadmap DL-01) |
-| Direct-link library | None |
+| Google Drive library, indexing, streaming proxy | Done (Cloud shipped) |
+| Archive/ZIP playback | Done (Cloud shipped, all formats) |
+| Download manager / offline cache | Done for Cloud (roadmap DL-01 is main-app only) |
+| Direct-link library | Done (Cloud shipped) |
 | Watch party | None (roadmap WP-01) |
 | Reminders, watchlist, calendar, analytics dashboard | None |
-| Smart collections, pins | None |
+| Smart collections, pins | Done for Cloud (shipped) |
 | Local addon server / addon binary supervisor | None (Duvy is an HTTP addon client) |
 | External player / HTML5 transcoder | None, not needed |
 
@@ -118,19 +119,21 @@ Cloud:
 - OAuth is an installed-app flow: authorization-code + PKCE, loopback redirect on an ephemeral
   port (`127.0.0.1:0`), `state` validation, opened through `tauri-plugin-opener`.
 - OAuth client decision: a Google **Desktop app** client. Only its client id is used, and it is
-  public, so it is embedded as the default and can be overridden in Cloud settings. No client
-  secret ships and no auth broker server is deployed; a "Web application" client with a hosted
-  broker was considered and dropped.
+  public, so it is embedded as the default and can be overridden in Cloud settings. Direct
+  loopback PKCE is the default sign-in. A hosted broker (`auth-server/`) exists and is opt-in
+  via a broker URL in Cloud settings (empty = direct); when enabled it holds the web client
+  secret server-side and tokens transit it. This reverses the original decision, which had
+  dropped the broker.
 - Scopes: `https://www.googleapis.com/auth/drive` plus `userinfo.email` for parity with
-  SlasshyVault's sharing and deletion features. A read-only variant (`drive.readonly`) is a
-  settings option if the user only wants to watch. Both are Google restricted scopes: personal
-  use is fine, public distribution needs Google verification.
+  SlasshyVault's sharing and deletion features. A read-only variant was considered but did
+  not ship. Both are Google restricted scopes: personal use is fine, public distribution needs
+  Google verification.
 - Tokens go to the keyring entry `cloud.drive`, never to SQLite or the webview. Refresh is
   single-flight, 10 minutes early, with the same watchdog idea; `invalid_grant` moves Cloud into
   a reconnect state instead of silently failing.
 - Account card shows email, storage used/total, connect/disconnect, and last scan.
-- Sharing a Drive file to an email and deleting Drive files are admin actions kept behind
-  explicit confirmation.
+- Deleting Drive files is an admin action kept behind explicit confirmation. Sharing a Drive
+  file to an email did not ship.
 
 ### 5.2 Tracked folders and continuous scanning
 
@@ -149,8 +152,8 @@ Cloud:
   are covered by periodic full scans.
 - One scan at a time per folder (scan lock). Files that fail go to `cloud_index_failures` with the
   error and are retried on the next scan.
-- Scan interval is configurable. SlasshyVault polls every few seconds; Cloud defaults to a
-  gentler interval (60 s) to protect Drive quota, with a low-latency option.
+- The background poll runs every 5 seconds, fixed like SlasshyVault (see 5.11); it is not
+  configurable, and it backs off while Drive keeps failing.
 - Every scan emits `cloud:scan` progress (folder, files seen, indexed, skipped, failed) and can be
   cancelled.
 - Deleting or trashing a file in Drive removes its Cloud rows (and archive children) on the next
@@ -162,8 +165,7 @@ Cloud:
   plays. Filename parsing produces a movie (title + year) or a TV episode (`S01E02`, `1x02`, ...).
 - **Archives**: ZIP/ZIP64, RAR, TAR, TAR.GZ/TGZ, 7z and any format added to the dispatcher. Each
   video entry becomes an episode (or a movie if the name parses as one).
-- **Metadata**: match the show/movie against TMDB, with Cinemeta and the keyless balloonerismm
-  proxy as fallbacks. Cache episode metadata by (series TMDB id, season, episode).
+- **Metadata**: match the show/movie against TMDB, with Cinemeta as the fallback. Cache episode metadata by (series TMDB id, season, episode).
 - **Unsupported entries**: encrypted entries without a supplied password, unsupported
   compression, or entries over the size cap are skipped with a stored reason, never silently.
 
@@ -197,14 +199,14 @@ updates instead of duplicating.
 ### 5.5 Metadata enrichment and episode parsing
 
 SlasshyVault: title variations, fuzzy similarity scoring with year and popularity weighting,
-TMDB search, IMDb id resolution, Cinemeta/balloonerismm fallback, season/episode cache, posters,
+TMDB search, IMDb id resolution, Cinemeta fallback, season/episode cache, posters,
 stills, cast, overview, air date, ratings, manual Fix Match and series metadata refresh.
 
 Cloud:
 
 - Reuse Duvy's `tmdb.rs` and `meta.rs` for the API surface, and add the SlasshyVault matching
   helpers (normalize title, similarity, title variations, reasonable-match gate) as Cloud code.
-- Fallback order: TMDB when available, Cinemeta always, balloonerismm as an optional last resort.
+- Fallback order: TMDB first (built-in proxy or the user's key), then Cinemeta.
 - Each indexed entry stores `tmdb_id`, `imdb_id`, `title`, `year`, `season`, `episode`,
   `episode_title`, `still`, `overview`, `air_date`, `vote_average`.
 - Fix Match and "refresh series metadata" are Cloud commands, and only touch Cloud rows.
@@ -234,12 +236,12 @@ Cloud, on Duvy's in-process libmpv:
   token, and is stopped when playback stops or the app exits.
 - `PlaybackSession` gains an optional `cloudId`. When present, `player.rs::persist` writes to
   Cloud tables with SlasshyVault's 93% completion rule instead of Duvy's `progress`/`watched`.
-  Existing sessions are unchanged.
+  Sessions started from the main app additionally dual-write Duvy's progress so the title
+  appears in the main Continue Watching row. Existing sessions are unchanged.
 - Resume prompt, watched marks, next episode and play confirmation are Cloud UI, matching
   SlasshyVault.
-- Audio/subtitle tracks come from libmpv as usual. External subtitle search/download (the
-  OpenSubtitles flow behind `SubtitleSelector`) is ported into Cloud; addon subtitles stay a
-  Duvy-global feature and are not needed for Drive media.
+- Audio/subtitle tracks come from libmpv as usual. External subtitle search/download did not
+  ship in Cloud; addon subtitles stay a Duvy-global feature.
 - No transcoder, no VLC, no HTML5 player, no external `mpv.exe`: libmpv already handles every
   format the app opens.
 
@@ -297,11 +299,9 @@ A Cloud-owned settings surface, separate from Duvy Settings:
   poll runs every 5 seconds, fixed like SlasshyVault; it is not configurable. Past
   notifications live under the bell icon, not in Configure.
 - Archive behavior (enabled formats, cache directory, max GB, expiry days, extraction concurrency).
-- Playback (resume prompt, completion threshold fixed at 93% for parity, subtitle language,
-  preferred audio language, subtitle style defaults).
+- Playback (resume prompt; completion threshold fixed at 93% for parity).
 - Metadata (TMDB key, fallback sources, Fix Match).
 - Downloads (directory, history retention).
-- Download history retention.
 - About/version/credits.
 
 Duvy's global Settings gain nothing except the Cloud dock entry itself.
@@ -359,19 +359,22 @@ modules, matching Duvy's existing style.
 ### 6.2 Command surface
 
 Every command is prefixed `cloud_` and registered in `lib.rs`, `build.rs` (`COMMANDS`) and
-`capabilities/default.json`, exactly like Duvy's 70 existing commands. Groups:
+`capabilities/default.json`, exactly like Duvy's existing commands (117 total:
+66 pre-Cloud + 51 Cloud). Groups:
 
 | Group | Representative commands | Approx. count |
 | --- | --- | --- |
-| Drive/auth | `cloud_drive_status`, `cloud_drive_connect_start`, `cloud_drive_connect_finish`, `cloud_drive_disconnect`, `cloud_drive_account`, `cloud_drive_share` | 6 |
-| Folders/scan | `cloud_folders`, `cloud_add_folder`, `cloud_remove_folder`, `cloud_scan_folder`, `cloud_scan_all`, `cloud_check_changes`, `cloud_scan_status`, `cloud_cancel_scan` | 8 |
-| Library | `cloud_library`, `cloud_library_filtered`, `cloud_search`, `cloud_episodes`, `cloud_media_info`, `cloud_recently_added`, `cloud_stats`, `cloud_delete_media`, `cloud_delete_series`, `cloud_fix_match`, `cloud_refresh_series`, `cloud_duplicates`, `cloud_sync_validate` | 13 |
-| Playback | `cloud_resume_info`, `cloud_play`, `cloud_update_progress`, `cloud_clear_progress`, `cloud_mark_complete`, `cloud_stop_stream`, `cloud_subtitles_search`, `cloud_subtitle_download` | 8 |
-| Archive | `cloud_archive_assess`, `cloud_archive_index`, `cloud_archive_cache_info`, `cloud_archive_cache_clear`, `cloud_archive_cache_cleanup` | 5 |
+| Drive/auth | `cloud_drive_status`, `cloud_drive_account`, `cloud_drive_disconnect`, `cloud_drive_connect_start`, `cloud_drive_connect_finish`, `cloud_drive_cancel` | 6 |
+| Settings | `cloud_settings_get`, `cloud_settings_set` | 2 |
+| Folders/scan | `cloud_folders`, `cloud_notifications`, `cloud_notifications_mark_read`, `cloud_drive_folders`, `cloud_add_folder`, `cloud_remove_folder`, `cloud_scan_folder`, `cloud_scan_all`, `cloud_check_changes`, `cloud_scan_status`, `cloud_cancel_scan` | 11 |
+| Library | `cloud_library`, `cloud_episodes`, `cloud_media_info`, `cloud_recently_added`, `cloud_continue_watching`, `cloud_stats`, `cloud_search`, `cloud_fix_match`, `cloud_refresh_series`, `cloud_delete_from_drive` | 10 |
+| Playback | `cloud_update_progress`, `cloud_clear_progress`, `cloud_mark_complete`, `cloud_stream_url`, `cloud_streams_for`, `cloud_stop_stream` | 6 |
+| Archive cache | `cloud_cache_info`, `cloud_cache_clear`, `cloud_cache_cleanup` (indexing itself runs inside scans) | 3 |
 | Downloads | `cloud_downloads_list`, `cloud_download_start`, `cloud_download_cancel`, `cloud_download_delete`, `cloud_download_clear`, `cloud_download_open` | 6 |
 | Direct links | `cloud_ddl_validate`, `cloud_ddl_index`, `cloud_ddl_sources`, `cloud_ddl_media`, `cloud_ddl_check`, `cloud_ddl_refresh`, `cloud_ddl_delete` | 7 |
 
-About 60 commands when complete. They are added per phase, never all at once.
+51 Cloud commands ship in 0.1.18. The list above is representative, not exhaustive;
+regenerate it from `build.rs` COMMANDS (the `cloud_*` entries).
 
 ### 6.3 Database
 
@@ -398,7 +401,8 @@ cloud_episode_metadata(id PK, series_tmdb_id, season_number, episode_number,
                        UNIQUE(series_tmdb_id, season_number, episode_number))
 cloud_ddl_sources(...)
 cloud_download_jobs(...)
-cloud_settings(key PK, value, updated_at)
+cloud_kv(key PK, value)
+cloud_notifications(...)
 ```
 
 `cloud_media` mirrors SlasshyVault's `media` tree deliberately: the section is a replica, and the
@@ -418,10 +422,10 @@ New files under `src/views/cloud/` and `src/lib/cloud/`:
   `CloudDirectLinks.tsx`, `CloudDownloads.tsx`, `CloudSettings.tsx`.
 - `lib/cloud/store.tsx`: a `CloudProvider` with its own state, boot load and refresh actions,
   mounted only on Cloud routes. It does not touch `useApp()` state.
-- `lib/cloud/bridge.ts`: typed `invoke` wrappers and payload readers for `cloud_*` commands.
+- Typed `cloud_*` wrappers live in `lib/bridge.ts` (`api.cloud`); `lib/cloud/` holds the store, types and collections.
 - `lib/cloud/types.ts`: Cloud DTOs.
-- `lib/cloud/format.ts`, `smartCollections.ts`, `archivePlayback.ts`: pure helpers ported from
-  SlasshyVault.
+- `lib/cloud/collections.ts`: pure smart-collection helpers ported from SlasshyVault (formatting
+  helpers live in `lib/format.ts`).
 
 Routing: add `{ name: "cloud"; section?: string }` to the `Route` union, `ROUTE_NAMES`,
 `validRoute` and `sameRoute`, one lazy import in `App.tsx`, and a Cloud entry in the dock
@@ -484,6 +488,8 @@ Effort labels follow Duvy's roadmap: S under a day, M 1-3 days, L 1-2 weeks, XL 
 
 Total: multi-month, single developer. P0-P2 deliver the core "watch my Drive" experience; P3-P4
 complete the requested SlasshyVault feature set; P5 closes the remaining in-scope surface.
+As shipped: P0-P4 done. P5 partially done (smart collections and pins shipped; command
+palette, tray and autostart did not). P6 remains optional.
 
 ## 9. Risks
 
@@ -502,13 +508,15 @@ complete the requested SlasshyVault feature set; P5 closes the remaining in-scop
 
 ## 10. Open decisions
 
-Settled: OAuth client (public Desktop app id, embedded, no broker server), Cloud scope (no
-watchlist, reminders, calendar, history analytics, Watch Together, data import, command palette,
-tray or autostart), UI fidelity (Duvy-native styling), archives (ZIP first, then RAR/TAR/TGZ/7z).
+Settled: OAuth client (public Desktop app id, embedded; broker opt-in, off by default), Cloud
+scope (no watchlist, reminders, calendar, history analytics, Watch Together, data import,
+command palette, tray or autostart), UI fidelity (Duvy-native styling), archives (ZIP first,
+then RAR/TAR/TGZ/7z).
 
 Still open:
 
-1. **Drive scopes**: full `drive` (parity: sharing and deleting) or read-only. Recommend full with a read-only option.
+1. **Drive scopes**: settled as `drive` plus `userinfo.email` (for the account
+   address); the read-only variant did not ship.
 2. **Multiple Drive accounts**: one account for parity (recommended) or several.
 3. **Image cache**: keep remote artwork URLs (recommended) or replicate SlasshyVault's local cache.
 

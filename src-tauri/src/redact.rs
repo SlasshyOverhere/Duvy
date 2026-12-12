@@ -5,7 +5,8 @@ use url::Url;
 /// `https://user:pass@host/path?token=x` becomes `https://host`.
 pub fn origin(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
-    Some(format!("{}://{}", parsed.scheme(), parsed.host_str()?))
+    // host() displays IPv6 addresses bracketed, unlike host_str().
+    Some(format!("{}://{}", parsed.scheme(), parsed.host()?))
 }
 
 /// Same, for a value that is expected to be a URL.
@@ -31,10 +32,26 @@ pub fn text(input: &str) -> String {
 }
 
 fn find_url(text: &str) -> Option<usize> {
-    [text.find("http://"), text.find("https://")]
-        .into_iter()
-        .flatten()
-        .min()
+    // Any scheme, any case: walk back from the first "://" to the scheme.
+    let mut search = 0;
+    while let Some(rel) = text[search..].find("://") {
+        let marker = search + rel;
+        let bytes = text.as_bytes();
+        let mut start = marker;
+        while start > 0 {
+            let ch = bytes[start - 1] as char;
+            if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start < marker && (bytes[start] as char).is_ascii_alphabetic() {
+            return Some(start);
+        }
+        search = marker + 3;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -50,6 +67,19 @@ mod tests {
             "http://example.com"
         );
         assert_eq!(super::url("not a url"), "an unparsed URL");
+    }
+
+    #[test]
+    fn text_rewrites_any_scheme_and_brackets_ipv6() {
+        assert_eq!(
+            super::text("failed HTTPS://user:pass@Example.COM/token"),
+            "failed https://example.com"
+        );
+        assert_eq!(
+            super::text("dial ftp://user@files.example/x refused"),
+            "dial ftp://files.example refused"
+        );
+        assert_eq!(super::url("http://[::1]:8080/x"), "http://[::1]");
     }
 
     #[test]

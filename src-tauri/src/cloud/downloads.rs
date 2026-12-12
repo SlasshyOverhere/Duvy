@@ -9,7 +9,7 @@ use crate::AppState;
 use crate::db;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -203,9 +203,17 @@ pub(crate) fn cleanup_orphans(directory: &Path) -> Result<usize, String> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if (name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX))
-            && std::fs::remove_file(&path).is_ok()
-        {
+        if !(name.ends_with(PART_SUFFIX) || name.ends_with(DOWNLOAD_SUFFIX)) {
+            continue;
+        }
+        // Startup cleanup runs off the setup path now: a download started in
+        // the meantime owns fresh .part files, so only sweep hour-old ones.
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified.elapsed().map(|age| age.as_secs() < 3600).unwrap_or(false))
+            .unwrap_or(false);
+        if !fresh && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -390,24 +398,18 @@ impl ChunkSource for HttpRangeSource {
         let base = self.base;
         Box::pin(async move {
             let state = app.state::<AppState>();
-            let (start, end) = (base + start, base + end);
+            let (start, end) = (
+                base.checked_add(start)
+                    .ok_or("The download range overflows the source file.")?,
+                base.checked_add(end)
+                    .ok_or("The download range overflows the source file.")?,
+            );
             match source {
                 RangeSource::Url(url) => ddl::url_range_bytes(&state, &url, start, end).await,
+                // The access token may expire between chunks; range_bytes
+                // re-ensures it and bounds the read.
                 RangeSource::Drive(file_id) => {
-                    // The access token may expire between chunks.
-                    let _ = drive::ensure_access_token(&state).await?;
-                    let response =
-                        drive::get_range_response(&state, &file_id, start, end).await?;
-                    response
-                        .bytes()
-                        .await
-                        .map(|bytes| bytes.to_vec())
-                        .map_err(|error| {
-                            format!(
-                                "Google Drive sent an unreadable byte range: {}",
-                                crate::redact::text(&error.without_url().to_string())
-                            )
-                        })
+                    drive::range_bytes(&state, &file_id, start, end).await
                 }
             }
         })
@@ -420,8 +422,8 @@ impl ChunkSource for HttpRangeSource {
 
 #[derive(Clone, Debug)]
 enum JobKind {
-    /// Copy the ranged bytes as they are.
-    Copy,
+    /// Copy the ranged bytes as they are; a stored entry also verifies CRC.
+    Copy { crc32: Option<u32> },
     /// Fetch the compressed range, then inflate it.
     Inflate {
         method: u16,
@@ -546,7 +548,7 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
         };
         let extension = extension_of(&entry_path);
         let kind = match method {
-            archive::entry::METHOD_STORE => JobKind::Copy,
+            archive::entry::METHOD_STORE => JobKind::Copy { crc32: Some(crc32) },
             archive::entry::METHOD_DEFLATE => JobKind::Inflate {
                 method,
                 crc32,
@@ -558,7 +560,7 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
                         "Extracting this entry from a direct link is not supported yet.".into(),
                     );
                 }
-                let parsed = parse::parse_file_name(&entry_path).unwrap_or_else(|| {
+                let parsed = parse::parse_entry_path(&entry_path).unwrap_or_else(|| {
                     parse::ParsedMedia {
                         kind: parse::MediaKind::Movie,
                         title: entry_path.clone(),
@@ -597,7 +599,7 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
         };
         let output_size = match kind {
             JobKind::ExtractOnly(..) | JobKind::Inflate { .. } => uncompressed,
-            JobKind::Copy => compressed,
+            JobKind::Copy { .. } => compressed,
         };
         return Ok(JobPlan {
             source,
@@ -627,7 +629,7 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
         start: 0,
         total,
         output_size: total,
-        kind: JobKind::Copy,
+        kind: JobKind::Copy { crc32: None },
         title,
         extension: "mkv".into(),
     })
@@ -637,20 +639,97 @@ fn plan_for_media(conn: &Connection, media_id: i64) -> Result<JobPlan, String> {
 // Running a job
 // ---------------------------------------------------------------------------
 
-pub(crate) fn part_path(target: &Path) -> PathBuf {
+/// Job-unique temp path: two jobs for one target must never share a file.
+pub(crate) fn part_path(target: &Path, job_id: &str) -> PathBuf {
     let mut name = target.as_os_str().to_os_string();
-    name.push(PART_SUFFIX);
+    name.push(format!(".{job_id}{PART_SUFFIX}"));
     PathBuf::from(name)
+}
+
+/// Picks a target name that does not overwrite an existing file or a path
+/// another active job has already claimed.
+fn unique_target(directory: &Path, file_name: &str, reserved: &HashSet<PathBuf>) -> (PathBuf, String) {
+    let taken = |path: &Path| path.exists() || reserved.contains(path);
+    let candidate = directory.join(file_name);
+    if !taken(&candidate) {
+        return (candidate, file_name.to_string());
+    }
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (file_name.to_string(), String::new()),
+    };
+    for n in 1..1000 {
+        let name = format!("{stem}-{n}{extension}");
+        let path = directory.join(&name);
+        if !taken(&path) {
+            return (path, name);
+        }
+    }
+    // Exhaustion fallback stays unique instead of overwriting the original.
+    let stamp = db::now().max(0) as u64;
+    for n in 0..1000 {
+        let name = format!("{stem}-{stamp}-{n}{extension}");
+        let path = directory.join(&name);
+        if !taken(&path) {
+            return (path, name);
+        }
+    }
+    (candidate, file_name.to_string())
 }
 
 /// Move a complete `.part` into place, replacing any older file.
 pub(crate) fn finalize_part(part: &Path, target: &Path) -> Result<(), String> {
-    if target.exists() {
-        std::fs::remove_file(target)
-            .map_err(|error| format!("Could not replace the existing file: {error}"))?;
+    if !target.exists() {
+        return std::fs::rename(part, target)
+            .map_err(|error| format!("Could not move the download into place: {error}"));
     }
-    std::fs::rename(part, target)
-        .map_err(|error| format!("Could not move the download into place: {error}"))
+    // Never reuse (and delete) a name that already exists: that could be a
+    // file the user owns. Pick the first free backup slot.
+    let mut backup = {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(".duvy-old");
+        PathBuf::from(name)
+    };
+    let mut suffix = 1;
+    while backup.exists() {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(format!(".duvy-old-{suffix}"));
+        backup = PathBuf::from(name);
+        suffix += 1;
+    }
+    std::fs::rename(target, &backup)
+        .map_err(|error| format!("Could not replace the existing file: {error}"))?;
+    match std::fs::rename(part, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::rename(&backup, target);
+            Err(format!("Could not move the download into place: {error}"))
+        }
+    }
+}
+
+fn verify_crc(path: &Path, expected: u32) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("Could not read the downloaded file: {error}"))?;
+    let mut state = !0u32;
+    let mut buffer = [0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not read the downloaded file: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        state = archive::crc32_update(state, &buffer[..read]);
+    }
+    if archive::crc32_finish(state) != expected {
+        return Err("The downloaded file failed its CRC check and was discarded.".into());
+    }
+    Ok(())
 }
 
 fn emit(app: &AppHandle, job: &DownloadJob) {
@@ -694,7 +773,7 @@ async fn run_job(
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(io_message)?;
     }
-    let part = part_path(&target);
+    let part = part_path(&target, &job.id);
     let started = Instant::now();
     let mut last_emit = started - EVENT_STEP;
     {
@@ -704,7 +783,7 @@ async fn run_job(
     }
 
     match &plan.kind {
-        JobKind::Copy => {
+        JobKind::Copy { .. } => {
             let source = HttpRangeSource {
                 app: app.clone(),
                 source: plan.source.clone(),
@@ -777,7 +856,11 @@ async fn run_job(
                 .map_err(|error| format!("Could not read the downloaded range: {error}"))?;
             let output = std::fs::File::create(&part)
                 .map_err(|error| format!("Could not open the download file: {error}"))?;
-            let mut writer = std::io::BufWriter::new(output);
+            let flag = Arc::clone(cancel);
+            let mut writer =
+                archive::CancelWriter::new(std::io::BufWriter::new(output), move || {
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                });
             archive::extract_entry(
                 std::io::BufReader::new(input),
                 &mut writer,
@@ -802,6 +885,7 @@ async fn run_job(
                 &extract.entry,
                 None,
                 &mut writer,
+                &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
             )
             .await?;
             writer
@@ -810,6 +894,9 @@ async fn run_job(
         }
     }
 
+    if let JobKind::Copy { crc32: Some(expected) } = &plan.kind {
+        verify_crc(&part, *expected)?;
+    }
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&part);
         return Err("The download was cancelled.".into());
@@ -821,9 +908,6 @@ async fn run_job(
             let _ = std::fs::remove_file(&part);
             return Ok(());
         }
-    }
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
     }
     finalize_part(&part, &target)?;
 
@@ -853,6 +937,12 @@ fn spawn_job(app: AppHandle, job: DownloadJob, plan: JobPlan, cancel: Arc<Atomic
         match result {
             Ok(()) => {}
             Err(error) => {
+                // A failed or cancelled job leaves no temp files behind:
+                // neither the part file nor the inflate download file.
+                let target = PathBuf::from(&job.target_path);
+                let part = part_path(&target, &job.id);
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(part.with_extension("download"));
                 let status = if cancel.load(Ordering::Relaxed) {
                     STATUS_CANCELLED
                 } else {
@@ -902,12 +992,18 @@ pub async fn cloud_download_start(
         if drive::load_token(&state)?.is_none() {
             return Err(drive::NOT_CONNECTED.into());
         }
-        if plan.total == 0 {
+        // Only a plain file needs the size repair: a zero-size archive
+        // entry legitimately totals zero and must not grow to the archive's.
+        let plain_file = matches!(plan.kind, JobKind::Copy { crc32: None });
+        if plan.total == 0 && plain_file {
             let meta = drive::file_meta(&state, file_id).await?;
             if let Some(size) = meta.size {
                 plan.total = size;
                 plan.output_size = size;
             }
+        }
+        if plan.total == 0 && plain_file {
+            return Err("Drive did not report a size for that file.".into());
         }
     }
 
@@ -922,7 +1018,21 @@ pub async fn cloud_download_start(
     std::fs::create_dir_all(&directory).map_err(io_message)?;
 
     let file_name = safe_file_name(&plan.title, &plan.extension);
-    let target = directory.join(&file_name);
+    let reserved: HashSet<PathBuf> = {
+        let conn = state.db.conn();
+        let mut claimed = HashSet::new();
+        for other in list_jobs(&conn)? {
+            if matches!(other.status.as_str(), STATUS_QUEUED | STATUS_DOWNLOADING) {
+                if other.media_id == Some(media_id) {
+                    return Err("That file is already downloading.".into());
+                }
+                claimed.insert(PathBuf::from(&other.target_path));
+            }
+        }
+        claimed
+    };
+    // Never overwrite a file the user already has: suffix instead.
+    let (target, file_name) = unique_target(&directory, &file_name, &reserved);
     let now = db::now();
     let job = DownloadJob {
         id: ddl::new_id(),

@@ -83,7 +83,9 @@ export function WatchedView() {
       .list()
       .then((rows) => {
         if (!alive) return;
-        setItems(rows);
+        // Rows with no usable timestamp would vanish from the calendar while
+        // still counting in the header total.
+        setItems(rows.filter((row) => Number.isFinite(row.watchedAt) && row.watchedAt > 0));
       })
       .catch((failure) => {
         if (alive) setError(errorMessage(failure, "Watched history could not be read."));
@@ -186,9 +188,9 @@ export function WatchedView() {
             <button type="button" onClick={() => navigate({ name: "library" })}>
               Library
             </button>
-            <button type="button" className="is-active" aria-current="page">
+            <span className="is-active" aria-current="page">
               Watched
-            </button>
+            </span>
           </nav>
           <h1>Finished, not forgotten</h1>
           <p className="page-sub" aria-live="polite">
@@ -289,7 +291,10 @@ export function WatchedView() {
                     >
                       {day ? (
                         <>
-                          <span className="calendar-day-num">{day}</span>
+                          <span className="calendar-day-num">
+                            {day}
+                            {isToday ? <span className="sr-only"> (today)</span> : null}
+                          </span>
                           {shown.map((item) => {
                             const title = titleOf(item);
                             const code = episodeCode(item);

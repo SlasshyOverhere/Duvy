@@ -17,6 +17,11 @@ permissions:
   contents: write
   pull-requests: read
 
+# One release at a time per version: overlapping dispatches race the same tag.
+concurrency:
+  group: release-${{ inputs.version || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: windows-latest
@@ -27,11 +32,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           # A dispatch builds the default branch, never whatever ref was picked.
           ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.ref }}
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
 
       # Must match ci.yml: the cache key carries the rustc commit.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
@@ -45,7 +53,10 @@ jobs:
         run: |
           rustup toolchain list --quiet | ForEach-Object {
             $name = ($_ -split ' ')[0]
-            if ($name -and $name -notlike '1.100.0*') { rustup toolchain uninstall $name }
+            if ($name -and $name -notlike '1.100.0*') {
+              rustup toolchain uninstall $name
+              if ($LASTEXITCODE -ne 0) { throw "rustup uninstall failed for $name" }
+            }
           }
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -88,9 +99,13 @@ jobs:
           (Get-Content src-tauri/Cargo.toml -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$version`"" |
             Set-Content src-tauri/Cargo.toml -NoNewline
 
+          # The lockfile entry follows Cargo.toml, or --locked builds disagree.
+          cargo update -w --manifest-path src-tauri/Cargo.toml
+
           $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $cargo = Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"$' | Select-Object -First 1
-          if ($conf.version -ne $version -or $cargo.Matches[0].Groups[1].Value -ne $version) {
+          if ($conf.version -ne $version -or $pkg.version -ne $version -or $cargo.Matches[0].Groups[1].Value -ne $version) {
             throw "version did not land in every manifest"
           }
           "version=$version" >> $env:GITHUB_OUTPUT
@@ -118,12 +133,6 @@ jobs:
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # A DSN is a public write-only ingest URL, not a secret. Set it as a
-          # repository variable; empty means the build ships with reporting off.
-          VITE_SENTRY_DSN: ${{ vars.VITE_SENTRY_DSN }}
-          # A project key is a public write-only ingest key, not a secret.
-          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
-          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
@@ -132,7 +141,7 @@ jobs:
           releaseName: Duvy v${{ steps.version.outputs.version }}
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           # The body above is the whole story; generated notes would append a
           # second "What's Changed" and a second changelog link.
           generateReleaseNotes: false

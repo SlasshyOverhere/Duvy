@@ -120,41 +120,52 @@ fn similarity(a: &str, b: &str) -> f64 {
     let common = left.intersection(&right).count() as f64;
     let union = left.union(&right).count() as f64;
     let jaccard = if union > 0.0 { common / union } else { 0.0 };
-    // A title that extends another ("Dune" vs "Dune: Part Two") is still a
-    // better candidate than an unrelated one.
-    if b.starts_with(&a) || a.starts_with(&b) {
+    // A title that extends another at a token boundary ("Dune" vs
+    // "Dune: Part Two") is still a better candidate than an unrelated one.
+    // A bare character prefix ("Go" vs "Godzilla") is not.
+    if b.starts_with(&format!("{a} ")) || a.starts_with(&format!("{b} ")) {
         jaccard.max(0.8)
     } else {
         jaccard
     }
 }
 
-/// The best candidate above the reasonable-match gate, with a year bonus.
-fn pick_best<'a>(
+/// Every candidate above the reasonable-match gate, best first, with a
+/// year bonus. A candidate whose year is nowhere near the wanted one must
+/// match the title exactly to be considered at all.
+fn ranked<'a>(
     items: &[&'a MetaPreview],
     title: &str,
     year: Option<i64>,
-) -> Option<&'a MetaPreview> {
-    let mut best: Option<(f64, &MetaPreview)> = None;
+) -> Vec<&'a MetaPreview> {
+    let mut scored: Vec<(f64, &MetaPreview)> = Vec::new();
     for item in items {
         if item.name.trim().is_empty() {
             continue;
         }
-        let mut score = similarity(title, &item.name) * 10.0;
+        let sim = similarity(title, &item.name);
         let item_year = item.release_info.as_deref().and_then(first_year);
+        if let (Some(want), Some(got)) = (year, item_year)
+            && (want - got).abs() > 1
+            && sim < 1.0
+        {
+            continue;
+        }
+        let mut score = sim * 10.0;
         match (year, item_year) {
             (Some(want), Some(got)) if want == got => score += 3.0,
             (Some(want), Some(got)) if (want - got).abs() == 1 => score += 1.0,
             (Some(_), Some(_)) => score -= 2.0,
             _ => {}
         }
-        if best.as_ref().is_none_or(|(top, _)| score > *top) {
-            best = Some((score, item));
+        if score >= 5.5 {
+            scored.push((score, item));
         }
     }
-    best.filter(|(score, _)| *score >= 5.5)
-        .map(|(_, item)| item)
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().map(|(_, item)| item).collect()
 }
+
 
 /// Best match for a parsed title. `series` picks the TV half. TMDB answers
 /// first (Jellyfin's order): a Cinemeta hit for the other media type (the
@@ -175,11 +186,15 @@ pub(crate) async fn match_title(
     let tmdb_items = crate::tmdb::search_tmdb(client, key, query)
         .await
         .unwrap_or_default();
-    if let Some(metadata) = resolve_best(&tmdb_items, client, key, query, year, series).await {
+    // A TMDB preview alone must not block the Cinemeta fallback: only a
+    // resolved detail record counts as a TMDB match.
+    if let Some(metadata) =
+        resolve_best(&tmdb_items, client, key, query, year, series, false).await
+    {
         return Some(metadata);
     }
     let items = crate::tmdb::search(client, key, query).await.ok()?;
-    resolve_best(&items, client, key, query, year, series).await
+    resolve_best(&items, client, key, query, year, series, true).await
 }
 
 async fn resolve_best(
@@ -189,6 +204,7 @@ async fn resolve_best(
     query: &str,
     year: Option<i64>,
     series: bool,
+    allow_preview: bool,
 ) -> Option<MediaMetadata> {
     let candidates: Vec<&MetaPreview> = items
         .iter()
@@ -200,32 +216,47 @@ async fn resolve_best(
             }
         })
         .collect();
-    let best = pick_best(&candidates, query, year)?;
-
-    if let Some(rest) = best.id.strip_prefix("tmdb:")
-        && let Some((kind, id)) = rest.split_once(':')
-        && let Ok(details) = crate::tmdb::details(client, key, kind, id).await
-    {
-        return Some(from_details(&details));
-    }
-    if best.id.starts_with("tt") {
-        let kind = if series { "series" } else { "movie" };
-        if let Some(details) = crate::meta::details(client, &best.id, kind).await {
-            let mut metadata = from_details(&details);
-            // Cinemeta has no TMDB id; the find endpoint is one keyed hop away.
-            if metadata.tmdb_id.is_none()
-                && crate::tmdb::available(key)
-                && let Ok(Some((_, id))) = crate::tmdb::find_by_imdb(client, key, &best.id).await
-            {
-                metadata.tmdb_id = id.parse().ok();
+    // Try candidates in rank order: a failed detail fetch moves to the next
+    // candidate instead of settling for a preview (or nothing).
+    let mut preview_fallback: Option<MediaMetadata> = None;
+    for best in ranked(&candidates, query, year) {
+        if preview_fallback.is_none() {
+            preview_fallback = Some(from_preview(best));
+        }
+        if let Some(rest) = best.id.strip_prefix("tmdb:")
+            && let Some((kind, id)) = rest.split_once(':')
+            && let Ok(details) = crate::tmdb::details(client, key, kind, id).await
+        {
+            return Some(from_details(&details));
+        }
+        if best.id.starts_with("tt") {
+            let kind = if series { "series" } else { "movie" };
+            if let Some(details) = crate::meta::details(client, &best.id, kind).await {
+                let mut metadata = from_details(&details);
+                // Cinemeta has no TMDB id; the find endpoint is one keyed hop away.
+                if metadata.tmdb_id.is_none()
+                    && crate::tmdb::available(key)
+                    && let Ok(Some((_, id))) =
+                        crate::tmdb::find_by_imdb(client, key, &best.id).await
+                {
+                    metadata.tmdb_id = id.parse().ok();
+                }
+                return Some(metadata);
             }
-            return Some(metadata);
         }
     }
-    Some(from_preview(best))
+    if allow_preview {
+        preview_fallback
+    } else {
+        None
+    }
 }
 
-fn episode_from_videos(videos: &[Video], season: i64, episode: i64) -> Option<MediaMetadata> {
+pub(crate) fn episode_from_videos(
+    videos: &[Video],
+    season: i64,
+    episode: i64,
+) -> Option<MediaMetadata> {
     let video = videos.iter().find(|video| {
         video.season == Some(season) && video.episode.or(video.number) == Some(episode)
     })?;
@@ -237,6 +268,14 @@ fn episode_from_videos(videos: &[Video], season: i64, episode: i64) -> Option<Me
         rating: video.rating.as_deref().and_then(|rating| rating.parse().ok()),
         ..MediaMetadata::default()
     })
+}
+
+/// Every video row Cinemeta knows for a show, fetched once for a whole
+/// season of episode lookups.
+pub(crate) async fn show_videos(client: &reqwest::Client, imdb: &str) -> Option<Vec<Video>> {
+    crate::meta::details(client, imdb, "series")
+        .await
+        .map(|details| details.videos)
 }
 
 /// Episode title, still, overview, air date and rating for one episode.
@@ -328,12 +367,12 @@ mod tests {
             preview("The Matrix", Some("1999"), "movie"),
         ];
         let refs: Vec<&MetaPreview> = items.iter().collect();
-        let best = pick_best(&refs, "The Matrix", Some(1999)).unwrap();
+        let best = ranked(&refs, "The Matrix", Some(1999)).into_iter().next().unwrap();
         assert_eq!(best.name, "The Matrix");
 
         let unrelated = [preview("Cooking Show", Some("2020"), "movie")];
         let refs: Vec<&MetaPreview> = unrelated.iter().collect();
-        assert!(pick_best(&refs, "The Matrix", Some(1999)).is_none());
+        assert!(ranked(&refs, "The Matrix", Some(1999)).is_empty());
     }
 
     #[test]
