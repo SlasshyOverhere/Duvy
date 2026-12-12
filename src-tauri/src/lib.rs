@@ -626,12 +626,31 @@ pub fn http_client() -> reqwest::Client {
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent("Duvy/0.1 (+https://github.com/SlasshyOverhere/Duvy)")
         .timeout(Duration::from_secs(18))
         .connect_timeout(Duration::from_secs(8))
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(16);
+    // Android: bundled WebPKI roots instead of the platform verifier, whose
+    // JNI/Kotlin init path proved device- and build-fragile (release R8,
+    // per-device behaviour) while every HTTPS host failed at once.
+    #[cfg(target_os = "android")]
+    let builder = builder.use_preconfigured_tls(android_tls_config());
+    builder
+}
+
+/// TLS config over bundled WebPKI roots for Android clients that must not
+/// depend on the platform verifier's JNI initialization.
+#[cfg(target_os = "android")]
+pub(crate) fn android_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|anchor| anchor.to_owned()));
+    rustls::ClientConfig::builder()
+        .with_root_certificates(std::sync::Arc::new(roots))
+        .with_no_client_auth()
 }
 
 /// Addon traffic: the shared tuning plus a resolver that refuses names pointing
