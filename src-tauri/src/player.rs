@@ -801,6 +801,7 @@ impl Player {
             {
                 let _ = init.set_option("gpu-context", "android");
                 let _ = init.set_option("opengl-es", "yes");
+                let _ = init.set_option("ao", "audiotrack,opensles");
                 // gpu first; mediacodec_embed renders straight to the Surface
                 // where GL context creation is unavailable (some emulators).
                 init.set_option("vo", "gpu,mediacodec_embed")?;

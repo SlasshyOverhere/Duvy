@@ -1,7 +1,8 @@
 import { Component, Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { TopBar } from "./components/Shell";
 import { ResizeEdges, WindowControls } from "./components/TitleBar";
-import { isBrowserPreview } from "./lib/bridge";
+import { isAndroid, isBrowserPreview } from "./lib/bridge";
+import { MobileTabBar, MobileTopBar } from "./mobile/MobileChrome";
 import { StoreProvider, useApp } from "./lib/store";
 import { CloudProvider } from "./lib/cloud/store";
 import { ConfirmHost } from "./components/Confirm";
@@ -140,6 +141,12 @@ function Screen() {
     else delete document.documentElement.dataset.video;
   }, [route.name]);
 
+  // Marks the document so the Android layer (src/mobile) can scope its styles
+  // without touching the desktop stylesheet.
+  useEffect(() => {
+    if (isAndroid()) document.documentElement.dataset.platform = "android";
+  }, []);
+
   if (booting) {
     return (
       <div className="boot">
@@ -190,6 +197,45 @@ function Screen() {
         : ""
   }`;
 
+  const routeView = (
+    <>
+      {route.name === "home" ? <HomeView /> : null}
+      {route.name === "search" ? <SearchView query={route.query} /> : null}
+      {route.name === "library" ? <LibraryView /> : null}
+      {route.name === "watched" ? <WatchedView /> : null}
+      {route.name === "settings" ? <SettingsView section={route.section} /> : null}
+      {route.name === "details" ? <DetailsView id={route.id} type={route.type} preview={route.preview} /> : null}
+      {route.name === "person" ? <PersonView id={route.id} /> : null}
+      {route.name === "cloud" ? (
+        <CloudProvider>
+          <CloudView
+            section={route.section}
+            onSection={(section) => navigate({ name: "cloud", section })}
+          />
+        </CloudProvider>
+      ) : null}
+    </>
+  );
+
+  // Android gets its own shell (src/mobile): slim top bar + bottom tabs.
+  // The routes and store are shared; the desktop shell below is untouched.
+  if (isAndroid()) {
+    return (
+      <div className="m-root">
+        <MobileTopBar />
+        <main className="m-view" key={viewKey}>
+          <ErrorBoundary key={viewKey}>
+            <Suspense fallback={<div className="view-loading" aria-hidden="true" />}>
+              {routeView}
+            </Suspense>
+          </ErrorBoundary>
+          <SiteFooter />
+        </main>
+        <MobileTabBar />
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       {isBrowserPreview() ? (
@@ -204,21 +250,7 @@ function Screen() {
           <main className="view" key={viewKey}>
             <ErrorBoundary key={viewKey}>
               <Suspense fallback={<div className="view-loading" aria-hidden="true" />}>
-                {route.name === "home" ? <HomeView /> : null}
-                {route.name === "search" ? <SearchView query={route.query} /> : null}
-                {route.name === "library" ? <LibraryView /> : null}
-                {route.name === "watched" ? <WatchedView /> : null}
-                {route.name === "settings" ? <SettingsView section={route.section} /> : null}
-                {route.name === "details" ? <DetailsView id={route.id} type={route.type} preview={route.preview} /> : null}
-                {route.name === "person" ? <PersonView id={route.id} /> : null}
-                {route.name === "cloud" ? (
-                  <CloudProvider>
-                    <CloudView
-                      section={route.section}
-                      onSection={(section) => navigate({ name: "cloud", section })}
-                    />
-                  </CloudProvider>
-                ) : null}
+                {routeView}
               </Suspense>
             </ErrorBoundary>
             <SiteFooter />

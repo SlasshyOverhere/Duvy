@@ -7,7 +7,7 @@ import type {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, isBrowserPreview, isTauri } from "../lib/bridge";
+import { api, isAndroid, isBrowserPreview, isTauri } from "../lib/bridge";
 import {
   noSourceError,
   pickSource,
@@ -2020,8 +2020,11 @@ export function PlayerView() {
   useEffect(() => {
     if (holdChrome || locked || !chrome) return;
     actAt.current = Date.now();
+    // Touch has no idle pointer movement: the desktop 500ms hide would make
+    // the chrome vanish before a finger can reach it. Android gets seconds.
+    const idleMs = isAndroid() ? 8000 : 500;
     const tick = window.setInterval(() => {
-      if (Date.now() - actAt.current < 500) return;
+      if (Date.now() - actAt.current < idleMs) return;
       if (dragging.current || overTrack.current) return;
       // :focus-visible is the keyboard signal; a mouse-clicked slider does not
       // match it, or it would hold the controls forever.
@@ -3333,6 +3336,34 @@ export function PlayerView() {
               >
                 <Icon name={paused ? "play" : "pause"} size={26} />
               </button>
+              {isAndroid() ? (
+                <>
+                  <button
+                    type="button"
+                    className="pv-cbtn"
+                    aria-label="Back 10 seconds"
+                    title="Back 10 seconds"
+                    onClick={() => {
+                      bump();
+                      seekRel(-10);
+                    }}
+                  >
+                    <Icon name="replay10" size={24} />
+                  </button>
+                  <button
+                    type="button"
+                    className="pv-cbtn"
+                    aria-label="Forward 10 seconds"
+                    title="Forward 10 seconds"
+                    onClick={() => {
+                      bump();
+                      seekRel(10);
+                    }}
+                  >
+                    <Icon name="forward" size={24} />
+                  </button>
+                </>
+              ) : null}
               <button
                 type="button"
                 className="pv-cbtn"
