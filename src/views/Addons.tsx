@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, openExternal } from "../lib/bridge";
 import { runScraper } from "../lib/scrapers/runtime";
 import type { ScraperInfo } from "../lib/scrapers/types";
 import { useApp } from "../lib/store";
 import type { AddonInfo } from "../lib/types";
 import { errorMessage } from "../lib/format";
+import { cachedFeed } from "../lib/feed";
 import {
   Badge,
   Button,
@@ -657,6 +658,12 @@ export function AddonsPanel() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [showAllAddons, addModalOpen, shareAddon, detailsAddon]);
 
+  // Catalog failures from the last feed (e.g. 401s), shown here instead of Home.
+  const feedErrors = useMemo(
+    () => [...new Set(cachedFeed()?.addonErrors ?? [])],
+    [addons],
+  );
+
   const typeOptions = [...new Set(addons.flatMap((addon) => addon.types))];
   const query = searchQuery.trim().toLowerCase();
   const filteredAddons = addons.filter(
@@ -970,7 +977,12 @@ export function AddonsPanel() {
 
   return (
     <>
-      
+      {feedErrors.length ? (
+        <div className="notice">
+          <Icon name="info" size={16} />
+          <span>{feedErrors.join(" · ")}</span>
+        </div>
+      ) : null}
 
       <div className="addon-toolbar">
         <div className="addon-toolbar-left">

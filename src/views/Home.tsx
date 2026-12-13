@@ -488,13 +488,6 @@ export function HomeView() {
           </div>
         ) : null}
 
-        {feed?.addonErrors?.length ? (
-          <div className="notice">
-            <Icon name="info" size={16} />
-            <span>{(feed.addonErrors ?? []).join(" · ")}</span>
-          </div>
-        ) : null}
-
         {catalogRows}
 
         {loading && feed ? (
