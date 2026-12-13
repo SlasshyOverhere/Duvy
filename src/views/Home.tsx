@@ -5,7 +5,7 @@ import { useApp } from "../lib/store";
 import type { HomeFeed, MetaPreview, ProgressItem } from "../lib/types";
 import { Hero, ContinueCard, PosterCard, Row } from "../components/media";
 import { Button, EmptyState, Icon, Spinner } from "../components/ui";
-import { progressPercent, seasonLabel, cssImage, errorMessage } from "../lib/format";
+import { progressPercent, seasonLabel, errorMessage } from "../lib/format";
 
 const FEED_TTL = 60_000;
 // The signature of the addon set the cached feed was built from.
@@ -418,13 +418,8 @@ export function HomeView() {
     [continuing, resumeEntry, metaById, navigate],
   );
 
-  const ambient = cssImage(hero?.background);
   return (
     <div className="home">
-      {ambient ? (
-        <div className="ambient" aria-hidden="true" style={{ backgroundImage: ambient }} />
-      ) : null}
-
       {loading && !feed ? <HomeSkeleton /> : null}
 
       {hero ? (
