@@ -757,6 +757,28 @@ button.pill:hover {
   height: 0;
 }
 
+/* Route changes focus this container for screen readers; it is not a
+   control, so the accent focus ring must never draw around the page. */
+.view:focus-visible {
+  outline: none;
+}
+
+/* New screens settle in instead of snapping on. */
+.view > * {
+  animation: view-in 0.24s var(--ease) both;
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .page {
   padding: calc(var(--nav-h) + 40px) var(--pad) 96px;
 }
@@ -6219,86 +6241,8 @@ input[type="range"]::-webkit-slider-thumb {
   margin-top: 42px;
 }
 
-/* One pill, frosted, exactly like the field the target opens on. */
-.search-page-form {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  width: 100%;
-  height: 48px;
-  padding: 0 20px;
-  border-radius: var(--pill);
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  -webkit-backdrop-filter: blur(24px);
-  backdrop-filter: blur(24px);
-  color: var(--faint);
-  transition: color 0.16s var(--ease), background-color 0.16s var(--ease);
-}
-
-.search-page-form:focus-within {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: 0 0 0 2px var(--accent);
-}
-
-.search-page-form input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: none;
-  outline: none;
-  color: var(--text);
-  font-size: 16px;
-}
-
-.search-page-form input::placeholder {
-  color: var(--faint);
-}
-
 .search-results {
   margin-top: 30px;
-}
-
-.search-clear {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: none;
-  border: 0;
-  border-radius: 50%;
-  background: var(--glass-fill-soft);
-  box-shadow: inset 0 0 0 1px var(--glass-edge-soft);
-  color: var(--muted);
-  cursor: pointer;
-  transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
-}
-
-.search-clear:hover {
-  color: var(--text);
-  background-color: var(--glass-fill-hover);
-}
-
-.search-clear:active {
-  background-color: var(--glass-fill-active);
-}
-
-/* The shortcut that already opens this page, shown where it lands. */
-.search-key {
-  flex: none;
-  min-width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  padding: 0 6px;
-  border-radius: 5px;
-  background: var(--glass-fill-soft);
-  box-shadow: inset 0 0 0 1px var(--glass-edge-soft);
-  color: var(--faint);
-  font-family: var(--sans);
-  font-size: 11px;
-  font-weight: 600;
 }
 
 /* ---------------------------------------------------------------------------
@@ -6581,7 +6525,6 @@ input[type="range"]::-webkit-slider-thumb {
 
 /* Icon-only controls gain a comfortable target without moving the layout. */
 .icon-btn,
-.search-clear,
 .toast button,
 .update-close,
 .drawer-refresh,
@@ -6590,7 +6533,6 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .icon-btn::after,
-.search-clear::after,
 .toast button::after,
 .library-remove::after,
 .update-close::after,
