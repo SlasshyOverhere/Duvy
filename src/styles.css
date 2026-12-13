@@ -5137,20 +5137,27 @@ input[type="range"]::-webkit-slider-thumb {
 .scraper-controls {
   flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
   gap: 10px;
 }
 
+/* The section selector lives in the main column, on its own line: in the
+   controls row it squeezed the name/meta column to one word per line. */
+.scraper-group-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .scraper-group-select {
-  max-width: 150px;
-  min-height: 34px;
+  width: 170px;
+  max-width: 170px;
 }
 
 .scraper-group-input {
-  width: 120px;
-  min-height: 34px;
+  width: 150px;
 }
 
 .scraper-test {

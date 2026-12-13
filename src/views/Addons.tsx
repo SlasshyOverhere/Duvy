@@ -390,6 +390,59 @@ export function LocalScrapersPanel() {
                             <p className="addon-desc">{scraper.description}</p>
                           ) : null}
                           {meta ? <p className="addon-count">{meta}</p> : null}
+                          <div className="scraper-group-line">
+                            <select
+                              className="scraper-group-select"
+                              aria-label={`Sources section for ${scraper.name}`}
+                              title="Where this scraper appears in the sources picker"
+                              value={groupValue}
+                              disabled={pendingKey !== null || scraper.kind === "cloudstream"}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                if (value === "__new__") {
+                                  setGroupEditingKey(key);
+                                  setGroupDrafts((current) => ({ ...current, [key]: "" }));
+                                } else if (value === "__all__") {
+                                  void setGroup(scraper, null);
+                                } else if (value === "__own__") {
+                                  void setGroup(scraper, "own");
+                                } else {
+                                  void setGroup(scraper, value);
+                                }
+                              }}
+                            >
+                              <option value="__all__">All in repository</option>
+                              <option value="__own__">Own section</option>
+                              {groupNames.map((group) => (
+                                <option key={group} value={group}>
+                                  {group}
+                                </option>
+                              ))}
+                              <option value="__new__">New group…</option>
+                            </select>
+                            {groupEditingKey === key ? (
+                              <>
+                                <input
+                                  className="scraper-group-input"
+                                  value={groupDrafts[key] ?? ""}
+                                  placeholder="Group name"
+                                  aria-label={`New group name for ${scraper.name}`}
+                                  autoFocus
+                                  onChange={(event) =>
+                                    setGroupDrafts((current) => ({
+                                      ...current,
+                                      [key]: event.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") saveGroupName();
+                                    if (event.key === "Escape") setGroupEditingKey(null);
+                                  }}
+                                />
+                                <Button onClick={saveGroupName}>Save</Button>
+                              </>
+                            ) : null}
+                          </div>
                           {test.open ? (
                             <div className="scraper-test">
                               <label>
@@ -495,57 +548,6 @@ export function LocalScrapersPanel() {
                           >
                             {test.open ? "Close" : "Test"}
                           </Button>
-                          <select
-                            className="scraper-group-select"
-                            aria-label={`Sources section for ${scraper.name}`}
-                            title="Where this scraper appears in the sources picker"
-                            value={groupValue}
-                            disabled={pendingKey !== null || scraper.kind === "cloudstream"}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              if (value === "__new__") {
-                                setGroupEditingKey(key);
-                                setGroupDrafts((current) => ({ ...current, [key]: "" }));
-                              } else if (value === "__all__") {
-                                void setGroup(scraper, null);
-                              } else if (value === "__own__") {
-                                void setGroup(scraper, "own");
-                              } else {
-                                void setGroup(scraper, value);
-                              }
-                            }}
-                          >
-                            <option value="__all__">All in repository</option>
-                            <option value="__own__">Own section</option>
-                            {groupNames.map((group) => (
-                              <option key={group} value={group}>
-                                {group}
-                              </option>
-                            ))}
-                            <option value="__new__">New group…</option>
-                          </select>
-                          {groupEditingKey === key ? (
-                            <>
-                              <input
-                                className="scraper-group-input"
-                                value={groupDrafts[key] ?? ""}
-                                placeholder="Group name"
-                                aria-label={`New group name for ${scraper.name}`}
-                                autoFocus
-                                onChange={(event) =>
-                                  setGroupDrafts((current) => ({
-                                    ...current,
-                                    [key]: event.target.value,
-                                  }))
-                                }
-                                onKeyDown={(event) => {
-                                  if (event.key === "Enter") saveGroupName();
-                                  if (event.key === "Escape") setGroupEditingKey(null);
-                                }}
-                              />
-                              <Button onClick={saveGroupName}>Save</Button>
-                            </>
-                          ) : null}
                         </div>
                       </li>
                     );
