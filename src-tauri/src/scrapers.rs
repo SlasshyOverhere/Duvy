@@ -822,6 +822,24 @@ pub struct ScraperHttpResponse {
     pub body_base64: String,
 }
 
+/// Headers for one bridged request: the scraper's own, sanitized, plus a
+/// default `Accept-Language` when it set none. Browsers and React Native's
+/// fetch always send one; reqwest never does, and at least one scraper API
+/// (Movy's seed endpoint) answers its absence with a flat 403 "forbidden"
+/// that reads exactly like a dead source.
+fn outbound_headers(
+    headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = crate::streams::sanitize_header_map(Some(headers)).unwrap_or_default();
+    if !out
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("accept-language"))
+    {
+        out.insert("Accept-Language".into(), "en-US,en;q=0.9".into());
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn scraper_http_fetch(
     request: ScraperHttpRequest,
@@ -869,14 +887,12 @@ pub async fn scraper_http_fetch(
     let mut builder = crate::addon_client()
         .request(method, &request.url)
         .timeout(std::time::Duration::from_secs(20));
-    if let Some(headers) = crate::streams::sanitize_header_map(Some(&request.headers)) {
-        for (key, value) in headers {
-            if let (Ok(name), Ok(text)) = (
-                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                reqwest::header::HeaderValue::from_str(&value),
-            ) {
-                builder = builder.header(name, text);
-            }
+    for (key, value) in outbound_headers(&request.headers) {
+        if let (Ok(name), Ok(text)) = (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            builder = builder.header(name, text);
         }
     }
     if let Some(bytes) = body_bytes {
@@ -1054,4 +1070,17 @@ mod tests {
         assert_eq!(entry.content_language, vec!["en"]);
         assert_eq!(entry.enabled, Some(true));
     }
+
+    #[test]
+    fn outbound_headers_add_language_only_when_missing() {
+        let bare = outbound_headers(&BTreeMap::new());
+        assert_eq!(bare.get("Accept-Language").map(String::as_str), Some("en-US,en;q=0.9"));
+
+        let mut own = BTreeMap::new();
+        own.insert("accept-language".into(), "hi-IN".into());
+        let kept = outbound_headers(&own);
+        assert_eq!(kept.get("accept-language").map(String::as_str), Some("hi-IN"));
+        assert!(!kept.contains_key("Accept-Language"));
+    }
 }
+
