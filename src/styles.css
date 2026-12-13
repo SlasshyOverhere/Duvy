@@ -799,17 +799,25 @@ button.pill:hover {
     inset 0 0 0 1px var(--glass-edge-soft);
 }
 
-.page-tabs button {
+/* The active tab is a span, the others buttons: both wear the same tab. */
+.page-tabs button,
+.page-tabs .is-active {
+  display: inline-flex;
+  align-items: center;
   padding: 9px 22px;
-  border: 0;
   border-radius: var(--pill);
-  background: none;
   font: inherit;
   font-size: 15px;
   font-weight: 600;
   letter-spacing: 0.01em;
-  color: var(--muted);
   white-space: nowrap;
+}
+
+.page-tabs button {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
   transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
 }
 
