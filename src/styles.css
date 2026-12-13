@@ -266,6 +266,7 @@ select {
    --------------------------------------------------------------------------- */
 
 .shell {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -444,7 +445,7 @@ select {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  padding: 24px 16px 0 48px;
+  padding: 24px 16px 0 calc(76px + 16px);
 }
 
 /* Scrolled rows fade out under the header instead of colliding with it. */
@@ -467,7 +468,8 @@ select {
 /* The detail page is a wide but bounded composition; the chrome rides the
    same edge as the content inside it. */
 .topbar-detail {
-  padding-inline: 48px 16px;
+  padding-left: calc(76px + 32px);
+  padding-right: 16px;
 }
 
 .topbar .icon-btn {
@@ -476,9 +478,12 @@ select {
 }
 
 /* Icon rail on the far left, Stremio-style. No panel of its own: transparent,
-   sitting over whatever is behind it (the hero artwork bleeds underneath). */
+   absolutely overlaid on the full-width content under it (hero included). */
 .rail {
-  position: relative;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
   z-index: 30;
   flex: 0 0 auto;
   width: 76px;
@@ -786,7 +791,7 @@ button.pill:hover {
 }
 
 .page {
-  padding: calc(var(--nav-h) + 40px) var(--pad) 96px;
+  padding: calc(var(--nav-h) + 40px) var(--pad) 96px calc(var(--pad) + 76px);
 }
 
 /* Library and Watched are two tabs of one page. */
@@ -1590,7 +1595,7 @@ button.pill:hover {
 .home-body {
   position: relative;
   z-index: 1;
-  padding: calc(var(--nav-h) + 24px) var(--pad) 0;
+  padding: calc(var(--nav-h) + 24px) var(--pad) 0 calc(var(--pad) + 76px);
 }
 
 /* With a hero above it the rows overlap the artwork's fade, Stremio-style. */
@@ -1608,8 +1613,8 @@ button.pill:hover {
   align-items: flex-end;
   justify-content: flex-start;
   height: clamp(38rem, min(62vh, 56vw), 56rem);
-  /* Artwork runs under the transparent rail; copy compensates in .hero-body. */
-  margin: 0 0 0 -76px;
+  /* Full window width: the overlay rail floats over the artwork. */
+  margin: 0;
   border-radius: 0;
   isolation: isolate;
 }
@@ -6065,7 +6070,7 @@ input[type="range"]::-webkit-slider-thumb {
   margin: 0;
   border-radius: 0;
   background: #0f0f0f;
-  padding: 96px var(--pad) 72px;
+  padding: 96px var(--pad) 72px calc(var(--pad) + 76px);
 }
 
 .sk-line,
@@ -6132,7 +6137,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .sk-row {
-  padding: 32px var(--pad) 0;
+  padding: 32px var(--pad) 0 calc(var(--pad) + 76px);
 }
 
 .sk-head {
