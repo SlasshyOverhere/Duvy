@@ -11,8 +11,25 @@ $archiveSha256 = "7C147CB7CEABA717414E782EF4398DE728F679DB6E86DAAA8AEB175670CB79
 # sourceforge.net and its *.dl mirror hosts, nothing else.
 $allowedHost = '(^|\.)sourceforge\.net$'
 
+# Get-FileHash comes from Microsoft.PowerShell.Utility, which is not always
+# loaded under `powershell -NoProfile` (the `bun run app` path). .NET hashing
+# needs no module and behaves the same in 5.1 and 7.
+function Get-Sha256([string]$path) {
+  $stream = [System.IO.File]::OpenRead($path)
+  try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '')
+    } finally {
+      $sha.Dispose()
+    }
+  } finally {
+    $stream.Dispose()
+  }
+}
+
 function Assert-Hash([string]$path, [string]$expected) {
-  $actual = (Get-FileHash $path -Algorithm SHA256).Hash
+  $actual = Get-Sha256 $path
   if ($actual -ne $expected) {
     throw "libmpv archive checksum mismatch: expected $expected, got $actual. Nothing was written. Verify the file by hand, then update `$archiveSha256 in scripts/fetch-libmpv.ps1."
   }
@@ -40,7 +57,7 @@ function Download-File([string]$url, [string]$out) {
 if ($SelfTest) {
   $probe = Join-Path $env:TEMP "duvy-hash-selftest"
   Set-Content $probe "selftest" -NoNewline
-  $good = (Get-FileHash $probe -Algorithm SHA256).Hash
+  $good = Get-Sha256 $probe
   Assert-Hash $probe $good
   $rejected = $false
   try { Assert-Hash $probe ("0" * 64) } catch { $rejected = $true }
