@@ -4946,6 +4946,22 @@ input[type="range"]::-webkit-slider-thumb {
   margin-top: 28px;
 }
 
+/* Own header row, sized like the addons toolbar row above the addon cards,
+   so stacked layout keeps the same rhythm. */
+.scrapers-head {
+  display: flex;
+  align-items: center;
+  height: 48px;
+  margin-bottom: 20px;
+}
+
+.scrapers-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
 .scraper-list {
   list-style: none;
   margin: 12px 0 0;
@@ -5495,9 +5511,42 @@ input[type="range"]::-webkit-slider-thumb {
   font-size: 0.9rem;
 }
 
+/* Split polish: tonal buttons instead of heavy outlines and accent slabs. */
+.addons-split .scrapers-section {
+  margin-top: 0;
+}
+
+.addons-split .scrapers-head {
+  height: 40px;
+  margin: 4px 0 20px;
+}
+
+.addons-split .addon-side-top .btn-ghost {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  opacity: 1;
+  color: rgba(255, 255, 255, 0.85);
+  font-weight: 600;
+}
+
+.addons-split .addon-side-top .btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
 .addons-split .addon-gear {
   width: 38px;
   height: 38px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.addons-split .addon-gear:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text);
+  opacity: 1;
 }
 
 .addons-split .addon-gear svg {

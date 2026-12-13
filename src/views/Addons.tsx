@@ -424,9 +424,11 @@ export function LocalScrapersPanel() {
 
   return (
     <div className="scrapers-section">
+      <div className="scrapers-head">
+        <h2>Scrapers</h2>
+      </div>
       <section className="install-card">
         <div className="install-copy">
-          <h2>Scrapers</h2>
           <p>
             Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
             addon server. CloudStream repo.json links work too: those Android plugins run on the
