@@ -38,6 +38,11 @@
     linear-gradient(to top, rgba(0, 0, 0, 0.86), rgba(0, 0, 0, 0) 280px);
 }
 
+/* The pointer leaves with the chrome. */
+.pv:not(.pv--awake) {
+  cursor: none;
+}
+
 /* ---- top strip ---------------------------------------------------------- */
 
 .pv:not(.pv--awake) .pv-timeline,
