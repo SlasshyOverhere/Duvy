@@ -771,6 +771,8 @@ export function AddonsPanel() {
               : null;
           const builtin = isBuiltin(addon);
           const fullIndex = addons.findIndex((entry) => entry.url === addon.url);
+          const showGear = Boolean(configureUrl) && !addon.configurationRequired;
+          const mainConfigure = Boolean(configureUrl) && addon.configurationRequired;
 
           return (
             <article
@@ -850,7 +852,7 @@ export function AddonsPanel() {
                 ) : (
                   <>
                     <div className="addon-side-top">
-                      {configureUrl ? (
+                      {showGear ? (
                         <button
                           type="button"
                           className="addon-gear"
@@ -858,27 +860,41 @@ export function AddonsPanel() {
                           title="Configure"
                           disabled={pendingAny}
                           onClick={() =>
-                            void openExternal(configureUrl).catch(() =>
+                            void openExternal(configureUrl!).catch(() =>
                               notify("Could not open the addon settings", "error"),
                             )
                           }
                         >
-                          <Icon name="settings" size={19} />
+                          <Icon name="settings" size={32} />
                         </button>
                       ) : null}
-                      <Button
-                        variant="ghost"
-                        disabled={pendingAny}
-                        onClick={() => {
-                          removeOpener.current =
-                            document.activeElement instanceof HTMLElement
-                              ? document.activeElement
-                              : null;
-                          setConfirmUrl(addon.url);
-                        }}
-                      >
-                        {pending ? "Removing…" : "Uninstall"}
-                      </Button>
+                      {mainConfigure ? (
+                        <Button
+                          variant="primary"
+                          disabled={pendingAny}
+                          onClick={() =>
+                            void openExternal(configureUrl!).catch(() =>
+                              notify("Could not open the addon settings", "error"),
+                            )
+                          }
+                        >
+                          Configure
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          disabled={pendingAny}
+                          onClick={() => {
+                            removeOpener.current =
+                              document.activeElement instanceof HTMLElement
+                                ? document.activeElement
+                                : null;
+                            setConfirmUrl(addon.url);
+                          }}
+                        >
+                          {pending ? "Removing…" : "Uninstall"}
+                        </Button>
+                      )}
                     </div>
                     <div className="addon-side-links">
                       <CardButton
@@ -907,7 +923,8 @@ export function AddonsPanel() {
                         disabled={pendingAny}
                         onClick={() => void copyAddonUrl(addon)}
                       >
-                        Share addon
+                        <Icon name="arrowUpRight" size={24} />
+                        <span>Share addon</span>
                       </button>
                     </div>
                   </>
