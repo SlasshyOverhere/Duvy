@@ -17,13 +17,20 @@ the runtime in `src/lib/scrapers/` and the Rust store in
 
 ## Quick start
 
-1. Write `manifest.json` listing your scrapers (below).
-2. Write one `.js` file per scraper exporting
-   `getStreams(tmdbId, mediaType, season, episode)`.
+1. Decide the shape (details in "The script contract" below):
+   - **One website/source** → one `.js` file exporting a plain `getStreams`.
+   - **Several websites/sources** → either one file per source, **or one
+     combined file** exporting a `scrapers` array with one provider per
+     source. Both end up listed independently in Duvy; use whichever is
+     easier to maintain. Never merge several sources into a single
+     `getStreams` that returns one blended list — each source should stay
+     its own entry so users can toggle and read them separately.
+2. Write `manifest.json` listing your scrapers (below) — or skip it entirely
+   and distribute/import the `.js` file(s) directly (next section).
 3. Serve the folder over HTTP (any static host, GitHub, or a LAN server).
 4. In Duvy: **Addons** (left rail) → **Scrapers** panel (right column) →
    paste the manifest URL → Install → switch the scraper on. (Or use
-   **Import file…** to register a single `.js` file privately — next section.)
+   **Import file…** to register `.js` file(s) privately — next section.)
 5. Test it with the scraper's **Test** bench before publishing.
 
 A runnable starting point lives in
@@ -51,15 +58,29 @@ are re-read on every use, which makes a local server the fastest dev loop.
 
 ### Private scrapers from a single file
 
-No repository? **Import file…** in the Scrapers panel accepts a single
-`.js`/`.mjs`/`.cjs` file (multiple files at once works too). The file is
-read on the device and stored in Duvy's local database under a private
-`local://` repository — it is never uploaded, never re-fetched, and appears
-in the picker like any other scraper, grouped under its file name.
-Re-importing a file with the same base name updates its script in place;
-removing it works exactly like removing a repository. The file still needs
-the contract below (a `getStreams` export, ≤ 2 MiB); the test bench is the
-fastest way to check one before relying on it.
+No repository? **Import file…** in the Scrapers panel accepts `.js`/`.mjs`/
+`.cjs` files (several at once works). The file is read on the device and
+stored in Duvy's local database under a private `local://` repository — it
+is never uploaded, never re-fetched, and appears in the picker like any
+other scraper, grouped under its file name. Removing it works exactly like
+removing a repository. The file still needs the contract below (a
+`getStreams` export, or a `scrapers` array of them, ≤ 2 MiB).
+
+How an import actually works — know this before debugging one:
+
+- Duvy first **probes** the file in the sandbox with the network disabled:
+  the file is loaded (top-level code runs!) and Duvy reads the providers it
+  declares. Keep top-level code side-effect free — no fetches, no timers
+  that matter, no throws.
+- A file exporting a `scrapers` array registers **one entry per provider**
+  (own toggle, own picker rows, own test bench). A plain `getStreams` file
+  registers one entry. If the probe itself fails (syntax error, a `require`
+  the runtime doesn't provide, a top-level throw), the file is still
+  imported as a single scraper and the real error will show in the test
+  bench — use the bench to see it.
+- Provider ids are slugified (lowercase, non-alphanumerics → `-`); two
+  providers slugifying to the same id get `-2`, `-3` suffixes. Re-importing
+  a file with the same base name updates its entries and script in place.
 
 ## The manifest
 
@@ -82,6 +103,7 @@ One `manifest.json` per repository:
 | `scrapers[].logo` | no | Logo URL shown in the UI. |
 | `scrapers[].contentLanguage` | no | Language codes, e.g. `["en"]`. Informational. |
 | `scrapers[].kind` | no | Omit for JavaScript scrapers. `"cloudstream"` entries exist for the parked CloudStream engine and are **not accepted** today. |
+| `scrapers[].providerId` | no | For combined files: which provider inside `filename` this entry runs (matches that provider's `id`). Omit for single-`getStreams` files. |
 
 ```json
 {
@@ -161,14 +183,26 @@ module.exports = {
 (ESM works too: `export const scrapers = [ { id, name, getStreams }, … ].`)
 
 - `id` and `name` are optional per entry; missing ids are derived from the
-  name, missing names from the id.
+  name (slugified), missing names from the id. Entries whose ids collide
+  after slugifying get `-2`, `-3` suffixes — always set explicit ids when
+  it matters which provider is which.
 - Importing a combined file through **Import file…** registers one entry
-  per provider. Through a manifest, give each entry of the same `filename`
-  a `providerId` naming its provider inside the file — entries without one
+  per provider, all under one private repository named after the file.
+  Through a manifest, give each entry of the same `filename` a
+  `providerId` naming its provider inside the file — entries without one
   use the file's single `getStreams`.
 - At runtime Duvy selects the provider by `providerId` and calls only its
   `getStreams`. A `scrapers` array with a single entry behaves like the
   plain form.
+- Imported combined entries all default to `supportedTypes: ["movie", "tv"]`
+  — a file carries no per-provider type info, so a movie-only provider
+  inside a combined file should return `[]` itself when
+  `mediaType === "tv"` (and vice versa). Manifest entries can declare
+  `supportedTypes` per provider instead.
+- Each provider is an independent scraper: it gets its own toggle, its own
+  test bench, and its own rows labelled with its `name`. Do not merge
+  several websites into one provider that returns one blended list — users
+  lose the ability to disable a broken source separately.
 
 ### Arguments
 
@@ -331,6 +365,49 @@ Authoring rules of thumb:
   beat ten; parallelise independent fetches with `Promise.all`.
 - Log sparingly with `console.log` — it is your only debug channel in the
   test bench.
+
+## Troubleshooting: errors you will actually see
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Module "x" is not available in Duvy's scraper runtime` | `require`/`import` of anything besides `cheerio`, `cheerio-without-node-native`, `crypto-js` | Bundle the dependency into your file (esbuild output works), or rewrite that part to `fetch` + cheerio. Relative imports (`./helper.js`) fail the same way — one self-contained file per scraper. |
+| `This script does not export getStreams(…)` | No reachable `getStreams`: wrong export shape, or a `scrapers` array whose entry has no `getStreams` function | Use one of the export forms in "The one export"; in a combined file every entry needs its own `getStreams` function. |
+| Import succeeds but nothing ever returns streams | Probe fell back to a single import, or the provider throws/returns `[]` at runtime | Open the test bench — it shows the exact error and your `console.log` output. |
+| `This scraper timed out after 30s` | Sequential slow fetches, a retry loop, or waiting on something that never resolves | Parallelise independent fetches (`Promise.all`), drop retries, keep the whole run well under 30 s. |
+| Empty results for every title | Wrong id space: the script needs a **TMDB** id but is searching by IMDb id (or vice versa); or `mediaType` compared against `"series"` | Use the `tmdbId` argument as given; compare `mediaType` against `"movie"`/`"tv"` only. |
+| Episodes return nothing, movies work | Season/episode arguments ignored or built into the URL wrongly | TV path must use both `seasonNum` and `episodeNum` (defaulting each to 1 when null). Test with the bench in TV mode. |
+| Works in the browser, fails in Duvy (or reverse) | Page-context assumptions: DOM, `localStorage`, cookies from the page, `FormData`, binary fetch bodies | Use only the runtime surface above; send string bodies; keep everything in the returned rows/`headers`. |
+| Garbled text/binary from a fetch | Response bodies are lossy UTF-8 text through the bridge | Scrape text/JSON only; don't fetch binary payloads (images, archives) through scraper `fetch`. |
+| Streams appear but won't play | Missing playback `headers` the CDN requires (Referer/User-Agent/Origin), or a header value containing a comma (dropped by mpv) | Put the working browser headers on every row; keep values comma-free. |
+| `That file does not look like a scraper` at import | No `getStreams` anywhere in the file text | Export it (see contract) — minified/bundled files are fine as long as the string exists. |
+| `That scraper file is too large (2 MiB max)` | File over the cap | Trim dead code, minify, or host it as a repository script instead. |
+| SyntaxError at load | Top-level `await`, TypeScript syntax, or a stray `import` of a relative path | Ship plain ES2020-ish JavaScript; wrap async work in `getStreams`. |
+| Two providers merged into one entry after import | Same slug after normalization (`Site A` vs `site-a`) | Give explicit distinct `id`s in the `scrapers` array. |
+| A movie-only provider gets asked about TV | Imported combined entries default to both types | Return `[]` yourself for the other `mediaType`, or use a manifest with per-entry `supportedTypes`. |
+
+## Authoring checklist (humans and AI agents)
+
+Before calling a scraper done, verify each item against this guide:
+
+- [ ] One source per provider entry; websites are separate providers, never
+      blended into one returned list when they should list independently.
+- [ ] Single-source file exports `getStreams` (any documented form);
+      multi-source file exports `scrapers: [{ id, name, getStreams }, …]`
+      with explicit unique ids.
+- [ ] `getStreams(tmdbId, mediaType, seasonNum, episodeNum)` signature exact;
+      `mediaType` compared to `"movie"`/`"tv"` only.
+- [ ] Returns `[]` (not a throw) for not-found/blocked/changed-markup cases;
+      throws only for genuine failures the user should see in the bench.
+- [ ] Only `fetch`, `cheerio(-without-node-native)`, `crypto-js`, timers and
+      standard worker globals are used; no DOM, storage, Node builtins,
+      relative imports, `FormData`, or top-level network/timer side effects.
+- [ ] Every row has a `url` (direct http(s) or magnet), deduped, with
+      `name`/`quality` filled and playback `headers` where the CDN needs them.
+- [ ] Runs comfortably inside 30 s; fetches are parallel where independent.
+- [ ] Tested in the bench for a movie **and** (if TV) an episode; console
+      output explains what the script tried when results are empty.
+- [ ] If editing `examples/local-scraper/`, `bun scripts/scrapers.check.ts`
+      still passes.
 
 ## Testing
 
