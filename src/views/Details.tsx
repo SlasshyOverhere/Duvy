@@ -561,6 +561,13 @@ export function DetailsView({
           season: drawer.video?.season ?? null,
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
+          // Title/year let Drive copies match even when this metadata
+          // carries no TMDB/IMDb id (an anime addon's `kitsu:` id).
+          title: details.name,
+          year:
+            details.year && /^\d{4}/.test(details.year)
+              ? Number(details.year.slice(0, 4))
+              : null,
         }
       : null;
 

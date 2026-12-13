@@ -76,6 +76,8 @@ pub(crate) fn drive_sources_for(
     imdb_id: Option<&str>,
     season: Option<i64>,
     episode: Option<i64>,
+    title: Option<&str>,
+    year: Option<i64>,
 ) -> Result<Vec<CloudDriveSource>, String> {
     let (imdb, tmdb) = meta_id_keys(meta_id, imdb_id);
     let episode_query = season.is_some() && episode.is_some();
@@ -119,7 +121,87 @@ pub(crate) fn drive_sources_for(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    Ok(rows)
+    if !rows.is_empty() {
+        return Ok(rows);
+    }
+    // No id match: the title being opened may carry neither a TMDB nor an
+    // IMDb id (an anime addon's `kitsu:` id), or the Cloud row may have
+    // been indexed before enrichment could name it. Fall back to the
+    // show/movie title the caller is looking at, still pinned to the same
+    // season/episode and, when both sides know it, the same year.
+    let wanted = title.map(parse::normalize_title).filter(|t| !t.is_empty());
+    let Some(wanted) = wanted else {
+        return Ok(rows);
+    };
+    let year_ok = |got: Option<i64>| match (year, got) {
+        (Some(want), Some(got)) => want == got,
+        _ => true,
+    };
+    if episode_query {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, COALESCE(NULLIF(m.episode_title, ''), m.title),
+                        m.file_size_bytes, p.title, p.year
+                 FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
+                 WHERE m.media_type = 'tvepisode'
+                   AND m.season_number = ?1 AND m.episode_number = ?2
+                 ORDER BY m.id",
+            )
+            .map_err(|error| error.to_string())?;
+        let found = stmt
+            .query_map(params![season, episode], |row| {
+                Ok((
+                    CloudDriveSource {
+                        cloud_id: row.get(0)?,
+                        label: row.get(1)?,
+                        size_bytes: row.get(2)?,
+                    },
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        return Ok(found
+            .into_iter()
+            .filter(|(_, parent, parent_year)| {
+                parent.as_deref().is_some_and(|parent| {
+                    parse::normalize_title(parent) == wanted && year_ok(*parent_year)
+                })
+            })
+            .map(|(source, _, _)| source)
+            .collect());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.title, m.file_size_bytes, m.year
+             FROM cloud_media m
+             WHERE m.media_type = 'movie'
+             ORDER BY m.id",
+        )
+        .map_err(|error| error.to_string())?;
+    let found = stmt
+        .query_map([], |row| {
+            Ok((
+                CloudDriveSource {
+                    cloud_id: row.get(0)?,
+                    label: row.get(1)?,
+                    size_bytes: row.get(2)?,
+                },
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(found
+        .into_iter()
+        .filter(|(source, got_year)| {
+            parse::normalize_title(&source.label) == wanted && year_ok(*got_year)
+        })
+        .map(|(source, _)| source)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -615,17 +697,28 @@ pub async fn cloud_stream_url(
 }
 
 /// Drive copies of a title for the main Duvy source picker, matched by the
-/// TMDB/IMDb ids the metadata carries.
+/// TMDB/IMDb ids the metadata carries, with the title/year as a fallback
+/// for metadata whose ids neither side shares (e.g. an addon's `kitsu:` id).
 #[tauri::command]
 pub async fn cloud_streams_for(
     meta_id: String,
     imdb_id: Option<String>,
     season: Option<i64>,
     episode: Option<i64>,
+    title: Option<String>,
+    year: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<CloudDriveSource>, String> {
     let conn = state.db.conn();
-    drive_sources_for(&conn, &meta_id, imdb_id.as_deref(), season, episode)
+    drive_sources_for(
+        &conn,
+        &meta_id,
+        imdb_id.as_deref(),
+        season,
+        episode,
+        title.as_deref(),
+        year,
+    )
 }
 
 #[tauri::command]
@@ -766,23 +859,108 @@ mod tests {
         )
         .unwrap();
 
-        let by_imdb = drive_sources_for(&conn, "tt0479043", None, None, None).unwrap();
+        let by_imdb =
+            drive_sources_for(&conn, "tt0479043", None, None, None, None, None).unwrap();
         assert_eq!(by_imdb.len(), 1);
         assert_eq!(by_imdb[0].cloud_id, movie);
 
-        let by_tmdb = drive_sources_for(&conn, "tmdb:movie:1579", None, None, None).unwrap();
+        let by_tmdb =
+            drive_sources_for(&conn, "tmdb:movie:1579", None, None, None, None, None).unwrap();
         assert_eq!(by_tmdb.len(), 1);
         assert_eq!(by_tmdb[0].label, "Apocalypto");
 
-        let episode = drive_sources_for(&conn, "tt29929539", None, Some(1), Some(1)).unwrap();
+        let episode =
+            drive_sources_for(&conn, "tt29929539", None, Some(1), Some(1), None, None).unwrap();
         assert_eq!(episode.len(), 1);
         assert_eq!(episode[0].label, "Money Game");
 
         let wrong_episode =
-            drive_sources_for(&conn, "tt29929539", None, Some(1), Some(2)).unwrap();
+            drive_sources_for(&conn, "tt29929539", None, Some(1), Some(2), None, None).unwrap();
         assert!(wrong_episode.is_empty());
-        let unknown = drive_sources_for(&conn, "tt0000001", None, None, None).unwrap();
+        let unknown =
+            drive_sources_for(&conn, "tt0000001", None, None, None, None, None).unwrap();
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn drive_sources_fall_back_to_title_when_no_id_is_shared() {
+        // An anime opened through an addon's `kitsu:` id carries no TMDB or
+        // IMDb id, and a show indexed before enrichment carries none either.
+        // The title the caller is looking at still names the Drive copy.
+        let temp = TempDb::new();
+        let conn = temp.open();
+        let show = library::upsert_media(
+            &conn,
+            &library::MediaRow {
+                media_type: "tvshow".into(),
+                title: "Takopi's Original Sin".into(),
+                year: Some(2025),
+                cloud_file_id: Some("file-takopi-show".into()),
+                ..library::MediaRow::default()
+            },
+        )
+        .unwrap();
+        let episode = library::upsert_media(
+            &conn,
+            &library::MediaRow {
+                parent_id: Some(show),
+                media_type: "tvepisode".into(),
+                title: "S01E01".into(),
+                season_number: Some(1),
+                episode_number: Some(1),
+                cloud_file_id: Some("file-takopi-e01".into()),
+                ..library::MediaRow::default()
+            },
+        )
+        .unwrap();
+
+        let found = drive_sources_for(
+            &conn,
+            "kitsu:60489",
+            None,
+            Some(1),
+            Some(1),
+            Some("Takopi's Original Sin"),
+            Some(2025),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].cloud_id, episode);
+
+        // A different show, episode or year must not borrow the row.
+        let other_title = drive_sources_for(
+            &conn,
+            "kitsu:60489",
+            None,
+            Some(1),
+            Some(1),
+            Some("Some Other Show"),
+            Some(2025),
+        )
+        .unwrap();
+        assert!(other_title.is_empty());
+        let wrong_episode = drive_sources_for(
+            &conn,
+            "kitsu:60489",
+            None,
+            Some(1),
+            Some(2),
+            Some("Takopi's Original Sin"),
+            Some(2025),
+        )
+        .unwrap();
+        assert!(wrong_episode.is_empty());
+        let wrong_year = drive_sources_for(
+            &conn,
+            "kitsu:60489",
+            None,
+            Some(1),
+            Some(1),
+            Some("Takopi's Original Sin"),
+            Some(1999),
+        )
+        .unwrap();
+        assert!(wrong_year.is_empty());
     }
 
     #[test]

@@ -1326,6 +1326,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   details.imdbId,
                   session.season,
                   session.episode,
+                  details.name,
+                  details.year && /^\d{4}/.test(details.year)
+                    ? Number(details.year.slice(0, 4))
+                    : null,
                 )
                 .then((rows) => rows.map(cloudStreamOption))
                 .catch(() => [])
@@ -1453,6 +1457,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   imdbId ?? details?.imdbId ?? null,
                   entry.season,
                   entry.episode,
+                  details?.name ?? entry.name,
+                  details?.year && /^\d{4}/.test(details.year)
+                    ? Number(details.year.slice(0, 4))
+                    : null,
                 )
                 .then((rows) => rows.map(cloudStreamOption))
                 .catch(() => [])

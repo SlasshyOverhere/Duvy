@@ -80,6 +80,8 @@ export function StreamDrawer({
     season?: number | null;
     episode?: number | null;
     imdbId?: string | null;
+    title?: string | null;
+    year?: number | null;
   } | null;
   onClose: () => void;
   onPlay: (stream: StreamOption) => void;
@@ -118,6 +120,8 @@ export function StreamDrawer({
         request.season ?? "",
         request.episode ?? "",
         request.imdbId ?? "",
+        request.title ?? "",
+        request.year ?? "",
       ].join("|")
     : "";
 
@@ -144,7 +148,14 @@ export function StreamDrawer({
       );
       (key === "__drive"
         ? api.cloud
-            .streamsFor(request.id, request.imdbId, request.season, request.episode)
+            .streamsFor(
+              request.id,
+              request.imdbId,
+              request.season,
+              request.episode,
+              request.title,
+              request.year,
+            )
             .then((rows) => rows.map(cloudStreamOption))
         : api.streams({ ...request, addon: key })
       )
