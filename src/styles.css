@@ -7035,6 +7035,7 @@ input[type="range"]::-webkit-slider-thumb {
   z-index: 1;
   flex: none;
   padding: 6px var(--pad) 12px;
+  text-align: center;
 }
 
 .footer-note {
