@@ -289,6 +289,83 @@ pub(crate) fn mark_folder_scanned(
 }
 
 // ---------------------------------------------------------------------------
+// Local folders (disk-backed mirrors of the Drive folders above)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalFolder {
+    pub id: i64,
+    pub path: String,
+    pub name: String,
+    pub last_scanned: Option<i64>,
+}
+
+fn local_folder_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFolder> {
+    Ok(LocalFolder {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        last_scanned: row.get(3)?,
+    })
+}
+
+pub(crate) fn list_local_folders(conn: &Connection) -> rusqlite::Result<Vec<LocalFolder>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, path, name, last_scanned FROM cloud_local_folders
+         ORDER BY name COLLATE NOCASE, id",
+    )?;
+    let rows = stmt.query_map([], local_folder_from_row)?;
+    rows.collect()
+}
+
+pub(crate) fn local_folder_by_id(
+    conn: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<LocalFolder>> {
+    conn.query_row(
+        "SELECT id, path, name, last_scanned FROM cloud_local_folders WHERE id = ?1",
+        params![id],
+        local_folder_from_row,
+    )
+    .optional()
+}
+
+pub(crate) fn add_local_folder(
+    conn: &Connection,
+    path: &str,
+    name: &str,
+) -> rusqlite::Result<LocalFolder> {
+    conn.execute(
+        "INSERT INTO cloud_local_folders (path, name, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(path) DO NOTHING",
+        params![path, name, crate::db::now()],
+    )?;
+    conn.query_row(
+        "SELECT id, path, name, last_scanned FROM cloud_local_folders WHERE path = ?1",
+        params![path],
+        local_folder_from_row,
+    )
+}
+
+pub(crate) fn remove_local_folder(conn: &Connection, id: i64) -> rusqlite::Result<Vec<LocalFolder>> {
+    conn.execute("DELETE FROM cloud_local_folders WHERE id = ?1", params![id])?;
+    list_local_folders(conn)
+}
+
+pub(crate) fn mark_local_folder_scanned(
+    conn: &Connection,
+    id: i64,
+    at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE cloud_local_folders SET last_scanned = ?2 WHERE id = ?1",
+        params![id, at],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Index failures
 // ---------------------------------------------------------------------------
 
@@ -690,11 +767,12 @@ pub(crate) fn upsert_zip_archive(
 ) -> Result<(), String> {
     conn.execute(
         "INSERT INTO cloud_zip_archives (
-           zip_file_id, filename, archive_format, file_size_bytes, compression_type,
+           zip_file_id, local_path, filename, archive_format, file_size_bytes, compression_type,
            central_dir_offset, central_dir_size, total_entries, video_entries,
            skipped_entries, last_error, last_analyzed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(zip_file_id) DO UPDATE SET
+           local_path = excluded.local_path,
            filename = excluded.filename,
            archive_format = excluded.archive_format,
            file_size_bytes = excluded.file_size_bytes,
@@ -708,6 +786,7 @@ pub(crate) fn upsert_zip_archive(
            last_analyzed = excluded.last_analyzed",
         params![
             record.zip_file_id,
+            record.local_path,
             record.filename,
             record.archive_format,
             record.file_size_bytes,
@@ -733,7 +812,7 @@ pub(crate) fn zip_archive(
     conn.query_row(
         "SELECT zip_file_id, filename, archive_format, file_size_bytes, compression_type,
                 central_dir_offset, central_dir_size, total_entries, video_entries,
-                skipped_entries, last_error, last_analyzed
+                skipped_entries, last_error, last_analyzed, local_path
          FROM cloud_zip_archives WHERE zip_file_id = ?1",
         params![zip_file_id],
         |row| {
@@ -750,6 +829,7 @@ pub(crate) fn zip_archive(
                 skipped_entries: row.get(9)?,
                 last_error: row.get(10)?,
                 last_analyzed: row.get(11)?,
+                local_path: row.get(12)?,
             })
         },
     )
@@ -771,6 +851,20 @@ pub(crate) const PARSE_VERSION: &str = "8";
 
 fn parse_version_key(archive_id: &str) -> String {
     format!("parse_version:{archive_id}")
+}
+
+/// The on-disk path behind one archive, when it came from a local folder.
+pub(crate) fn local_archive_path(
+    conn: &Connection,
+    archive_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT local_path FROM cloud_zip_archives WHERE zip_file_id = ?1",
+        params![archive_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())
 }
 
 /// Stamps the parse version for ONE archive. A single global stamp let the

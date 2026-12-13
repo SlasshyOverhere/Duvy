@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Badge, Button, Icon, Toggle } from "../../components/ui";
 import { useCloud } from "../../lib/cloud/store";
+import { api } from "../../lib/bridge";
 import type {
   CloudFolder,
+  LocalFolder,
   CloudSettings as CloudSettingsData,
   CloudSettingsPatch,
 } from "../../lib/cloud/types";
@@ -120,6 +122,8 @@ export function CloudSettings() {
   const [folderQuery, setFolderQuery] = useState("");
   const [addingFolder, setAddingFolder] = useState(false);
   const [removingFolder, setRemovingFolder] = useState<number | null>(null);
+  const [localFolders, setLocalFolders] = useState<LocalFolder[]>([]);
+  const [removingLocal, setRemovingLocal] = useState<number | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
 
   const loadCacheInfo = cloud.loadCacheInfo;
@@ -127,6 +131,20 @@ export function CloudSettings() {
   useEffect(() => {
     void loadCacheInfo();
   }, [loadCacheInfo]);
+
+  const loadLocalFolders = async () => {
+    try {
+      setLocalFolders(await api.cloud.localFolders());
+    } catch {
+      // Advisory: the list reloads on the next visit; scans surface errors.
+    }
+  };
+
+  useEffect(() => {
+    void loadLocalFolders();
+    // Only on mount: later changes come from the actions below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const patch = useMemo(() => toPatch(saved, draft), [saved, draft]);
   const dirty = Object.keys(patch).length > 0;
@@ -247,6 +265,68 @@ export function CloudSettings() {
       removed ? "Folder removed" : "Could not remove that folder",
       removed ? "success" : "error",
     );
+  };
+
+  const addLocalFolder = async () => {
+    let picked: unknown;
+    try {
+      picked = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose a local folder to index",
+      });
+    } catch {
+      notify("Could not open the folder picker.", "error");
+      return;
+    }
+    if (typeof picked !== "string") return;
+    try {
+      const folder = await api.cloud.addLocalFolder(picked);
+      setLocalFolders((current) => [
+        ...current.filter((entry) => entry.id !== folder.id),
+        folder,
+      ]);
+      notify("Local folder added. Scan it to index its videos.", "success");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Could not add that folder", "error");
+    }
+  };
+
+  const removeLocalFolder = async (folder: LocalFolder) => {
+    if (removingLocal !== null) return;
+    const ok = await confirm({
+      title: `Stop tracking ${folder.name}?`,
+      body: "Cloud stops indexing this folder. Media already indexed stays in the library until it is removed.",
+      confirmLabel: "Remove folder",
+      danger: true,
+    });
+    if (!ok) return;
+    setRemovingLocal(folder.id);
+    try {
+      setLocalFolders(await api.cloud.removeLocalFolder(folder.id));
+      notify("Folder removed", "success");
+    } catch {
+      notify("Could not remove that folder", "error");
+    }
+    setRemovingLocal(null);
+  };
+
+  const scanLocalFolder = async (folder: LocalFolder) => {
+    try {
+      await api.cloud.scanLocalFolder(folder.id);
+      await loadLocalFolders();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Could not scan that folder", "error");
+    }
+  };
+
+  const scanAllLocal = async () => {
+    try {
+      await api.cloud.scanLocalAll();
+      await loadLocalFolders();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Could not scan local folders", "error");
+    }
   };
 
   const refreshCache = async () => {
@@ -578,6 +658,69 @@ export function CloudSettings() {
               </Button>
             </div>
           </>
+        )}
+      </Group>
+
+      <Group
+        title="Local folders"
+        hint="Videos and ZIP, RAR, TAR and 7z archives on this computer, indexed exactly like Drive content. A 100 GB season ZIP indexes from its tail alone, stored episodes stream in place, and matched titles appear in the main app's source picker."
+      >
+        <div className="cloud-scan-actions">
+          <Button icon="plus" onClick={() => void addLocalFolder()}>
+            Choose folder
+          </Button>
+          <Button
+            icon="refresh"
+            onClick={() => void scanAllLocal()}
+            disabled={cloud.scanBusy || localFolders.length === 0}
+          >
+            Scan all local folders
+          </Button>
+        </div>
+
+        {localFolders.length === 0 ? (
+          <p className="cloud-folder-empty">
+            No local folders tracked yet. Choose one above: a downloads folder holding
+            season ZIPs works as it is.
+          </p>
+        ) : (
+          <ul className="cloud-folder-list">
+            {localFolders.map((folder) => (
+              <li className="cloud-folder" key={folder.id}>
+                <div className="cloud-folder-copy">
+                  <h3>{folder.name}</h3>
+                  <p className="cloud-folder-id">{folder.path}</p>
+                  <p className="cloud-folder-flags">
+                    <Icon name="refresh" size={12} />
+                    <span>
+                      {folder.lastScanned
+                        ? `Last scanned ${new Date(folder.lastScanned).toLocaleDateString()}`
+                        : "Never scanned"}
+                    </span>
+                  </p>
+                </div>
+                <div
+                  className="cloud-folder-actions"
+                  role="group"
+                  aria-label={`Local folder actions for ${folder.name}`}
+                >
+                  <Button
+                    onClick={() => void scanLocalFolder(folder)}
+                    disabled={cloud.scanBusy}
+                  >
+                    Scan
+                  </Button>
+                  <Button
+                    variant="danger"
+                    onClick={() => void removeLocalFolder(folder)}
+                    disabled={removingLocal === folder.id}
+                  >
+                    {removingLocal === folder.id ? "Removing…" : "Remove"}
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
         )}
       </Group>
 

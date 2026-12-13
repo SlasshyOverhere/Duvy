@@ -39,7 +39,9 @@ path native:
 - Four accent themes, settings with grouped navigation and search.
 - Cloud (optional): connect Google Drive, index plain videos and ZIP/RAR/TAR/TGZ/7z archives,
   direct links and downloads in a separate section with its own library, resume (93%) and
-  smart collections. See `docs/CLOUD.md`. Cloud enrichment also has a built-in
+  smart collections. Local folders can be tracked instead of (or besides) Drive: a season
+  ZIP on disk indexes from its tail alone and stored episodes stream in place, with no
+  unzipping. See `docs/CLOUD.md`. Cloud enrichment also has a built-in
   TMDB key fallback, so it works with no key at all.
 
 Status per feature, including what is narrower or not built, is in

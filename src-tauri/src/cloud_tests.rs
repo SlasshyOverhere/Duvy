@@ -65,9 +65,10 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         for table in [
             "cloud_folders",
+            "cloud_local_folders",
             "cloud_kv",
             "cloud_index_failures",
             "cloud_media",
@@ -93,7 +94,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -571,6 +572,7 @@ fn archive_analysis_rows_upsert_in_place() {
     let conn = temp.open();
     let mut record = archive::ZipArchiveRecord {
         zip_file_id: "archive-1".into(),
+        local_path: None,
         filename: "Show.zip".into(),
         archive_format: "zip".into(),
         file_size_bytes: Some(1000),

@@ -8,6 +8,7 @@ import type {
   CloudDriveStatus,
   CloudDriveFolder,
   CloudFolder,
+  LocalFolder,
   CloudNotification,
   CloudLibraryFilter,
   CloudMedia,
@@ -723,6 +724,13 @@ export const api = {
     /** `input` is a Drive folder URL or a bare folder id. */
     addFolder: (input: string) => call<CloudFolder>("cloud_add_folder", { input }),
     removeFolder: (id: number) => call<CloudFolder[]>("cloud_remove_folder", { id }),
+    /** Folders on this computer to index like Drive folders. */
+    localFolders: () => call<LocalFolder[]>("cloud_local_folders"),
+    addLocalFolder: (path: string) => call<LocalFolder>("cloud_add_local_folder", { path }),
+    removeLocalFolder: (id: number) =>
+      call<LocalFolder[]>("cloud_remove_local_folder", { id }),
+    scanLocalFolder: (id: number) => call<unknown>("cloud_scan_local_folder", { id }),
+    scanLocalAll: () => call<unknown>("cloud_scan_local_all"),
     scanFolder: (id: number) => call<unknown>("cloud_scan_folder", { id }),
     scanAll: () => call<unknown>("cloud_scan_all"),
     checkChanges: () => call<unknown>("cloud_check_changes"),
@@ -824,13 +832,14 @@ export const DRIVE_SOURCE_ADDON = "Google Drive";
 
 /** A Drive copy as a picker row; `url` is a `duvy-cloud://<id>` handle. */
 export function cloudStreamOption(source: CloudDriveSource): StreamOption {
+  const local = source.kind === "local";
   return {
     addon: DRIVE_SOURCE_ADDON,
     name: source.label,
     title: source.label,
-    description: "Your Google Drive copy",
+    description: local ? "Your local copy" : "Your Google Drive copy",
     url: `duvy-cloud://${source.cloudId}`,
-    quality: "Drive",
+    quality: local ? "Local" : "Drive",
     sizeBytes: source.sizeBytes ?? null,
     languages: [],
     badges: [],

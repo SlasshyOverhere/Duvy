@@ -51,12 +51,12 @@ fn schema_migration_is_idempotent_and_keeps_rows() {
     };
 
     let conn = temp.open();
-    assert_eq!(version(&conn), 6);
+    assert_eq!(version(&conn), 7);
     db::write_kv(&conn, "kept", &json!({ "yes": true })).expect("write");
     drop(conn);
 
     let conn = temp.open();
-    assert_eq!(version(&conn), 6, "reopening must not re-run migrations");
+    assert_eq!(version(&conn), 7, "reopening must not re-run migrations");
     assert_eq!(
         db::read_kv(&conn, "kept").unwrap(),
         Some(json!({ "yes": true })),
@@ -99,7 +99,7 @@ fn existing_database_upgrades_to_the_new_index() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let found: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
@@ -1415,7 +1415,7 @@ fn a_legacy_database_keeps_its_rows_through_the_migration() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6, "the migration lands on the current version");
+    assert_eq!(version, 7, "the migration lands on the current version");
 
     let addons = db::list_addons(&conn).expect("addons survive");
     assert_eq!(addons.len(), 1);

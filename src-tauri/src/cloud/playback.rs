@@ -39,13 +39,16 @@ pub struct CloudStream {
     pub title: String,
 }
 
-/// One Drive copy of a title, offered in the main Duvy source picker.
+/// One Cloud copy of a title (Drive, direct link, or local folder), offered
+/// in the main Duvy source picker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudDriveSource {
     pub cloud_id: i64,
     pub label: String,
     pub size_bytes: Option<i64>,
+    /// "drive" or "local": where this copy lives.
+    pub kind: String,
 }
 
 /// Splits a main-app meta id into the ids Cloud rows are matched by:
@@ -81,22 +84,27 @@ pub(crate) fn drive_sources_for(
 ) -> Result<Vec<CloudDriveSource>, String> {
     let (imdb, tmdb) = meta_id_keys(meta_id, imdb_id);
     let episode_query = season.is_some() && episode.is_some();
+    let kind_expr = "CASE WHEN m.cloud_folder_id LIKE 'local:%' THEN 'local' ELSE 'drive' END";
     let sql = if episode_query {
-        "SELECT m.id, COALESCE(NULLIF(m.episode_title, ''), m.title), m.file_size_bytes
-         FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
-         WHERE m.media_type = 'tvepisode' AND m.season_number = ?3 AND m.episode_number = ?4
-           AND ((?1 IS NOT NULL AND (m.tmdb_id = ?1 OR p.tmdb_id = ?1))
-                OR (?2 IS NOT NULL AND (m.imdb_id = ?2 OR p.imdb_id = ?2)))
-         ORDER BY m.id"
+        format!(
+            "SELECT m.id, COALESCE(NULLIF(m.episode_title, ''), m.title), m.file_size_bytes, {kind_expr}
+             FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
+             WHERE m.media_type = 'tvepisode' AND m.season_number = ?3 AND m.episode_number = ?4
+               AND ((?1 IS NOT NULL AND (m.tmdb_id = ?1 OR p.tmdb_id = ?1))
+                    OR (?2 IS NOT NULL AND (m.imdb_id = ?2 OR p.imdb_id = ?2)))
+             ORDER BY m.id"
+        )
     } else {
-        "SELECT m.id, m.title, m.file_size_bytes
-         FROM cloud_media m
-         WHERE m.media_type = 'movie'
-           AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
-                OR (?2 IS NOT NULL AND m.imdb_id = ?2))
-         ORDER BY m.id"
+        format!(
+            "SELECT m.id, m.title, m.file_size_bytes, {kind_expr}
+             FROM cloud_media m
+             WHERE m.media_type = 'movie'
+               AND ((?1 IS NOT NULL AND m.tmdb_id = ?1)
+                    OR (?2 IS NOT NULL AND m.imdb_id = ?2))
+             ORDER BY m.id"
+        )
     };
-    let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
+    let mut stmt = conn.prepare(&sql).map_err(|error| error.to_string())?;
     let values: Vec<rusqlite::types::Value> = if episode_query {
         vec![
             tmdb.map(rusqlite::types::Value::from).unwrap_or(rusqlite::types::Value::Null),
@@ -116,6 +124,7 @@ pub(crate) fn drive_sources_for(
                 cloud_id: row.get(0)?,
                 label: row.get(1)?,
                 size_bytes: row.get(2)?,
+                kind: row.get(3)?,
             })
         })
         .map_err(|error| error.to_string())?
@@ -342,7 +351,7 @@ pub(crate) async fn stream(
     state: &AppState,
     id: i64,
 ) -> Result<CloudStream, String> {
-    let (media, local, entry, ddl_url) = {
+    let (media, local, entry, ddl_url, local_archive) = {
         let conn = state.db.conn();
         let media = library::media_info(&conn, id)?;
         let local = local_file_path(&conn, id)?;
@@ -352,14 +361,23 @@ pub(crate) async fn stream(
             Some(entry) => ddl::source_url(&conn, &entry.archive_id)?,
             None => None,
         };
-        (media, local, entry, ddl_url)
+        // A local-folder entry needs no account either: its upstream is a file.
+        let local_archive = match &entry {
+            Some(entry) => library::local_archive_path(&conn, &entry.archive_id)?,
+            None => None,
+        };
+        (media, local, entry, ddl_url, local_archive)
     };
     let url = if let Some(entry) = entry {
         // A Drive archive entry needs the same account as its archive.
-        if ddl_url.is_none() && drive::load_token(state)?.is_none() {
+        if ddl_url.is_none()
+            && local_archive.is_none()
+            && drive::load_token(state)?.is_none()
+        {
             return Err(drive::NOT_CONNECTED.into());
         }
-        resolve_archive(app, state, id, &entry, ddl_url.as_deref()).await?
+        resolve_archive(app, state, id, &entry, ddl_url.as_deref(), local_archive.as_deref())
+            .await?
     } else if let Some(path) = local {
         path
     } else {
@@ -385,35 +403,43 @@ pub(crate) async fn stream(
 }
 
 /// Stored entries stream from their byte range; deflated ones are prepared
-/// into the cache and played as a local file.
+/// into the cache and played as a local file. The upstream is Drive, a
+/// direct link, or a local file depending on where the archive lives.
 async fn resolve_archive(
     app: &AppHandle,
     state: &AppState,
     id: i64,
     entry: &ArchiveEntryRow,
     ddl_url: Option<&str>,
+    local_archive: Option<&str>,
 ) -> Result<String, String> {
     match entry.method {
         archive::entry::METHOD_STORE => {
             let (start, end) = archive::entry_range(entry.data_start, entry.compressed_size)
                 .ok_or("That archive entry is empty.")?;
             let content_type = archive::content_type_for(&entry.entry_path).to_string();
-            let spec = match ddl_url {
-                Some(url) => {
-                    proxy::UpstreamSpec::direct(url, start, Some(end - start + 1), content_type)
-                }
-                None => proxy::UpstreamSpec {
+            let spec = if let Some(path) = local_archive {
+                proxy::UpstreamSpec::local(path, start, Some(end - start + 1), content_type)
+            } else if let Some(url) = ddl_url {
+                proxy::UpstreamSpec::direct(url, start, Some(end - start + 1), content_type)
+            } else {
+                proxy::UpstreamSpec {
                     source: entry.archive_id.clone(),
                     url: None,
+                    local: None,
                     start,
                     len: Some(end - start + 1),
                     content_type,
-                },
+                }
             };
             proxy::start(app, state, spec).await
         }
         archive::entry::METHOD_DEFLATE => {
-            let prepared = prepare_deflate(app, state, id, entry, ddl_url).await?;
+            let prepared = if let Some(path) = local_archive {
+                prepare_local_deflate(app, state, id, entry, path).await?
+            } else {
+                prepare_deflate(app, state, id, entry, ddl_url).await?
+            };
             let path = prepared.to_string_lossy().to_string();
             // The extension comes from the entry name, so mpv accepts it.
             if let Err(error) = player::validate_media_url(&path) {
@@ -428,7 +454,7 @@ async fn resolve_archive(
                     "Extracting this entry from a direct link is not supported yet.".into(),
                 );
             }
-            let prepared = prepare_extract_only(app, state, id, entry).await?;
+            let prepared = prepare_extract_only(app, state, id, entry, local_archive).await?;
             let path = prepared.to_string_lossy().to_string();
             if let Err(error) = player::validate_media_url(&path) {
                 state.cloud.cache.unpin(&prepared);
@@ -465,6 +491,65 @@ async fn prepare_deflate(
     let prepare = state.cloud.cache.begin(&config, &key).await?;
     let path = download_and_extract(app, state, id, entry, ddl_url, prepare).await?;
     // Bound the cache after the new entry is in place.
+    if let Err(error) = state.cloud.cache.enforce(&config) {
+        eprintln!("[cloud cache] could not enforce the cache policy: {error}");
+    }
+    Ok(path)
+}
+
+/// Returns a verified cached file for a deflated entry of a local archive,
+/// inflating straight from the archive file (no download step).
+async fn prepare_local_deflate(
+    app: &AppHandle,
+    state: &AppState,
+    id: i64,
+    entry: &ArchiveEntryRow,
+    local_path: &str,
+) -> Result<PathBuf, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let config = cache::CacheConfig::from_settings(&settings::load(state)?);
+    let key = cache::CacheKey::new(
+        &entry.archive_id,
+        &entry.entry_path,
+        entry.crc32,
+        entry.uncompressed_size,
+        &archive::entry_extension(&entry.entry_path),
+    );
+    if let Some(path) = state.cloud.cache.inspect(&config, &key) {
+        state.cloud.cache.pin(&path);
+        return Ok(path);
+    }
+    let prepare = state.cloud.cache.begin(&config, &key).await?;
+    let total = entry.uncompressed_size;
+    emit_prepare(app, id, "extracting", 0, total);
+    {
+        let mut input = std::fs::File::open(local_path)
+            .map_err(|error| format!("Could not open the local archive: {error}"))?;
+        input
+            .seek(SeekFrom::Start(entry.data_start))
+            .map_err(|error| format!("Could not seek into the local archive: {error}"))?;
+        let output = std::fs::File::create(prepare.part_path())
+            .map_err(|error| format!("Could not open the Cloud cache file: {error}"))?;
+        let mut writer = archive::CancelWriter::new(std::io::BufWriter::new(output), || {
+            prepare.is_cancelled()
+        });
+        archive::extract_entry(
+            input.take(entry.compressed_size),
+            &mut writer,
+            entry.method,
+            entry.uncompressed_size,
+            entry.crc32,
+        )?;
+        writer
+            .flush()
+            .map_err(|error| format!("Could not write the extracted entry: {error}"))?;
+    }
+    if prepare.is_cancelled() {
+        emit_prepare(app, id, "cancelled", total, total);
+        return Err("Playback preparation was cancelled.".into());
+    }
+    emit_prepare(app, id, "ready", total, total);
+    let path = prepare.finalize(entry.uncompressed_size)?;
     if let Err(error) = state.cloud.cache.enforce(&config) {
         eprintln!("[cloud cache] could not enforce the cache policy: {error}");
     }
@@ -575,6 +660,7 @@ async fn prepare_extract_only(
     state: &AppState,
     id: i64,
     entry: &ArchiveEntryRow,
+    local_archive: Option<&str>,
 ) -> Result<PathBuf, String> {
     let config = cache::CacheConfig::from_settings(&settings::load(state)?);
     let key = cache::CacheKey::new(
@@ -621,16 +707,38 @@ async fn prepare_extract_only(
         let output = std::fs::File::create(prepare.part_path())
             .map_err(|error| format!("Could not open the Cloud cache file: {error}"))?;
         let mut writer = std::io::BufWriter::new(output);
-        archive::extract_only_entry(
-            state,
-            &entry.archive_id,
-            &entry.archive_format,
-            &indexed,
-            None,
-            &mut writer,
-            &|| prepare.is_cancelled(),
-        )
-        .await?;
+        if let Some(path) = local_archive {
+            let reader = super::local::LocalReader::open(std::path::Path::new(path))?;
+            let size = std::fs::metadata(path)
+                .map_err(|error| format!("Could not stat the local archive: {error}"))?
+                .len();
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.archive_id.clone());
+            archive::extract_only_entry_from(
+                &reader,
+                &entry.archive_format,
+                &indexed,
+                size,
+                &name,
+                None,
+                &mut writer,
+                &|| prepare.is_cancelled(),
+            )
+            .await?;
+        } else {
+            archive::extract_only_entry(
+                state,
+                &entry.archive_id,
+                &entry.archive_format,
+                &indexed,
+                None,
+                &mut writer,
+                &|| prepare.is_cancelled(),
+            )
+            .await?;
+        }
         writer
             .flush()
             .map_err(|error| format!("Could not write the extracted entry: {error}"))?;

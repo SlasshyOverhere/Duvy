@@ -107,9 +107,9 @@ export function StreamDrawer({
     const addonTargets = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
-    // The viewer's own Drive copies lead the picker when they exist.
+    // The viewer's own copies (Drive and local folders) lead the picker.
     return isTauri()
-      ? [{ key: "__drive", name: "Google Drive" }, ...addonTargets]
+      ? [{ key: "__drive", name: "Your copies" }, ...addonTargets]
       : addonTargets;
   }, [installed]);
   const signature = targets.map((target) => target.key).join("|");

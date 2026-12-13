@@ -247,7 +247,19 @@ CREATE TABLE IF NOT EXISTS cloud_notifications (
 );
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+// Local folders: the same cloud_media rows, sourced from disk instead of
+// Drive. Archives remember their path so playback can serve their ranges.
+const V7: &str = r#"
+CREATE TABLE IF NOT EXISTS cloud_local_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  last_scanned INTEGER,
+  created_at INTEGER NOT NULL
+);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);
@@ -319,6 +331,23 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)?;
+        if index == MIGRATIONS.len() - 1 {
+            // V7 adds a column to the V4 table; a rewound or dev database may
+            // already carry it, and ADD COLUMN is not idempotent.
+            let has_column = {
+                let mut stmt = tx.prepare("PRAGMA table_info(cloud_zip_archives)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<rusqlite::Result<Vec<_>>>()?
+                    .iter()
+                    .any(|col| col == "local_path")
+            };
+            if !has_column {
+                tx.execute(
+                    "ALTER TABLE cloud_zip_archives ADD COLUMN local_path TEXT",
+                    [],
+                )?;
+            }
+        }
         tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
     }
