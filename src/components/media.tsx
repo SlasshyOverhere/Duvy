@@ -765,7 +765,7 @@ export function Hero({
             {item.description ? <p className="hero-overview">{item.description}</p> : null}
             <div className="hero-actions">
               <button type="button" className="btn btn-primary" onClick={onPlay}>
-                <Icon name="play" size={17} />
+                <Icon name="play" size={21} />
                 <span>Watch</span>
               </button>
               <button
@@ -776,7 +776,7 @@ export function Hero({
                 aria-label={inLibrary ? "Remove from library" : "Add to library"}
                 aria-pressed={inLibrary}
               >
-                <Icon name="library" size={19} />
+                <Icon name="library" size={24} />
               </button>
               <button
                 type="button"
@@ -785,7 +785,7 @@ export function Hero({
                 title="More info"
                 aria-label="More info"
               >
-                <Icon name="info" size={19} />
+                <Icon name="info" size={24} />
               </button>
             </div>
           </div>

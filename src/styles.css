@@ -1702,18 +1702,18 @@ button.pill:hover {
   width: 100%;
   max-width: 48rem;
   margin: 0;
-  padding: 96px var(--pad) 120px calc(var(--pad) + 96px);
+  padding: 96px var(--pad) 96px calc(var(--pad) + 96px);
   text-align: left;
 }
 
 .hero-enter {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
 }
 
 .hero-title {
-  font-size: clamp(1.9rem, 3.2vw, 3rem);
+  font-size: clamp(2.4rem, 4.2vw, 3.75rem);
   font-weight: 700;
   line-height: 1.02;
   letter-spacing: -0.03em;
@@ -1727,8 +1727,8 @@ button.pill:hover {
   display: block;
   width: auto;
   height: auto;
-  max-width: 100%;
-  max-height: 132px;
+  max-width: min(520px, 90%);
+  max-height: 168px;
   margin: 0;
   object-fit: contain;
   filter: drop-shadow(0 2px 14px rgba(0, 0, 0, 0.4));
@@ -1738,7 +1738,7 @@ button.pill:hover {
 .hero-copy {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
 }
 
 /* Two neat lines: details, then status pill / rating / language. */
@@ -1753,8 +1753,8 @@ button.pill:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  font-size: 0.95rem;
+  gap: 10px;
+  font-size: 1.05rem;
   font-weight: 600;
   color: #ffffff;
 }
@@ -1821,7 +1821,7 @@ button.pill:hover {
 .hero-overview {
   margin: 0;
   color: rgba(255, 255, 255, 0.82);
-  font-size: 0.95rem;
+  font-size: 1.05rem;
   line-height: 1.65;
   max-width: 48rem;
   text-align: left;
@@ -1840,16 +1840,16 @@ button.pill:hover {
   margin-top: 2px;
 }
 
-/* The Watch pill: accent-filled, 40px tall, icon then label. */
+/* The Watch pill: accent-filled, icon then label. */
 .hero-actions .btn.btn-primary {
-  height: 40px;
-  padding: 0 24px 0 18px;
+  height: 52px;
+  padding: 0 32px 0 24px;
   border: 0;
   border-radius: 4rem;
-  gap: 8px;
+  gap: 10px;
   color: var(--accent-ink);
   background: var(--accent);
-  font-size: 0.95rem;
+  font-size: 1.05rem;
   font-weight: 600;
   transition: filter 0.15s var(--ease);
 }
@@ -1870,8 +1870,8 @@ button.pill:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 52px;
+  height: 52px;
   padding: 0;
   border: 0;
   border-radius: 50%;
