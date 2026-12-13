@@ -7030,25 +7030,12 @@ input[type="range"]::-webkit-slider-thumb {
 .site-footer {
   position: relative;
   z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  padding: 32px var(--pad) 40px;
-  text-align: center;
-}
-
-.footer-mark {
-  font-size: 1.15rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: rgba(255, 255, 255, 0.9);
+  padding: 6px var(--pad) 14px;
 }
 
 .footer-note {
-  max-width: 60ch;
   margin: 0;
-  color: rgba(255, 255, 255, 0.56);
-  font-size: 12px;
-  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.34);
+  font-size: 10.5px;
+  line-height: 1.5;
 }

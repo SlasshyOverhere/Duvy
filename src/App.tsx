@@ -120,7 +120,6 @@ function Toasts() {
 function SiteFooter() {
   return (
     <footer className="site-footer">
-      <span className="footer-mark">Duvy</span>
       <p className="footer-note">
         Duvy does not host, store, or distribute any media files. All content is
         sourced from third-party providers.
