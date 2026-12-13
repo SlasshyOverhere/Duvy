@@ -1024,21 +1024,23 @@ impl Core {
         let _ = mpv.set_property("user-agent", "Mozilla/5.0 Duvy/0.1");
         // A scraper's own headers ride along as mpv open options, so they
         // apply to the first load and every reconnect of this source.
-        if let Some(headers) = crate::streams::sanitize_header_map(request.headers.as_ref()) {
+        // Every open re-decides these: a warm core would otherwise leak the
+        // previous play's headers and resume offset into the next source.
+        let headers = crate::streams::sanitize_header_map(request.headers.as_ref());
+        if let Some(headers) = &headers {
             if let Some((_, agent)) = headers
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
             {
                 let _ = mpv.set_property("user-agent", agent.as_str());
             }
-            let fields = crate::streams::http_header_fields(&headers);
-            if !fields.is_empty() {
-                let _ = mpv.set_property("http-header-fields", fields.as_str());
-            }
         }
-        if start > 5.0 {
-            let _ = mpv.set_property("start", start);
-        }
+        let fields = headers
+            .as_ref()
+            .map(|headers| crate::streams::http_header_fields(headers))
+            .unwrap_or_default();
+        let _ = mpv.set_property("http-header-fields", fields.as_str());
+        let _ = mpv.set_property("start", if start > 5.0 { start } else { 0.0 });
         crate::playback_log::mark(format!("handing the URL to mpv (start at {start:.1}s)"));
         mpv.command("loadfile", &[request.url.as_str(), "replace"])
             .map_err(|error| format!("mpv refused the source: {error}"))?;
@@ -1342,7 +1344,6 @@ fn spawn_events(
     state: Arc<Mutex<Option<Arc<PlayState>>>>,
 ) {
     thread::spawn(move || {
-        let mut ended = false;
         // Read once: the language the app prefers for subtitles.
         let slang = mpv.get_property::<String>("slang").unwrap_or_default();
         loop {
@@ -1373,8 +1374,8 @@ fn spawn_events(
                             continue;
                         }
                         end_stream(&app, &play, &mpv, "error");
-                        ended = true;
-                        break;
+                        // Keep looping: the core is warm for the next play.
+                        continue;
                     }
                     // A failed property or command reply must not cost a playback.
                     crate::playback_log::mark(format!("mpv event error: {error}"));
@@ -1600,20 +1601,11 @@ fn spawn_events(
                         continue;
                     }
                     end_stream(&app, &play, &mpv, reason);
-                    ended = true;
-                    break;
+                    // Keep looping: the core is warm for the next play.
+                    continue;
                 }
                 Event::Shutdown => break,
                 _ => {}
-            }
-        }
-        let _ = ended;
-        if !ended {
-            let current = state.lock().ok().and_then(|guard| guard.clone());
-            if let Some(play) = current
-                && let Ok(mut snap) = play.snapshot.lock()
-            {
-                snap.playing = false;
             }
         }
     });

@@ -1866,8 +1866,8 @@ export function PlayerView() {
   );
 
   const loadSources = useCallback(
-    async (force = false) => {
-      if (!session || cloudSession || (sources && !force)) return;
+    async (force = false): Promise<StreamOption[] | null> => {
+      if (!session || cloudSession || (sources && !force)) return sources ?? null;
       const seq = ++sourceSeq.current;
       setSourceBusy(true);
       try {
@@ -1878,11 +1878,16 @@ export function PlayerView() {
           episode: session.episode,
           imdbId: details?.imdbId,
         });
-        if (seq === sourceSeq.current) setSources(result);
+        if (seq === sourceSeq.current) {
+          setSources(result);
+          return result;
+        }
+        return null;
       } catch (e) {
         if (seq === sourceSeq.current) {
           notify(e instanceof Error ? e.message : String(e), "error");
         }
+        return null;
       } finally {
         if (seq === sourceSeq.current) setSourceBusy(false);
       }
@@ -2145,8 +2150,8 @@ export function PlayerView() {
       // first, so signed URLs are new) instead of surfacing an error.
       if (deadSource && sessionRef.current && !cloudSession) {
         try {
-          await loadSources(true);
-          const fresh = sources ?? [];
+          const refreshed = await loadSources(true);
+          const fresh = refreshed ?? sources ?? [];
           const next = fresh.find(
             (option) =>
               option.playable !== false &&

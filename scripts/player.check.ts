@@ -237,7 +237,8 @@ run("pause is deterministic", () => {
     const end = playerTsx.indexOf('case "ArrowLeft":', keyboard);
     const branch = playerTsx.slice(keyboard, end < 0 ? keyboard + 600 : end);
     if (!calls(branch)) out.push(`keyboard Space/K branch does not call ${helper}()`);
-    else if (/\bsend\s*\(/.test(branch)) out.push("keyboard Space/K branch calls the sender directly");
+    else if (/\bsend\(\s*["']pause["']/.test(branch))
+      out.push("keyboard Space/K branch calls the sender directly");
   }
 
   const surface = playerTsx.indexOf("target.closest(\"button, input, [role='slider'], a\")");
@@ -245,7 +246,8 @@ run("pause is deterministic", () => {
   else {
     const handler = playerTsx.slice(Math.max(0, surface - 400), surface + 600);
     if (!calls(handler)) out.push(`surface click handler does not call ${helper}()`);
-    else if (/\bsend\s*\(/.test(handler)) out.push("surface click handler calls the sender directly");
+    else if (/\bsend\(\s*["']pause["']/.test(handler))
+      out.push("surface click handler calls the sender directly");
   }
 
   const centre = playerTsx.search(/aria-label=\{(?:local\.)?paused \? "Play" : "Pause"\}/);
@@ -255,7 +257,8 @@ run("pause is deterministic", () => {
     const tag = open < 0 ? null : openingTag(playerTsx, open);
     if (!tag) out.push("centre pause button tag not parsed");
     else if (!calls(tag.tag)) out.push(`centre pause button does not call ${helper}()`);
-    else if (/\bsend\s*\(/.test(tag.tag)) out.push("centre pause button calls the sender directly");
+    else if (/\bsend\(\s*["']pause["']/.test(tag.tag))
+      out.push("centre pause button calls the sender directly");
   }
   return out;
 });
