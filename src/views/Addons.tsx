@@ -621,6 +621,20 @@ export function AddonsPanel() {
   const [confirmUrl, setConfirmUrl] = useState<string | null>(null);
   const removeOpener = useRef<HTMLElement | null>(null);
   const [refreshError, setRefreshError] = useState<{ url: string; message: string } | null>(null);
+  const [showAllAddons, setShowAllAddons] = useState(false);
+  const addonsTrap = useFocusTrap<HTMLDivElement>(showAllAddons);
+
+  useEffect(() => {
+    if (!showAllAddons) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setShowAllAddons(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [showAllAddons]);
 
   // A failed list reload must not read as a failed action, and must not reject
   // into a `void`ed call.
@@ -700,64 +714,7 @@ export function AddonsPanel() {
 
   const loading = booting || (busy && addons.length === 0);
 
-  return (
-    <>
-      <section className="install-card">
-        <div className="install-copy">
-          <h2>Install from URL</h2>
-          <p>Paste an addon link. A trailing manifest.json is resolved automatically.</p>
-        </div>
-        <form
-          className="install-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!busy && url.trim()) void install(url);
-          }}
-        >
-          <input
-            value={url}
-            onChange={(event) => {
-              setUrl(event.target.value);
-              setError(null);
-            }}
-            placeholder="https://example.com/manifest.json"
-            aria-label="Addon URL"
-            aria-invalid={error ? true : undefined}
-            spellCheck={false}
-            disabled={busy}
-          />
-          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
-            {busy ? "Installing…" : "Install"}
-          </Button>
-        </form>
-        <div className="install-quick">
-          <Button
-            onClick={() => void install("https://v3-cinemeta.strem.io")}
-            disabled={busy}
-          >
-            Add Cinemeta (metadata only)
-          </Button>
-          <span>Catalog and metadata addon. Add a stream addon of your choice for playback.</span>
-        </div>
-        {error ? (
-          <p className="form-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </section>
-
-      {loading ? <Loading variant="list" label="Loading addons" /> : null}
-
-      {!loading && addons.length === 0 ? (
-        <EmptyState
-          icon="puzzle"
-          title="No addons installed"
-          body="Without a catalog addon the home screen stays empty. Without a stream addon, playback has no sources."
-        />
-      ) : null}
-
-      <div className="addon-list">
-        {addons.map((addon, index) => {
+  const renderAddonCard = (addon: AddonInfo, index: number) => {
           const pending = pendingUrl === addon.url;
           const pendingAny = pendingUrl !== null;
           const confirming = confirmUrl === addon.url;
@@ -901,8 +858,106 @@ export function AddonsPanel() {
               </div>
             </article>
           );
-        })}
+  };
+
+  return (
+    <>
+      <section className="install-card">
+        <div className="install-copy">
+          <h2>Install from URL</h2>
+          <p>Paste an addon link. A trailing manifest.json is resolved automatically.</p>
+        </div>
+        <form
+          className="install-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && url.trim()) void install(url);
+          }}
+        >
+          <input
+            value={url}
+            onChange={(event) => {
+              setUrl(event.target.value);
+              setError(null);
+            }}
+            placeholder="https://example.com/manifest.json"
+            aria-label="Addon URL"
+            aria-invalid={error ? true : undefined}
+            spellCheck={false}
+            disabled={busy}
+          />
+          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
+            {busy ? "Installing…" : "Install"}
+          </Button>
+        </form>
+        <div className="install-quick">
+          <Button
+            onClick={() => void install("https://v3-cinemeta.strem.io")}
+            disabled={busy}
+          >
+            Add Cinemeta (metadata only)
+          </Button>
+          <span>Catalog and metadata addon. Add a stream addon of your choice for playback.</span>
+        </div>
+        {error ? (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </section>
+
+      {loading ? <Loading variant="list" label="Loading addons" /> : null}
+
+      {!loading && addons.length === 0 ? (
+        <EmptyState
+          icon="puzzle"
+          title="No addons installed"
+          body="Without a catalog addon the home screen stays empty. Without a stream addon, playback has no sources."
+        />
+      ) : null}
+
+      <div className="addon-list">
+        {addons.slice(0, 5).map(renderAddonCard)}
       </div>
+      {addons.length > 5 ? (
+        <div className="scraper-more">
+          <Button onClick={() => setShowAllAddons(true)}>
+            Show more ({addons.length - 5} more)
+          </Button>
+        </div>
+      ) : null}
+
+      {showAllAddons ? (
+        <div className="list-modal-backdrop" onClick={() => setShowAllAddons(false)}>
+          <div
+            ref={addonsTrap}
+            className="list-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="All addons"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="list-modal-head">
+              <div>
+                <h2>All addons</h2>
+                <p className="addon-count">{addons.length} installed</p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                autoFocus
+                aria-label="Close"
+                onClick={() => setShowAllAddons(false)}
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <div className="addon-list list-modal-list">
+              {addons.map(renderAddonCard)}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <LocalScrapersPanel />
 

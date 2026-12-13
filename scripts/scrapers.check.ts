@@ -161,6 +161,10 @@ check(
     addonsView.includes("Show more") &&
     addonsView.includes("scraper-modal-card"),
 );
+check(
+  "addon list shows five by default with a Show more popup",
+  addonsView.includes("addons.slice(0, 5)") && addonsView.includes("list-modal-card"),
+);
 
 // --- ESM provider sources load through the transform --------------------------
 
