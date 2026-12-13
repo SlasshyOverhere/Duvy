@@ -109,8 +109,6 @@ export function HomeView() {
     navigate,
     playItem,
     resumeEntry,
-    toggleLibrary,
-    inLibrary,
     progress,
     watched,
     watchedKeys,
@@ -426,9 +424,6 @@ export function HomeView() {
         <Hero
           item={hero}
           onOpen={() => navigate({ name: "details", id: hero.id, type: hero.type, preview: hero })}
-          onPlay={() => void playItem(hero)}
-          onLibrary={() => void toggleLibrary(hero)}
-          inLibrary={inLibrary(hero.id)}
           index={slide}
           count={featured.length}
           onSelect={featured.length > 1 ? setSlide : undefined}

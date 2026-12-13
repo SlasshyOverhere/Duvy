@@ -1840,65 +1840,26 @@ button.pill:hover {
   margin-top: 2px;
 }
 
-/* The Watch pill: accent-filled, icon then label. */
+/* One white pill into the title page, Nuvio-style. */
 .hero-actions .btn.btn-primary {
   height: 52px;
-  padding: 0 32px 0 24px;
+  padding: 0 32px;
   border: 0;
   border-radius: 4rem;
-  gap: 10px;
-  color: var(--accent-ink);
-  background: var(--accent);
+  color: #0a0a0a;
+  background: #ffffff;
   font-size: 1.05rem;
   font-weight: 600;
-  transition: filter 0.15s var(--ease);
-}
-
-.hero-actions .btn.btn-primary:hover:not(:disabled) {
-  background: var(--accent);
-  color: var(--accent-ink);
-  filter: brightness(1.08);
-}
-
-.hero-actions .btn.btn-primary:active:not(:disabled) {
-  filter: brightness(0.94);
-}
-
-/* Plus and info are separate circles, not one split pill: each is its own
-   target, and the glass edge reads cleaner than a divider line. */
-.hero-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-  cursor: pointer;
-  -webkit-backdrop-filter: blur(5px);
-  backdrop-filter: blur(5px);
   transition: background-color 0.15s var(--ease);
 }
 
-.hero-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.24);
+.hero-actions .btn.btn-primary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.85);
+  color: #0a0a0a;
 }
 
-.hero-icon-btn.is-on {
-  background: color-mix(in srgb, var(--accent) 38%, transparent);
-}
-
-.hero-icon-btn:active {
-  background: rgba(255, 255, 255, 0.24);
-  transform: scale(0.96);
-}
-
-.hero-icon-btn:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: 3px;
+.hero-actions .btn.btn-primary:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.75);
 }
 
 /* Bottom-right pager: prev/next circles, dash index, pause. */

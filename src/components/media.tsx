@@ -533,9 +533,6 @@ const heroDetailCache = new Map<string, Details>();
 export function Hero({
   item,
   onOpen,
-  onPlay,
-  onLibrary,
-  inLibrary,
   onNext,
   onSelect,
   index,
@@ -543,9 +540,6 @@ export function Hero({
 }: {
   item: MetaPreview;
   onOpen: () => void;
-  onPlay: () => void;
-  onLibrary: () => void;
-  inLibrary: boolean;
   onNext?: () => void;
   onSelect?: (index: number) => void;
   index?: number;
@@ -764,28 +758,8 @@ export function Hero({
             </div>
             {item.description ? <p className="hero-overview">{item.description}</p> : null}
             <div className="hero-actions">
-              <button type="button" className="btn btn-primary" onClick={onPlay}>
-                <Icon name="play" size={21} />
-                <span>Watch</span>
-              </button>
-              <button
-                type="button"
-                className={`hero-icon-btn${inLibrary ? " is-on" : ""}`}
-                onClick={onLibrary}
-                title={inLibrary ? "Remove from library" : "Add to library"}
-                aria-label={inLibrary ? "Remove from library" : "Add to library"}
-                aria-pressed={inLibrary}
-              >
-                <Icon name="library" size={24} />
-              </button>
-              <button
-                type="button"
-                className="hero-icon-btn"
-                onClick={onOpen}
-                title="More info"
-                aria-label="More info"
-              >
-                <Icon name="info" size={24} />
+              <button type="button" className="btn btn-primary" onClick={onOpen}>
+                <span>Go to details</span>
               </button>
             </div>
           </div>
