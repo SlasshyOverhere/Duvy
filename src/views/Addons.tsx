@@ -614,11 +614,21 @@ export function LocalScrapersPanel() {
 
 /** Full-width addons page (rail route): addons left, scrapers right. */
 export function AddonsPage() {
+  const feedErrors = useMemo(
+    () => [...new Set(cachedFeed()?.addonErrors ?? [])],
+    [],
+  );
   return (
     <div className="page addons-page">
+      {feedErrors.length ? (
+        <div className="notice">
+          <Icon name="info" size={16} />
+          <span>{feedErrors.join(" · ")}</span>
+        </div>
+      ) : null}
       <div className="addons-split">
         <div className="addons-split-main">
-          <AddonsPanel hideScrapers />
+          <AddonsPanel hideScrapers hideFeedErrors />
         </div>
         <div className="addons-split-side">
           <LocalScrapersPanel />
@@ -629,7 +639,13 @@ export function AddonsPage() {
 }
 
 // Addon management lives in Settings, so this is the body without a page shell.
-export function AddonsPanel({ hideScrapers = false }: { hideScrapers?: boolean }) {
+export function AddonsPanel({
+  hideScrapers = false,
+  hideFeedErrors = false,
+}: {
+  hideScrapers?: boolean;
+  hideFeedErrors?: boolean;
+}) {
   const { addons, booting, refreshAddons, notify } = useApp();
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -997,7 +1013,7 @@ export function AddonsPanel({ hideScrapers = false }: { hideScrapers?: boolean }
 
   return (
     <>
-      {feedErrors.length ? (
+      {!hideFeedErrors && feedErrors.length ? (
         <div className="notice">
           <Icon name="info" size={16} />
           <span>{feedErrors.join(" · ")}</span>

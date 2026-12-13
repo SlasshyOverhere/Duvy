@@ -5495,6 +5495,59 @@ input[type="range"]::-webkit-slider-thumb {
   font-size: 0.9rem;
 }
 
+.addons-split .addon-gear {
+  width: 38px;
+  height: 38px;
+}
+
+.addons-split .addon-gear svg {
+  width: 18px;
+  height: 18px;
+}
+
+.addons-split .addon-side {
+  gap: 8px;
+}
+
+.addons-split .addon-side-top {
+  gap: 8px;
+}
+
+.addons-split .addon-side-links {
+  min-height: 0;
+}
+
+.addons-split .addon-card-row .addon-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.addons-split .addon-toolbar-left,
+.addons-split .addon-toolbar-right {
+  flex: 1 1 260px;
+}
+
+.addons-split .addon-filter-select {
+  flex: 1 1 130px;
+  min-width: 0;
+  height: 40px;
+}
+
+.addons-split .addon-toolbar-right .btn {
+  height: 40px;
+}
+
+.addons-split .addon-search {
+  flex: 1 1 150px;
+}
+
+.addons-split .addon-search input {
+  width: 100%;
+  height: 40px;
+}
+
 .addons-split .addon-share {
   height: 38px;
   font-size: 0.85rem;
