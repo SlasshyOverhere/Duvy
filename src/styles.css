@@ -1669,7 +1669,7 @@ button.pill:hover {
   align-items: flex-end;
   justify-content: flex-start;
   /* Tall enough to own the first screen: the first row only peeks in. */
-  height: clamp(42rem, min(80vh, 60vw), 62rem);
+  height: clamp(42rem, min(76vh, 58vw), 60rem);
   /* Full window width: the overlay rail floats over the artwork. */
   margin: 0;
   border-radius: 0;
@@ -1702,7 +1702,7 @@ button.pill:hover {
   width: 100%;
   max-width: 48rem;
   margin: 0;
-  padding: 96px var(--pad) 64px calc(var(--pad) + 96px);
+  padding: 96px var(--pad) 120px calc(var(--pad) + 96px);
   text-align: left;
 }
 
