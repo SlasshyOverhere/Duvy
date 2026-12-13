@@ -530,6 +530,18 @@ pub fn upsert_addon(
     Ok(())
 }
 
+/// The row an install landed on: a variant spelling merges onto the stored
+/// URL, so an exact-URL lookup for the new spelling misses it.
+pub fn find_addon_matching(
+    conn: &Connection,
+    url: &str,
+    addon_id: &str,
+    manifest: &Value,
+) -> Option<StoredAddon> {
+    let stored = existing_addon_url(conn, url, addon_id, manifest)?;
+    list_addons(conn).ok()?.into_iter().find(|a| a.url == stored)
+}
+
 pub fn remove_addon(conn: &Connection, url: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM addons WHERE url = ?1", params![url])?;
     Ok(())

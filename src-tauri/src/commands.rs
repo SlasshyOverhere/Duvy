@@ -533,11 +533,15 @@ fn store_addon(
     db::upsert_addon(&conn, base, &manifest.id, &manifest.name, value)
         .map_err(|e| e.to_string())?;
     let addons = db::list_addons(&conn).map_err(|e| e.to_string())?;
+    // A variant spelling (scheme/www/config path) merges onto the row already
+    // stored, so the exact new URL may not be the stored one.
     let stored = addons
         .iter()
         .find(|a| a.url == base)
+        .cloned()
+        .or_else(|| db::find_addon_matching(&conn, base, &manifest.id, value))
         .ok_or("Addon was not stored")?;
-    Ok(addon_info(stored))
+    Ok(addon_info(&stored))
 }
 
 /// Shared with the Nuvio sync, which installs addons the account carries: the

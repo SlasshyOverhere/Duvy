@@ -212,6 +212,16 @@ fn addon_url_variants_stay_one_entry() {
     assert_eq!(db::list_addons(&conn).unwrap().len(), 2);
     db::upsert_addon(&conn, "https://dup.test/other", "dup", "Dup v2", &v2).expect("new version");
     assert_eq!(db::list_addons(&conn).unwrap().len(), 3);
+
+    // The install hand-back resolves variant spellings to the merged row,
+    // instead of missing on the exact URL the user just pasted.
+    let found = db::find_addon_matching(&conn, "http://www.example.test", "com.example.test", &manifest)
+        .expect("variant spelling resolves");
+    assert_eq!(found.url, "https://example.test");
+    let found = db::find_addon_matching(&conn, "https://dup.test/other", "dup", &json!({ "id": "dup" }))
+        .expect("identity variant resolves");
+    assert_eq!(found.addon_id, "dup");
+    assert!(db::find_addon_matching(&conn, "https://absent.test", "nope", &manifest).is_none());
 }
 
 #[test]
