@@ -1195,8 +1195,8 @@ button.pill:hover {
 }
 
 .row-head h2 {
-  font-size: 1.75rem;
-  font-weight: 600;
+  font-size: 1.6rem;
+  font-weight: 500;
   letter-spacing: -0.012em;
   color: var(--text);
 }
@@ -1424,14 +1424,19 @@ button.pill:hover {
   display: none;
 }
 
+/* Stremio continue captions are the name only, centred under the poster. */
+.home .continue-sub {
+  display: none;
+}
+
 /* One card: the still, then its caption. Hover lifts the still off the row,
    dims it under a light veil and names it in the middle, as the rows do. */
 .continue-item {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  flex: 0 0 224px;
-  width: 224px;
+  flex: 0 0 176px;
+  width: 176px;
 }
 
 .continue-frame {
@@ -6427,8 +6432,8 @@ input[type="range"]::-webkit-slider-thumb {
   }
 
   .continue-item {
-    width: 200px;
-    flex-basis: 200px;
+    width: 168px;
+    flex-basis: 168px;
   }
 
   .episode-open {
@@ -6567,8 +6572,8 @@ input[type="range"]::-webkit-slider-thumb {
   }
 
   .continue-item {
-    width: 176px;
-    flex-basis: 176px;
+    width: 156px;
+    flex-basis: 156px;
   }
 
   .detail-hero {
