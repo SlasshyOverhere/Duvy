@@ -11,7 +11,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./bridge";
 import { rememberedLogo } from "./art";
-import { errorMessage, seasonLabel } from "./format";
+import { errorMessage, firstRegularEpisode, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
 import type {
   AddonInfo,
@@ -1282,6 +1282,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                     (candidate.episode ?? candidate.number) === last.episode,
                 )
               : undefined) ??
+            // No progress: start at the first regular episode, not at a
+            // season-0 special that happens to be listed first.
+            firstRegularEpisode(details.videos) ??
             details.videos[0] ??
             null;
           if (!video) throw new Error("This show has no episodes listed yet.");
@@ -1326,6 +1329,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   details.imdbId,
                   session.season,
                   session.episode,
+                  details.name,
+                  details.year && /^\d{4}/.test(details.year)
+                    ? Number(details.year.slice(0, 4))
+                    : null,
                 )
                 .then((rows) => rows.map(cloudStreamOption))
                 .catch(() => [])
@@ -1453,6 +1460,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   imdbId ?? details?.imdbId ?? null,
                   entry.season,
                   entry.episode,
+                  details?.name ?? entry.name,
+                  details?.year && /^\d{4}/.test(details.year)
+                    ? Number(details.year.slice(0, 4))
+                    : null,
                 )
                 .then((rows) => rows.map(cloudStreamOption))
                 .catch(() => [])

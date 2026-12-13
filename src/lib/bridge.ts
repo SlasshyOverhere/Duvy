@@ -747,18 +747,26 @@ export const api = {
      * The proxy must be stopped when playback ends; `stopStream` does that.
      */
     streamUrl: (id: number) => call<CloudStream>("cloud_stream_url", { id }),
-    /** Drive copies of a title, matched by TMDB/IMDb id, for the source picker. */
+    /**
+     * Drive copies of a title, matched by TMDB/IMDb id, for the source picker.
+     * Title/year ride along as a fallback for metadata with no shared id
+     * (an anime addon's `kitsu:` id carries neither TMDB nor IMDb).
+     */
     streamsFor: (
       metaId: string,
       imdbId?: string | null,
       season?: number | null,
       episode?: number | null,
+      title?: string | null,
+      year?: number | null,
     ) =>
       call<CloudDriveSource[]>("cloud_streams_for", {
         metaId,
         imdbId: imdbId ?? null,
         season: season ?? null,
         episode: episode ?? null,
+        title: title ?? null,
+        year: year ?? null,
       }),
     /** Stops any Cloud stream proxy. Safe when nothing is running. */
     stopStream: () => call<null>("cloud_stop_stream"),

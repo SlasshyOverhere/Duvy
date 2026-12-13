@@ -10,6 +10,7 @@ import {
   airOrder,
   episodeCode,
   episodesUpTo,
+  firstRegularEpisode,
   placeholderGradient,
   progressPercent,
   runtimeLabel,
@@ -84,14 +85,9 @@ function Thumb({
   );
 }
 
-/** The first episode of the default season, so Specials never lead. */
+/** The first regular episode, so Specials never lead. */
 function firstEpisode(details: Details): Video | null {
-  const season = firstSeason(details);
-  return (
-    details.videos
-      .filter((video) => (video.season ?? 1) === season)
-      .sort((a, b) => (a.episode ?? a.number ?? 0) - (b.episode ?? b.number ?? 0))[0] ?? null
-  );
+  return firstRegularEpisode(details.videos) ?? null;
 }
 
 /** The row that opened this page holds the hero: name, art, year, rating, blurb. */
@@ -389,9 +385,13 @@ export function DetailsView({
         candidate.season === seriesProgress?.season &&
         (candidate.episode ?? candidate.number) === seriesProgress?.episode,
     );
-    const start = at < 0 ? 0 : at;
+    // With no progress to resume, Play means the first regular episode:
+    // the queue sorts specials (season 0) first, so taking its head made
+    // Play open S00E01 on shows whose catalogue lists a special first.
     const video =
-      queue.slice(start).find((candidate) => !done(candidate)) ?? firstEpisode(details);
+      at < 0
+        ? (firstEpisode(details) ?? queue[0] ?? null)
+        : (queue.slice(at).find((candidate) => !done(candidate)) ?? firstEpisode(details));
     const entry = video ? progressFor(buildSession(details, video).key) : undefined;
     return {
       video,
@@ -561,6 +561,13 @@ export function DetailsView({
           season: drawer.video?.season ?? null,
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
+          // Title/year let Drive copies match even when this metadata
+          // carries no TMDB/IMDb id (an anime addon's `kitsu:` id).
+          title: details.name,
+          year:
+            details.year && /^\d{4}/.test(details.year)
+              ? Number(details.year.slice(0, 4))
+              : null,
         }
       : null;
 
