@@ -411,23 +411,57 @@ pub fn list_addon_urls(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     rows.collect()
 }
 
+/// Same addon, other spelling: host (www stripped) + manifest id + version.
+/// Catches copies whose URLs differ beyond scheme/port/www, e.g. a reinstall
+/// under a fresh config path on the same host.
+fn addon_identity_key(url: &str, addon_id: &str, manifest: &Value) -> Option<String> {
+    let addon_id = addon_id.trim().to_lowercase();
+    if addon_id.is_empty() {
+        return None;
+    }
+    let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let version = manifest.get("version").and_then(Value::as_str).unwrap_or("");
+    Some(format!("{host}|{addon_id}|{version}"))
+}
+
 /// The stored URL for this addon's identity, when a variant spelling of it
 /// (http/https, www, default port) is already installed.
-fn existing_addon_url(conn: &Connection, normalized: &str) -> Option<String> {
+fn existing_addon_url(
+    conn: &Connection,
+    normalized: &str,
+    addon_id: &str,
+    manifest: &Value,
+) -> Option<String> {
     let key = crate::addons::addon_dedupe_key(normalized);
-    list_addon_urls(conn)
-        .ok()?
-        .into_iter()
-        .find(|u| crate::addons::addon_dedupe_key(u) == key)
+    let existing = list_addons(conn).ok()?;
+    if let Some(found) = existing
+        .iter()
+        .find(|a| crate::addons::addon_dedupe_key(&a.url) == key)
+    {
+        return Some(found.url.clone());
+    }
+    let identity = addon_identity_key(normalized, addon_id, manifest)?;
+    existing
+        .iter()
+        .find(|a| addon_identity_key(&a.url, &a.addon_id, &a.manifest).as_deref() == Some(&identity))
+        .map(|a| a.url.clone())
 }
 
 /// Merge rows a variant spelling slipped in before dedupe existed: the
 /// earliest position wins, later copies are deleted.
 pub fn dedupe_addons(conn: &Connection) -> rusqlite::Result<()> {
-    let mut seen: HashSet<String> = HashSet::new();
-    for url in list_addon_urls(conn)? {
-        if !seen.insert(crate::addons::addon_dedupe_key(&url)) {
-            conn.execute("DELETE FROM addons WHERE url = ?1", params![url])?;
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_identities: HashSet<String> = HashSet::new();
+    for addon in list_addons(conn)? {
+        let url_fresh = seen_urls.insert(crate::addons::addon_dedupe_key(&addon.url));
+        let identity_fresh = addon_identity_key(&addon.url, &addon.addon_id, &addon.manifest)
+            .map_or(true, |key| seen_identities.insert(key));
+        if !url_fresh || !identity_fresh {
+            conn.execute(
+                "DELETE FROM addons WHERE url = ?1",
+                params![addon.url],
+            )?;
         }
     }
     Ok(())
@@ -442,7 +476,8 @@ pub fn upsert_addon(
 ) -> rusqlite::Result<()> {
     // One entry per addon: a variant spelling updates the row already
     // stored (keeping its position and toggle) instead of adding another.
-    let stored_url = existing_addon_url(conn, url).unwrap_or_else(|| url.to_string());
+    let stored_url =
+        existing_addon_url(conn, url, addon_id, manifest).unwrap_or_else(|| url.to_string());
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM addons",
         [],

@@ -197,6 +197,21 @@ fn addon_url_variants_stay_one_entry() {
     assert_eq!(addons.len(), 2);
     assert!(addons.iter().any(|a| a.url == "http://dup.test"));
     assert!(addons.iter().all(|a| a.name != "Dup Again"));
+
+    // Same host + id + version under another path is still the same addon;
+    // a newer version on the same host is not a duplicate.
+    let v2 = json!({ "id": "dup", "version": "2.0.0" });
+    db::upsert_addon(
+        &conn,
+        "https://dup.test/other",
+        "dup",
+        "Dup Other Path",
+        &json!({ "id": "dup" }),
+    )
+    .expect("identity variant");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 2);
+    db::upsert_addon(&conn, "https://dup.test/other", "dup", "Dup v2", &v2).expect("new version");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 3);
 }
 
 #[test]

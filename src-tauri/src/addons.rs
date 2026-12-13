@@ -473,12 +473,19 @@ pub fn addon_dedupe_key(normalized_url: &str) -> String {
         }
         other => other,
     };
+    let mut segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    // Rows stored before URL normalisation may still carry the suffix.
+    if segments.last().is_some_and(|s| s.eq_ignore_ascii_case("manifest.json")) {
+        segments.pop();
+    }
     let mut path = String::new();
-    for segment in url.path().split('/') {
-        if !segment.is_empty() {
-            path.push('/');
-            path.push_str(segment);
-        }
+    for segment in segments {
+        path.push('/');
+        path.push_str(segment);
     }
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -618,6 +625,10 @@ mod tests {
         assert_eq!(
             key("https://example.org:443/a//b"),
             key("https://example.org/a/b")
+        );
+        assert_eq!(
+            addon_dedupe_key("https://example.org/manifest.json"),
+            addon_dedupe_key("https://example.org")
         );
         // A config token in the path is a different install, not a duplicate.
         assert_ne!(
