@@ -274,6 +274,8 @@ select {
 
 .main {
   position: relative;
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -741,7 +743,8 @@ button.pill:hover {
 }
 
 .view {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: clip;
   padding: 0;
@@ -7030,7 +7033,8 @@ input[type="range"]::-webkit-slider-thumb {
 .site-footer {
   position: relative;
   z-index: 1;
-  padding: 6px var(--pad) 14px;
+  flex: none;
+  padding: 6px var(--pad) 12px;
 }
 
 .footer-note {

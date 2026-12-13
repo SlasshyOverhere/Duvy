@@ -258,8 +258,8 @@ function Screen() {
                 ) : null}
               </Suspense>
             </ErrorBoundary>
-            <SiteFooter />
           </main>
+          <SiteFooter />
         </div>
       </div>
       {preview ? (
