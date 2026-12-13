@@ -19,7 +19,7 @@
         "minWidth": 1024,
         "minHeight": 640,
         "center": true,
-        "maximized": true,
+        "fullscreen": true,
         "theme": "Dark",
         "decorations": false,
         "transparent": false,

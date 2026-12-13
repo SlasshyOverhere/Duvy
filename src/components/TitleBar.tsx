@@ -1,10 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  currentMonitor,
-  getCurrentWindow,
-  PhysicalPosition,
-  PhysicalSize,
-} from "@tauri-apps/api/window";
+import { useCallback, useEffect } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "../lib/bridge";
 import { useApp } from "../lib/store";
 import { Icon } from "./ui";
@@ -60,59 +55,24 @@ export function ResizeEdges() {
  * `player` drops fullscreen, which the player already owns.
  */
 export function WindowControls({ variant = "app" }: { variant?: "app" | "player" }) {
-  const { fullscreen, requestFullscreen } = useApp();
-  const [maximized, setMaximized] = useState(false);
-  const savedRect = useRef<{ size: PhysicalSize; pos: PhysicalPosition } | null>(null);
+  const { fullscreen, requestFullscreen, setFullscreen } = useApp();
   const shellControls = variant === "app";
 
-  // Native maximize stops at the work area (above the taskbar), stranding
-  // that strip even when the taskbar is auto-hidden. Ours fills the monitor.
-  const fillMonitor = useCallback(async () => {
-    const win = getCurrentWindow();
-    const monitor = await currentMonitor();
-    if (!monitor) return false;
-    await win.setPosition(new PhysicalPosition(monitor.position.x, monitor.position.y));
-    await win.setSize(new PhysicalSize(monitor.size.width, monitor.size.height));
-    return true;
-  }, []);
-
-  const toggleBig = useCallback(async () => {
-    const win = getCurrentWindow();
-    if (!maximized) {
-      try {
-        const [size, pos] = await Promise.all([win.outerSize(), win.outerPosition()]);
-        savedRect.current = { size, pos };
-      } catch {
-        savedRect.current = null;
-      }
-      if (await fillMonitor()) setMaximized(true);
-    } else {
-      const saved = savedRect.current;
-      if (saved) {
-        await win.setPosition(saved.pos);
-        await win.setSize(saved.size);
-      } else {
-        await win.unmaximize();
-      }
-      setMaximized(false);
-    }
-  }, [maximized, fillMonitor]);
-
-  // The window opens native-maximized; stretch it over the taskbar strip.
+  // The window opens fullscreen (config); adopt that state on mount so the
+  // button icon and the store agree with the actual window.
   useEffect(() => {
     if (!isTauri()) return;
     let alive = true;
-    void (async () => {
-      try {
-        if (await getCurrentWindow().isMaximized()) {
-          if ((await fillMonitor()) && alive) setMaximized(true);
-        }
-      } catch {}
-    })();
+    void getCurrentWindow()
+      .isFullscreen()
+      .then((on) => {
+        if (alive) setFullscreen(on);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [fillMonitor]);
+  }, [setFullscreen]);
 
   const toggleFullscreen = useCallback(async () => {
     // The shared controller drops a repeat and reports a refusal, so a failed
@@ -157,17 +117,6 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
       >
         <svg viewBox="0 0 10 10" aria-hidden="true">
           <path d="M1 5h8" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        className="win-btn win-btn-frame"
-        aria-label={maximized ? "Restore" : "Maximise"}
-        title={maximized ? "Restore" : "Maximise"}
-        onClick={() => void toggleBig().catch(() => {})}
-      >
-        <svg viewBox="0 0 10 10" aria-hidden="true">
-          {maximized ? <path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z" /> : <path d="M1.5 1.5h7v7h-7z" />}
         </svg>
       </button>
       <button
