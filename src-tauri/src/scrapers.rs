@@ -575,6 +575,97 @@ pub async fn scrapers_install(
     install_repo(&state, &url).await
 }
 
+/// Import one scraper file the user picked on disk. Private by design: the
+/// body is stored in the local database under a `local://` repository and
+/// never fetched from anywhere. Re-importing the same name updates it.
+#[tauri::command]
+pub async fn scraper_import_file(
+    name: String,
+    source: String,
+    state: State<'_, AppState>,
+) -> Result<ScraperRepoInfo, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("That file is empty".into());
+    }
+    if source.len() > MAX_SCRIPT_BODY {
+        return Err("That scraper file is too large (2 MiB max)".into());
+    }
+    if !source.contains("getStreams") {
+        return Err("That file does not look like a scraper: no getStreams export found".into());
+    }
+    let display = import_display_name(&name);
+    let id = crate::scrapers::import_slug(&display);
+    let repo_url = format!("local://scrapers/{id}");
+    let script_url = format!("local://scrapers/{id}/{id}.js");
+    let entry = serde_json::json!({
+        "id": id,
+        "name": display,
+        "filename": format!("{id}.js"),
+        "supportedTypes": ["movie", "tv"],
+        "enabled": true,
+    });
+    let manifest = serde_json::json!({ "name": display, "scrapers": [entry.clone()] });
+    {
+        let conn = state.db.conn();
+        db::upsert_scraper_repo(
+            &conn,
+            &repo_url,
+            &display,
+            &manifest,
+            &[(entry, script_url, true)],
+        )
+        .map_err(|e| e.to_string())?;
+        db::set_scraper_script(&conn, &repo_url, &id, source, db::now())
+            .map_err(|e| e.to_string())?;
+    }
+    repo_info(&state, &repo_url)
+}
+
+/// Display name for an imported file: extension off, original case kept.
+pub(crate) fn import_display_name(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    for ext in ["js", "mjs", "cjs"] {
+        if let Some(stem) = lower.strip_suffix(&format!(".{ext}")) {
+            let trimmed = raw[..stem.len()].trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Imported scraper".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// URL-safe id from a display name; distinct files that slug alike share a
+/// repository and the later import replaces the earlier script.
+pub(crate) fn import_slug(display: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in display.chars() {
+        if ch.is_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "imported".to_string()
+    } else {
+        slug
+    }
+}
+
 #[tauri::command]
 pub async fn scrapers_refresh(
     url: String,
@@ -620,6 +711,12 @@ pub async fn scraper_script(
         .is_some_and(|kind| kind == "cloudstream")
     {
         return Err("Cloudstream plugins run on the JVM engine, not the JS worker".into());
+    }
+    // Imported files live only in the local database; there is no URL to fetch.
+    if stored.script_url.starts_with("local://") {
+        return stored
+            .script
+            .ok_or_else(|| "Imported scraper has no stored script".to_string());
     }
     let local = Url::parse(&stored.script_url)
         .ok()

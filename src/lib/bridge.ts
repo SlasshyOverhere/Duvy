@@ -619,6 +619,9 @@ export const api = {
   scrapers: {
     list: () => call<ScraperRepoInfo[]>("scrapers_list"),
     install: (url: string) => call<ScraperRepoInfo>("scrapers_install", { url }),
+    /** Private import: the file body is stored locally and never uploaded. */
+    importFile: (name: string, source: string) =>
+      call<ScraperRepoInfo>("scraper_import_file", { name, source }),
     refresh: (url: string) => call<ScraperRepoInfo>("scrapers_refresh", { url }),
     remove: (url: string) => call<null>("scrapers_remove", { url }),
     setEnabled: (repoUrl: string, id: string, enabled: boolean) =>

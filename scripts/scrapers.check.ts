@@ -232,6 +232,10 @@ check("Rust guards scraper fetch targets", rustScrapers.includes("validate_targe
 check("Rust caps script bodies", rustScrapers.includes("MAX_SCRIPT_BODY"));
 const libRs = read("src-tauri/src/lib.rs");
 check("scraper commands are registered", libRs.includes("scrapers::scraper_http_fetch"));
+check(
+  "private file import command is registered",
+  libRs.includes("scrapers::scraper_import_file"),
+);
 
 // --- CloudStream engine guards ----------------------------------------------
 

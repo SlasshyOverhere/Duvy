@@ -22,7 +22,8 @@ the runtime in `src/lib/scrapers/` and the Rust store in
    `getStreams(tmdbId, mediaType, season, episode)`.
 3. Serve the folder over HTTP (any static host, GitHub, or a LAN server).
 4. In Duvy: **Addons** (left rail) → **Scrapers** panel (right column) →
-   paste the manifest URL → Install → switch the scraper on.
+   paste the manifest URL → Install → switch the scraper on. (Or use
+   **Import file…** to register a single `.js` file privately — next section.)
 5. Test it with the scraper's **Test** bench before publishing.
 
 A runnable starting point lives in
@@ -47,6 +48,18 @@ Limits at install: manifest ≤ 256 KiB. Refreshing a repository re-reads its
 manifest (new scrapers appear, removed ones leave, your on/off choices
 survive). Scripts are cached for a day; scripts served from LAN/local hosts
 are re-read on every use, which makes a local server the fastest dev loop.
+
+### Private scrapers from a single file
+
+No repository? **Import file…** in the Scrapers panel accepts a single
+`.js`/`.mjs`/`.cjs` file (multiple files at once works too). The file is
+read on the device and stored in Duvy's local database under a private
+`local://` repository — it is never uploaded, never re-fetched, and appears
+in the picker like any other scraper, grouped under its file name.
+Re-importing a file with the same base name updates its script in place;
+removing it works exactly like removing a repository. The file still needs
+the contract below (a `getStreams` export, ≤ 2 MiB); the test bench is the
+fastest way to check one before relying on it.
 
 ## The manifest
 

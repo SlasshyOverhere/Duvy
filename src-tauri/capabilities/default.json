@@ -54,6 +54,7 @@
     "allow-addons-refresh",
     "allow-scrapers-list",
     "allow-scrapers-install",
+    "allow-scraper-import-file",
     "allow-scrapers-refresh",
     "allow-scrapers-remove",
     "allow-scrapers-set-enabled",

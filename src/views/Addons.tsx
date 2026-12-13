@@ -170,6 +170,32 @@ export function LocalScrapersPanel() {
     }
   };
 
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  // Private import: the file body is read here and stored locally by Rust;
+  // nothing is uploaded or fetched ever again for this scraper.
+  const importFiles = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setBusy(true);
+    setError(null);
+    for (const file of Array.from(files)) {
+      if (file.size > 2 * 1024 * 1024) {
+        notify(`"${file.name}" is too large (2 MiB max)`, "error");
+        continue;
+      }
+      try {
+        const source = await file.text();
+        const base = file.name.replace(/\.(js|mjs|cjs)$/i, "");
+        const repo = await api.scrapers.importFile(base, source);
+        notify(`${repo.name} imported`);
+      } catch (e) {
+        notify(errorMessage(e), "error");
+      }
+    }
+    await reload();
+    setBusy(false);
+  };
+
   const setEnabled = async (scraper: ScraperInfo, enabled: boolean) => {
     const key = `${scraper.repoUrl}#${scraper.id}`;
     setPendingKey(key);
@@ -431,9 +457,9 @@ export function LocalScrapersPanel() {
         <div className="install-copy">
           <p>
             Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
-            addon server. CloudStream repo.json links work too: those Android plugins run on the
-            bundled JVM engine. Paste a manifest.json or repo.json link, a GitHub repository, or a
-            LAN address from a local dev server, then switch on what you want.
+            addon server. Paste a manifest.json link, a GitHub repository, or a LAN address from a
+            local dev server — or import a single .js file straight from disk for a private scraper
+            nobody else can see. Then switch on what you want.
           </p>
         </div>
         <form
@@ -455,6 +481,26 @@ export function LocalScrapersPanel() {
           <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
             {busy ? "Installing…" : "Install"}
           </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => fileRef.current?.click()}
+          >
+            Import file…
+          </Button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".js,.mjs,.cjs,text/javascript"
+            multiple
+            hidden
+            aria-label="Import a scraper .js file"
+            onChange={(event) => {
+              void importFiles(event.target.files);
+              event.target.value = "";
+            }}
+          />
         </form>
         <p className="install-copy">
           <span>

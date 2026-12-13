@@ -17,6 +17,7 @@ const COMMANDS: &[&str] = &[
     "addons_refresh",
     "scrapers_list",
     "scrapers_install",
+    "scraper_import_file",
     "scrapers_refresh",
     "scrapers_remove",
     "scrapers_set_enabled",

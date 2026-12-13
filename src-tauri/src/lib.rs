@@ -864,6 +864,7 @@ pub fn run() {
             commands::addons_refresh,
             scrapers::scrapers_list,
             scrapers::scrapers_install,
+            scrapers::scraper_import_file,
             scrapers::scrapers_refresh,
             scrapers::scrapers_remove,
             scrapers::scrapers_set_enabled,
