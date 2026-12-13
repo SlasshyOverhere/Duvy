@@ -259,7 +259,7 @@ function Screen() {
               </Suspense>
             </ErrorBoundary>
           </main>
-          <SiteFooter />
+          {route.name === "settings" ? <SiteFooter /> : null}
         </div>
       </div>
       {preview ? (
