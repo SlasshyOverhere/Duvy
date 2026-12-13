@@ -4464,6 +4464,8 @@ input[type="range"]::-webkit-slider-thumb {
 .install-form input,
 .scraper-test input,
 .scraper-test select,
+.scraper-group-select,
+.scraper-group-input,
 .addon-filter-select,
 .addon-search input {
   width: 100%;
@@ -4479,6 +4481,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 .field select,
 .scraper-test select,
+.scraper-group-select,
 .addon-filter-select {
   appearance: none;
   padding-right: 28px;
@@ -4490,6 +4493,7 @@ input[type="range"]::-webkit-slider-thumb {
 
 .field select option,
 .scraper-test select option,
+.scraper-group-select option,
 .addon-filter-select option {
   background: var(--surface-2);
   color: var(--text);
@@ -5133,7 +5137,9 @@ input[type="range"]::-webkit-slider-thumb {
 .scraper-controls {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
 }
 
