@@ -803,6 +803,10 @@ pub struct ScraperHttpRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
+    /// Base64 of the exact request bytes, for binary bodies (sealed RPCs).
+    /// Wins over `body` when both arrive: a text round trip mangles bytes.
+    #[serde(default)]
+    pub body_base64: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -813,6 +817,9 @@ pub struct ScraperHttpResponse {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+    /// Base64 of the exact response bytes. `body` is the lossy UTF-8 view;
+    /// binary replies (sealed/encrypted payloads) only survive via this.
+    pub body_base64: String,
 }
 
 #[tauri::command]
@@ -838,6 +845,26 @@ pub async fn scraper_http_fetch(
     {
         return Err("That scraper request body is too large".into());
     }
+    use base64::Engine as _;
+    let body_bytes: Option<Vec<u8>> = match &request.body_base64 {
+        Some(encoded) => {
+            if encoded.len() > MAX_REQUEST_BODY * 2 {
+                return Err("That scraper request body is too large".into());
+            }
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "That scraper request body is not valid base64".to_string())?,
+            )
+        }
+        None => None,
+    };
+    if body_bytes
+        .as_ref()
+        .is_some_and(|body| body.len() > MAX_REQUEST_BODY)
+    {
+        return Err("That scraper request body is too large".into());
+    }
     let is_head = method == reqwest::Method::HEAD;
     let mut builder = crate::addon_client()
         .request(method, &request.url)
@@ -852,7 +879,9 @@ pub async fn scraper_http_fetch(
             }
         }
     }
-    if let Some(body) = &request.body {
+    if let Some(bytes) = body_bytes {
+        builder = builder.body(bytes);
+    } else if let Some(body) = &request.body {
         builder = builder.body(body.clone());
     }
     let response = builder
@@ -872,11 +901,13 @@ pub async fn scraper_http_fetch(
             })
             .or_insert(text);
     }
-    let body = if is_head {
-        String::new()
+    let (body, body_base64) = if is_head {
+        (String::new(), String::new())
     } else {
         let bytes = crate::read_capped(response, MAX_FETCH_BODY).await?;
-        String::from_utf8_lossy(&bytes).into_owned()
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let body_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        (body, body_base64)
     };
     Ok(ScraperHttpResponse {
         status: status.as_u16(),
@@ -884,6 +915,7 @@ pub async fn scraper_http_fetch(
         url: final_url,
         headers,
         body,
+        body_base64,
     })
 }
 

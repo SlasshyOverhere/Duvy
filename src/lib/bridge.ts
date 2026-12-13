@@ -408,6 +408,7 @@ function readScraperInfo(value: unknown): ScraperInfo {
     enabled: scraper.enabled === true,
     hasScript: scraper.hasScript === true,
     kind: text(scraper.kind) || "js",
+    providerId: textOrNull(scraper.providerId),
   });
 }
 

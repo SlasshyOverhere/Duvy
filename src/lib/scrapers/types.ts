@@ -34,6 +34,8 @@ export interface ScraperHttpRequest {
   method: string;
   headers: Record<string, string>;
   body: string | null;
+  /** Exact bytes as base64; wins over `body` in Rust when present. */
+  bodyBase64?: string | null;
 }
 
 export interface ScraperHttpResponse {
@@ -42,4 +44,6 @@ export interface ScraperHttpResponse {
   url: string;
   headers: Record<string, string>;
   body: string;
+  /** Exact response bytes as base64; `body` alone is a lossy UTF-8 view. */
+  bodyBase64?: string;
 }

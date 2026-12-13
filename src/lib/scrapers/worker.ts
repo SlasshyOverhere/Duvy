@@ -111,16 +111,36 @@ function headersToRecord(input: Headers | [string, string][] | Dict | undefined)
   return out;
 }
 
-async function bodyToText(body: unknown): Promise<string | undefined> {
-  if (body == null) return undefined;
-  if (typeof body === "string") return body;
-  if (body instanceof URLSearchParams) return body.toString();
-  if (body instanceof ArrayBuffer) return new TextDecoder().decode(body);
-  if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body as ArrayBufferView);
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(text: string): Uint8Array {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// Text bodies ride as text; binary bodies (sealed RPC payloads) as base64 so
+// no byte is mangled by a UTF-8 round trip through Rust.
+async function bodyToWire(body: unknown): Promise<{ text?: string; base64?: string }> {
+  if (body == null) return {};
+  if (typeof body === "string") return { text: body };
+  if (body instanceof URLSearchParams) return { text: body.toString() };
+  if (body instanceof ArrayBuffer) return { base64: bytesToBase64(new Uint8Array(body)) };
+  if (ArrayBuffer.isView(body)) {
+    const view = body as ArrayBufferView;
+    return { base64: bytesToBase64(new Uint8Array(view.buffer, view.byteOffset, view.byteLength)) };
+  }
   if (typeof FormData !== "undefined" && body instanceof FormData) {
     throw new Error("FormData request bodies are not supported in Duvy scrapers; send a string body");
   }
-  return String(body);
+  return { text: String(body) };
 }
 
 let probing = false;
@@ -151,7 +171,7 @@ const bridgedFetch: typeof fetch = async (input, init) => {
     url = String(input);
   }
 
-  const text = await bodyToText(body);
+  const wire = await bodyToWire(body);
   const id = nextFetchId++;
   const signal = init?.signal;
   const payload = await new Promise<Dict>((resolvePromise, rejectPromise) => {
@@ -177,7 +197,8 @@ const bridgedFetch: typeof fetch = async (input, init) => {
       url,
       method: method.toUpperCase(),
       headers,
-      body: text,
+      body: wire.text ?? null,
+      bodyBase64: wire.base64 ?? null,
     });
   });
 
@@ -187,13 +208,19 @@ const bridgedFetch: typeof fetch = async (input, init) => {
   for (const [key, value] of Object.entries(rawHeaders)) {
     if (value != null) responseHeaders.set(key, String(value));
   }
-  const bodyText =
-    status === 204 || status === 304 ? null : String(payload.body ?? "");
-  const response = new Response(bodyText, {
-    status: status >= 200 && status <= 599 ? status : 200,
-    statusText: typeof payload.statusText === "string" ? payload.statusText : "",
-    headers: responseHeaders,
-  });
+  const nullBody = status === 204 || status === 304;
+  const bodyBytes =
+    !nullBody && typeof payload.bodyBase64 === "string" && payload.bodyBase64
+      ? base64ToBytes(payload.bodyBase64)
+      : null;
+  const response = new Response(
+    nullBody ? null : bodyBytes ? (bodyBytes.buffer as ArrayBuffer) : String(payload.body ?? ""),
+    {
+      status: status >= 200 && status <= 599 ? status : 200,
+      statusText: typeof payload.statusText === "string" ? payload.statusText : "",
+      headers: responseHeaders,
+    },
+  );
   // A constructed Response reports an empty url; scrapers read the final one.
   try {
     Object.defineProperty(response, "url", {

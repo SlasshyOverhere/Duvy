@@ -103,6 +103,7 @@ interface WorkerReply {
   method?: unknown;
   headers?: unknown;
   body?: unknown;
+  bodyBase64?: unknown;
   response?: unknown;
 }
 
@@ -157,6 +158,7 @@ export function runScraper(
               Object.entries(headers).map(([key, value]) => [key, String(value)]),
             ),
             body: typeof data.body === "string" ? data.body : null,
+            bodyBase64: typeof data.bodyBase64 === "string" ? data.bodyBase64 : null,
           })
           .then((response) => {
             if (!settled) worker.postMessage({ type: "fetch-result", id, response });
