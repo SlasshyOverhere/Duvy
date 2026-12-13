@@ -389,9 +389,13 @@ export function DetailsView({
         candidate.season === seriesProgress?.season &&
         (candidate.episode ?? candidate.number) === seriesProgress?.episode,
     );
-    const start = at < 0 ? 0 : at;
+    // With no progress to resume, Play means the first regular episode:
+    // the queue sorts specials (season 0) first, so taking its head made
+    // Play open S00E01 on shows whose catalogue lists a special first.
     const video =
-      queue.slice(start).find((candidate) => !done(candidate)) ?? firstEpisode(details);
+      at < 0
+        ? (firstEpisode(details) ?? queue[0] ?? null)
+        : (queue.slice(at).find((candidate) => !done(candidate)) ?? firstEpisode(details));
     const entry = video ? progressFor(buildSession(details, video).key) : undefined;
     return {
       video,

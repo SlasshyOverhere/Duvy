@@ -11,7 +11,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./bridge";
 import { rememberedLogo } from "./art";
-import { errorMessage, seasonLabel } from "./format";
+import { airOrder, errorMessage, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
 import type {
   AddonInfo,
@@ -1282,6 +1282,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                     (candidate.episode ?? candidate.number) === last.episode,
                 )
               : undefined) ??
+            // No progress: start at the first regular episode, not at a
+            // season-0 special that happens to be listed first.
+            [...details.videos]
+              .filter((candidate) => (candidate.season ?? 1) > 0)
+              .sort((a, b) => {
+                const [aSeason, aEpisode] = airOrder(a);
+                const [bSeason, bEpisode] = airOrder(b);
+                return aSeason - bSeason || aEpisode - bEpisode;
+              })[0] ??
             details.videos[0] ??
             null;
           if (!video) throw new Error("This show has no episodes listed yet.");
