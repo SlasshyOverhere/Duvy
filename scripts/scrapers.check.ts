@@ -163,9 +163,16 @@ check(
 );
 check(
   "addon list shows five by default with a Show more popup",
-  addonsView.includes("addons.slice(0, 5)") &&
+  addonsView.includes("filteredAddons.slice(0, 5)") &&
     addonsView.includes("list-modal-card") &&
     addonsView.includes("addon-card-row"),
+);
+check(
+  "addon toolbar has filters, add button, and search",
+  addonsView.includes("addon-toolbar") &&
+    addonsView.includes("+ Add addon") &&
+    addonsView.includes("Search addons") &&
+    addonsView.includes("Share addon"),
 );
 
 // --- ESM provider sources load through the transform --------------------------

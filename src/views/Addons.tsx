@@ -622,6 +622,10 @@ export function AddonsPanel() {
   const removeOpener = useRef<HTMLElement | null>(null);
   const [refreshError, setRefreshError] = useState<{ url: string; message: string } | null>(null);
   const [showAllAddons, setShowAllAddons] = useState(false);
+  const [filterMode, setFilterMode] = useState<"installed" | "enabled" | "disabled">("installed");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const installInputRef = useRef<HTMLInputElement | null>(null);
   const addonsTrap = useFocusTrap<HTMLDivElement>(showAllAddons);
 
   useEffect(() => {
@@ -635,6 +639,23 @@ export function AddonsPanel() {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [showAllAddons]);
+
+  const typeOptions = [...new Set(addons.flatMap((addon) => addon.types))];
+  const query = searchQuery.trim().toLowerCase();
+  const filteredAddons = addons.filter(
+    (addon) =>
+      (filterMode === "installed" ||
+        (filterMode === "enabled" ? addon.enabled : !addon.enabled)) &&
+      (typeFilter === "all" || addon.types.includes(typeFilter)) &&
+      (!query ||
+        `${addon.name} ${addon.url} ${addon.description ?? ""}`.toLowerCase().includes(query)),
+  );
+
+  const focusInstall = () => {
+    const el = installInputRef.current;
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => el?.focus({ preventScroll: true }), 250);
+  };
 
   // A failed list reload must not read as a failed action, and must not reject
   // into a `void`ed call.
@@ -723,13 +744,17 @@ export function AddonsPanel() {
 
   const loading = booting || (busy && addons.length === 0);
 
-  const renderAddonCard = (addon: AddonInfo, index: number) => {
+  const renderAddonCard = (addon: AddonInfo, _index: number) => {
           const pending = pendingUrl === addon.url;
           const pendingAny = pendingUrl !== null;
           const confirming = confirmUrl === addon.url;
-          const typeLabel = addon.types
-            .map((type) => type.charAt(0).toUpperCase() + type.slice(1))
-            .join(", ");
+          const typeParts = addon.types.map(
+            (type) => type.charAt(0).toUpperCase() + type.slice(1),
+          );
+          const typeLabel =
+            typeParts.length > 1
+              ? `${typeParts.slice(0, -1).join(", ")} & ${typeParts[typeParts.length - 1]}`
+              : (typeParts[0] ?? "");
           const meta = [
             typeLabel || null,
             ...addon.resources
@@ -745,6 +770,7 @@ export function AddonsPanel() {
               ? addon.configureUrl
               : null;
           const builtin = isBuiltin(addon);
+          const fullIndex = addons.findIndex((entry) => entry.url === addon.url);
 
           return (
             <article
@@ -823,33 +849,50 @@ export function AddonsPanel() {
                   </>
                 ) : (
                   <>
-                    <Button
-                      variant="ghost"
-                      full
-                      disabled={pendingAny}
-                      onClick={() => {
-                        removeOpener.current =
-                          document.activeElement instanceof HTMLElement
-                            ? document.activeElement
-                            : null;
-                        setConfirmUrl(addon.url);
-                      }}
-                    >
-                      {pending ? "Removing…" : "Uninstall"}
-                    </Button>
+                    <div className="addon-side-top">
+                      {configureUrl ? (
+                        <button
+                          type="button"
+                          className="addon-gear"
+                          aria-label={`Configure ${addon.name}`}
+                          title="Configure"
+                          disabled={pendingAny}
+                          onClick={() =>
+                            void openExternal(configureUrl).catch(() =>
+                              notify("Could not open the addon settings", "error"),
+                            )
+                          }
+                        >
+                          <Icon name="settings" size={19} />
+                        </button>
+                      ) : null}
+                      <Button
+                        variant="ghost"
+                        disabled={pendingAny}
+                        onClick={() => {
+                          removeOpener.current =
+                            document.activeElement instanceof HTMLElement
+                              ? document.activeElement
+                              : null;
+                          setConfirmUrl(addon.url);
+                        }}
+                      >
+                        {pending ? "Removing…" : "Uninstall"}
+                      </Button>
+                    </div>
                     <div className="addon-side-links">
                       <CardButton
                         icon="chevron"
                         label={`Move ${addon.name} up`}
                         rotate={-90}
-                        disabled={pendingAny || index === 0}
+                        disabled={pendingAny || fullIndex === 0}
                         onClick={() => void move(addon, -1)}
                       />
                       <CardButton
                         icon="chevron"
                         label={`Move ${addon.name} down`}
                         rotate={90}
-                        disabled={pendingAny || index === addons.length - 1}
+                        disabled={pendingAny || fullIndex === addons.length - 1}
                         onClick={() => void move(addon, 1)}
                       />
                       <CardButton
@@ -858,26 +901,13 @@ export function AddonsPanel() {
                         disabled={pendingAny}
                         onClick={() => void refresh(addon)}
                       />
-                      {configureUrl ? (
-                        <button
-                          type="button"
-                          className="addon-text-link"
-                          onClick={() =>
-                            void openExternal(configureUrl).catch(() =>
-                              notify("Could not open the addon settings", "error"),
-                            )
-                          }
-                        >
-                          Configure
-                        </button>
-                      ) : null}
                       <button
                         type="button"
-                        className="addon-text-link"
+                        className="addon-text-link addon-share"
                         disabled={pendingAny}
                         onClick={() => void copyAddonUrl(addon)}
                       >
-                        Copy link
+                        Share addon
                       </button>
                     </div>
                   </>
@@ -902,6 +932,7 @@ export function AddonsPanel() {
           }}
         >
           <input
+            ref={installInputRef}
             value={url}
             onChange={(event) => {
               setUrl(event.target.value);
@@ -933,7 +964,60 @@ export function AddonsPanel() {
         ) : null}
       </section>
 
+      <div className="addon-toolbar">
+        <div className="addon-toolbar-left">
+          <select
+            className="addon-filter-select"
+            value={filterMode}
+            onChange={(event) =>
+              setFilterMode(event.target.value as "installed" | "enabled" | "disabled")
+            }
+            aria-label="Filter addons by state"
+          >
+            <option value="installed">Installed</option>
+            <option value="enabled">Enabled</option>
+            <option value="disabled">Disabled</option>
+          </select>
+          <select
+            className="addon-filter-select"
+            value={typeFilter}
+            onChange={(event) => setTypeFilter(event.target.value)}
+            aria-label="Filter addons by type"
+          >
+            <option value="all">All</option>
+            {typeOptions.map((type) => (
+              <option key={type} value={type}>
+                {type.charAt(0).toUpperCase() + type.slice(1)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="addon-toolbar-right">
+          <Button variant="primary" onClick={focusInstall}>
+            + Add addon
+          </Button>
+          <div className="addon-search">
+            <Icon name="search" size={15} />
+            <input
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Search addons"
+              aria-label="Search addons"
+              spellCheck={false}
+            />
+          </div>
+        </div>
+      </div>
+
       {loading ? <Loading variant="list" label="Loading addons" /> : null}
+
+      {!loading && addons.length > 0 && filteredAddons.length === 0 ? (
+        <EmptyState
+          icon="search"
+          title="No addons match"
+          body="Try a different search or filter."
+        />
+      ) : null}
 
       {!loading && addons.length === 0 ? (
         <EmptyState
@@ -944,12 +1028,12 @@ export function AddonsPanel() {
       ) : null}
 
       <div className="addon-list">
-        {addons.slice(0, 5).map(renderAddonCard)}
+        {filteredAddons.slice(0, 5).map(renderAddonCard)}
       </div>
-      {addons.length > 5 ? (
+      {filteredAddons.length > 5 ? (
         <div className="scraper-more">
           <Button onClick={() => setShowAllAddons(true)}>
-            Show more ({addons.length - 5} more)
+            Show more ({filteredAddons.length - 5} more)
           </Button>
         </div>
       ) : null}
@@ -967,7 +1051,7 @@ export function AddonsPanel() {
             <div className="list-modal-head">
               <div>
                 <h2>All addons</h2>
-                <p className="addon-count">{addons.length} installed</p>
+                <p className="addon-count">{filteredAddons.length} installed</p>
               </div>
               <button
                 type="button"
@@ -980,7 +1064,7 @@ export function AddonsPanel() {
               </button>
             </div>
             <div className="addon-list list-modal-list">
-              {addons.map(renderAddonCard)}
+              {filteredAddons.map(renderAddonCard)}
             </div>
           </div>
         </div>
