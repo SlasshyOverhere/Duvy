@@ -10,6 +10,7 @@ import {
   airOrder,
   episodeCode,
   episodesUpTo,
+  firstRegularEpisode,
   placeholderGradient,
   progressPercent,
   runtimeLabel,
@@ -84,14 +85,9 @@ function Thumb({
   );
 }
 
-/** The first episode of the default season, so Specials never lead. */
+/** The first regular episode, so Specials never lead. */
 function firstEpisode(details: Details): Video | null {
-  const season = firstSeason(details);
-  return (
-    details.videos
-      .filter((video) => (video.season ?? 1) === season)
-      .sort((a, b) => (a.episode ?? a.number ?? 0) - (b.episode ?? b.number ?? 0))[0] ?? null
-  );
+  return firstRegularEpisode(details.videos) ?? null;
 }
 
 /** The row that opened this page holds the hero: name, art, year, rating, blurb. */
