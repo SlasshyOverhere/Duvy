@@ -1465,29 +1465,6 @@ button.pill:hover {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  filter: brightness(1);
-  transition: filter 0.3s ease-out;
-}
-
-.continue-card:hover > img,
-.continue-card:focus-visible > img {
-  filter: brightness(0.5);
-}
-
-/* The veil is a light wash, not a shadow: it reads as the frame glassing over. */
-.continue-veil {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: none;
-  background: linear-gradient(to bottom right, rgba(255, 255, 255, 0.1), transparent);
-  opacity: 0;
-  transition: opacity 0.5s ease-out;
-}
-
-.continue-card:hover .continue-veil,
-.continue-card:focus-visible .continue-veil {
-  opacity: 1;
 }
 
 /* An unreleased next episode is news, not something to resume. */
@@ -1503,57 +1480,6 @@ button.pill:hover {
   color: #ffffff;
   background: rgba(0, 0, 0, 0.72);
   pointer-events: none;
-}
-
-.continue-hover {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 0 16px;
-  text-align: center;
-  opacity: 0;
-  transform: translateY(16px);
-  transition:
-    opacity 0.3s var(--ease),
-    transform 0.3s var(--ease);
-}
-
-.continue-card:hover .continue-hover,
-.continue-card:focus-visible .continue-hover {
-  opacity: 1;
-  transform: none;
-}
-
-.continue-hover-name {
-  font-size: 0.875rem;
-  font-weight: 700;
-  line-height: 1.25;
-  color: #ffffff;
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-/* A landscape frame is short, so the logo is capped by width too, or a wide
-   wordmark runs the whole card. */
-.continue-hover-logo {
-  max-width: 64%;
-  max-height: 34%;
-  min-height: 0;
-  filter: drop-shadow(0 1px 6px rgba(0, 0, 0, 0.55));
-}
-
-.continue-hover-sub {
-  font-size: 0.75rem;
-  color: rgba(255, 255, 255, 0.8);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
 }
 
 .continue-caption {
@@ -1609,11 +1535,6 @@ button.pill:hover {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-}
-
-.continue-hover {
-  justify-content: flex-end;
-  padding-bottom: 30px;
 }
 
 /* ---------------------------------------------------------------------------

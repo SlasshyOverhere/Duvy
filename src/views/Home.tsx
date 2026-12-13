@@ -400,7 +400,6 @@ export function HomeView() {
               name={entry.name}
               poster={entry.poster}
               background={entry.background}
-              meta={metaById.get(entry.metaId)}
               subtitle={
                 entry.type === "series"
                   ? `${seasonLabel(entry.season, entry.episode)}${
