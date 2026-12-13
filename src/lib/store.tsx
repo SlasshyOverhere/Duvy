@@ -1346,20 +1346,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
         if (!source) {
-          const options =
-            (details.type === item.type ? await early : null) ??
-            (await api.streams({
-              id: details.imdbId ?? details.id,
-              mediaType: details.type,
-              season: session.season,
-              episode: session.episode,
-              imdbId: details.imdbId,
-            }));
-          if (startToken.current !== token) return;
-          // The viewer's own Drive copies ride along as extra sources, so a
-          // remembered or preferred Drive source can win the hunt too.
-          const cloudOptions = isTauri()
-            ? await api.cloud
+          // Addon hunt and Drive lookup run together: the viewer's own Drive
+          // copies ride along as extra sources, so a remembered or preferred
+          // Drive source can win the hunt too, without queueing behind it.
+          const cloudPromise = isTauri()
+            ? api.cloud
                 .streamsFor(
                   details.imdbId ?? details.id,
                   details.imdbId,
@@ -1371,8 +1362,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                     : null,
                 )
                 .then((rows) => rows.map(cloudStreamOption))
-                .catch(() => [])
-            : [];
+                .catch(() => [] as StreamOption[])
+            : Promise.resolve([] as StreamOption[]);
+          const options =
+            (details.type === item.type ? await early : null) ??
+            (await api.streams({
+              id: details.imdbId ?? details.id,
+              mediaType: details.type,
+              season: session.season,
+              episode: session.episode,
+              imdbId: details.imdbId,
+            }));
+          if (startToken.current !== token) return;
+          const cloudOptions = await cloudPromise;
           const allOptions = [...options, ...cloudOptions];
           const found = pickSource(
             allOptions,
@@ -1382,9 +1384,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             rememberedPack(session.key),
           );
           if (!found) throw noSourceError(allOptions);
-          const resolved = await resolveStreamFull(found);
+          // Fall through: a source whose resolve fails (uncached torrent,
+          // dead host) must not end the play when others would work.
+          const tried = new Set<string>([found.url ?? ""]);
+          let resolved: Awaited<ReturnType<typeof resolveStreamFull>> | null = null;
+          let pick = found;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            try {
+              resolved = await resolveStreamFull(pick);
+              break;
+            } catch (error) {
+              if (attempt === 3) throw error;
+              const next = allOptions.find(
+                (option) =>
+                  option.url != null &&
+                  option.url !== pick.url &&
+                  !tried.has(option.url) &&
+                  (option.url.startsWith("http") || option.infoHash),
+              );
+              if (!next) throw error;
+              tried.add(next.url as string);
+              pick = next;
+            }
+          }
+          if (!resolved) throw noSourceError(allOptions);
           url = resolved.url;
-          source = found;
+          source = pick;
           playHeaders = resolved.headers;
           if (resolved.cloudId != null) {
             session = { ...session, cloudId: resolved.cloudId };
