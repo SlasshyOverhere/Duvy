@@ -4223,7 +4223,9 @@ input[type="range"]::-webkit-slider-thumb {
 .field input,
 .field select,
 .field-row input,
-.install-form input {
+.install-form input,
+.scraper-test input,
+.scraper-test select {
   width: 100%;
   min-width: 0;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -4235,7 +4237,8 @@ input[type="range"]::-webkit-slider-thumb {
   transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
 }
 
-.field select {
+.field select,
+.scraper-test select {
   appearance: none;
   padding-right: 28px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23919191' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -4244,7 +4247,8 @@ input[type="range"]::-webkit-slider-thumb {
   cursor: pointer;
 }
 
-.field select option {
+.field select option,
+.scraper-test select option {
   background: var(--surface-2);
   color: var(--text);
 }
@@ -4813,6 +4817,114 @@ input[type="range"]::-webkit-slider-thumb {
   justify-content: flex-end;
   gap: 4px;
   padding-top: 2px;
+}
+
+/* Local scrapers: repository cards reuse the addon layout; each scraper is a
+   row under its repository, with the test bench inline. */
+.scrapers-section {
+  margin-top: 28px;
+}
+
+.scraper-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scraper-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.scraper-row:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.scraper-mark {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  color: var(--faint);
+}
+
+.scraper-mark img {
+  max-width: 36px;
+  max-height: 36px;
+  object-fit: contain;
+}
+
+.scraper-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.scraper-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.scraper-test {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.scraper-test label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.scraper-test input,
+.scraper-test select {
+  min-height: 34px;
+}
+
+.scraper-test input[type="number"] {
+  width: 74px;
+}
+
+.scraper-result {
+  margin-top: 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-width: 72ch;
+}
+
+.scraper-result.is-error {
+  color: var(--danger);
+}
+
+.scraper-logs {
+  margin-top: 8px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* ---------------------------------------------------------------------------

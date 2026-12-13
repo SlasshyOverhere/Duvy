@@ -15,6 +15,7 @@ mod models;
 mod nuvio_sync;
 mod parental;
 mod playback_log;
+mod scrapers;
 mod player;
 mod redact;
 mod secret;
@@ -860,6 +861,14 @@ pub fn run() {
             commands::addons_set_enabled,
             commands::addons_move,
             commands::addons_refresh,
+            scrapers::scrapers_list,
+            scrapers::scrapers_install,
+            scrapers::scrapers_refresh,
+            scrapers::scrapers_remove,
+            scrapers::scrapers_set_enabled,
+            scrapers::scraper_script,
+            scrapers::scraper_http_fetch,
+            scrapers::scraper_normalize,
             commands::home_feed,
             commands::catalog,
             commands::search,

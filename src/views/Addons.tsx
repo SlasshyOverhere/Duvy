@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
 import { api, openExternal } from "../lib/bridge";
+import { runScraper } from "../lib/scrapers/runtime";
+import type { ScraperInfo } from "../lib/scrapers/types";
 import { useApp } from "../lib/store";
 import type { AddonInfo } from "../lib/types";
 import { errorMessage } from "../lib/format";
@@ -79,6 +81,404 @@ function CardButton({
     >
       <Icon name={icon} size={16} style={rotate ? { transform: `rotate(${rotate}deg)` } : undefined} />
     </button>
+  );
+}
+
+type ScraperTestState = {
+  open: boolean;
+  tmdbId: string;
+  mediaType: string;
+  season: string;
+  episode: string;
+  busy: boolean;
+  result: string | null;
+  error: string | null;
+  logs: string[];
+};
+
+const emptyTest = (): ScraperTestState => ({
+  open: false,
+  tmdbId: "",
+  mediaType: "movie",
+  season: "1",
+  episode: "1",
+  busy: false,
+  result: null,
+  error: null,
+  logs: [],
+});
+
+// Local scrapers: Nuvio-format repositories whose JavaScript runs on this
+// device. Same install shape as Nuvio, so a repository URL from there drops
+// straight in.
+function LocalScrapersPanel() {
+  const { scrapers, booting, refreshScrapers, notify } = useApp();
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const [confirmRepoUrl, setConfirmRepoUrl] = useState<string | null>(null);
+  const [tests, setTests] = useState<Record<string, ScraperTestState>>({});
+
+  const reload = () =>
+    refreshScrapers().catch((e: unknown) => notify(errorMessage(e), "error"));
+
+  const install = async (raw: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const repo = await api.scrapers.install(raw.trim());
+      await reload();
+      setUrl("");
+      notify(`${repo.name} installed`);
+    } catch (e) {
+      const message = errorMessage(e);
+      setError(message);
+      notify(message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setEnabled = async (scraper: ScraperInfo, enabled: boolean) => {
+    const key = `${scraper.repoUrl}#${scraper.id}`;
+    setPendingKey(key);
+    try {
+      await api.scrapers.setEnabled(scraper.repoUrl, scraper.id, enabled);
+      await reload();
+    } catch (e) {
+      notify(errorMessage(e), "error");
+    } finally {
+      setPendingKey(null);
+    }
+  };
+
+  const refreshRepo = async (repoUrl: string, name: string) => {
+    setPendingKey(repoUrl);
+    try {
+      await api.scrapers.refresh(repoUrl);
+      await reload();
+      notify(`${name} refreshed`);
+    } catch (e) {
+      notify(errorMessage(e), "error");
+    } finally {
+      setPendingKey(null);
+    }
+  };
+
+  const removeRepo = async (repoUrl: string, name: string) => {
+    setPendingKey(repoUrl);
+    try {
+      await api.scrapers.remove(repoUrl);
+      setConfirmRepoUrl(null);
+      await reload();
+      notify(`${name} removed`);
+    } catch (e) {
+      notify(errorMessage(e), "error");
+    } finally {
+      setPendingKey(null);
+    }
+  };
+
+  const patchTest = (key: string, patch: Partial<ScraperTestState>) =>
+    setTests((current) => ({
+      ...current,
+      [key]: { ...(current[key] ?? emptyTest()), ...patch },
+    }));
+
+  const runTest = async (scraper: ScraperInfo) => {
+    const key = `${scraper.repoUrl}#${scraper.id}`;
+    const state = tests[key] ?? emptyTest();
+    const tmdbId = state.tmdbId.trim();
+    if (!/^\d+$/.test(tmdbId)) {
+      patchTest(key, { error: "Enter a numeric TMDB id to test against." });
+      return;
+    }
+    const season = state.mediaType === "tv" ? Number(state.season) || null : null;
+    const episode = state.mediaType === "tv" ? Number(state.episode) || null : null;
+    patchTest(key, { busy: true, error: null, result: null, logs: [] });
+    try {
+      const source = await api.scrapers.script(scraper.repoUrl, scraper.id);
+      const result = await runScraper(
+        source,
+        { tmdbId, mediaType: state.mediaType, season, episode },
+        { timeoutMs: 60_000 },
+      );
+      const lines = result.streams.slice(0, 5).map((stream) => {
+        const name = typeof stream.name === "string" ? stream.name : "Source";
+        const quality = typeof stream.quality === "string" ? ` · ${stream.quality}` : "";
+        return `${name}${quality}`;
+      });
+      patchTest(key, {
+        busy: false,
+        logs: result.logs,
+        result:
+          result.streams.length === 0
+            ? "No streams returned for this title."
+            : `${result.streams.length} ${result.streams.length === 1 ? "stream" : "streams"}: ${lines.join("; ")}${result.streams.length > 5 ? "; ..." : ""}`,
+      });
+    } catch (e) {
+      patchTest(key, { busy: false, error: errorMessage(e) });
+    }
+  };
+
+  return (
+    <div className="scrapers-section">
+      <section className="install-card">
+        <div className="install-copy">
+          <h2>Local scrapers</h2>
+          <p>
+            Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
+            addon server. Paste a manifest.json link, a GitHub repository, or a LAN address from a
+            local dev server, then switch on the scrapers you want.
+          </p>
+        </div>
+        <form
+          className="install-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && url.trim()) void install(url);
+          }}
+        >
+          <input
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://raw.githubusercontent.com/owner/repo/main/manifest.json"
+            aria-label="Scraper repository URL"
+            aria-invalid={error ? true : undefined}
+            spellCheck={false}
+            disabled={busy}
+          />
+          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
+            {busy ? "Installing…" : "Install"}
+          </Button>
+        </form>
+        <p className="install-copy">
+          <span>
+            Scrapers are third-party programs: they run locally with network access through Duvy,
+            and only ever return stream links. Install only repositories you trust, the same as in
+            Nuvio.
+          </span>
+        </p>
+        {error ? (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </section>
+
+      {booting && scrapers.length === 0 ? (
+        <Loading variant="list" label="Loading scrapers" />
+      ) : null}
+
+      {!booting && scrapers.length === 0 ? (
+        <EmptyState
+          icon="puzzle"
+          title="No local scrapers installed"
+          body="Add a Nuvio scraper repository above and its scrapers join the source picker next to your addons."
+        />
+      ) : null}
+
+      <div className="addon-list">
+        {scrapers.map((repo) => {
+          const confirming = confirmRepoUrl === repo.url;
+          const pending = pendingKey === repo.url;
+          return (
+            <article className="addon-card" key={repo.url}>
+              <div className="addon-logo" aria-hidden="true">
+                <Icon name="puzzle" size={26} />
+              </div>
+              <div className="addon-main">
+                <div className="addon-title">
+                  <h3>{repo.name}</h3>
+                  {repo.version ? <span className="addon-version">v{repo.version}</span> : null}
+                </div>
+                <p className="addon-url" title={repo.url}>
+                  {repo.url}
+                </p>
+                <p className="addon-count">
+                  {repo.scrapers.length}{" "}
+                  {repo.scrapers.length === 1 ? "scraper" : "scrapers"}
+                </p>
+                <ul className="scraper-list">
+                  {repo.scrapers.map((scraper) => {
+                    const key = `${scraper.repoUrl}#${scraper.id}`;
+                    const test = tests[key] ?? emptyTest();
+                    const meta = [
+                      scraper.supportedTypes.length
+                        ? scraper.supportedTypes.join(", ")
+                        : null,
+                      scraper.contentLanguage.length
+                        ? scraper.contentLanguage.join(", ")
+                        : null,
+                      scraper.formats.length ? scraper.formats.join(", ") : null,
+                      scraper.author ? `by ${scraper.author}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <li className="scraper-row" key={key}>
+                        <div className="scraper-mark" aria-hidden="true">
+                          {scraper.logo ? (
+                            <img src={scraper.logo} alt="" />
+                          ) : (
+                            <span>{scraper.name.slice(0, 1)}</span>
+                          )}
+                        </div>
+                        <div className="scraper-main">
+                          <div className="addon-title">
+                            <h3>{scraper.name}</h3>
+                            {scraper.version ? (
+                              <span className="addon-version">v{scraper.version}</span>
+                            ) : null}
+                          </div>
+                          {scraper.description ? (
+                            <p className="addon-desc">{scraper.description}</p>
+                          ) : null}
+                          {meta ? <p className="addon-count">{meta}</p> : null}
+                          {test.open ? (
+                            <div className="scraper-test">
+                              <label>
+                                TMDB id
+                                <input
+                                  value={test.tmdbId}
+                                  onChange={(event) =>
+                                    patchTest(key, { tmdbId: event.target.value })
+                                  }
+                                  placeholder="550"
+                                  inputMode="numeric"
+                                  aria-label={`TMDB id for testing ${scraper.name}`}
+                                />
+                              </label>
+                              <label>
+                                Type
+                                <select
+                                  value={test.mediaType}
+                                  onChange={(event) =>
+                                    patchTest(key, { mediaType: event.target.value })
+                                  }
+                                  aria-label={`Media type for testing ${scraper.name}`}
+                                >
+                                  <option value="movie">Movie</option>
+                                  <option value="tv">TV</option>
+                                </select>
+                              </label>
+                              {test.mediaType === "tv" ? (
+                                <>
+                                  <label>
+                                    Season
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      value={test.season}
+                                      onChange={(event) =>
+                                        patchTest(key, { season: event.target.value })
+                                      }
+                                      aria-label="Season number"
+                                    />
+                                  </label>
+                                  <label>
+                                    Episode
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      value={test.episode}
+                                      onChange={(event) =>
+                                        patchTest(key, { episode: event.target.value })
+                                      }
+                                      aria-label="Episode number"
+                                    />
+                                  </label>
+                                </>
+                              ) : null}
+                              <Button
+                                icon="play"
+                                disabled={test.busy || !test.tmdbId.trim()}
+                                onClick={() => void runTest(scraper)}
+                              >
+                                {test.busy ? "Running…" : "Run"}
+                              </Button>
+                            </div>
+                          ) : null}
+                          {test.error ? (
+                            <p className="scraper-result is-error" role="status">
+                              {test.error}
+                            </p>
+                          ) : null}
+                          {test.result ? (
+                            <p className="scraper-result" role="status">
+                              {test.result}
+                            </p>
+                          ) : null}
+                          {test.logs.length ? (
+                            <pre className="scraper-logs">{test.logs.join("\n")}</pre>
+                          ) : null}
+                        </div>
+                        <div className="scraper-controls">
+                          <Toggle
+                            checked={scraper.enabled}
+                            label={`${scraper.enabled ? "Disable" : "Enable"} ${scraper.name}`}
+                            disabled={pendingKey !== null}
+                            onChange={(value) => void setEnabled(scraper, value)}
+                          />
+                          <Button
+                            icon={test.open ? "x" : "play"}
+                            disabled={pendingKey === key}
+                            onClick={() =>
+                              patchTest(key, { open: !test.open, error: null, result: null })
+                            }
+                          >
+                            {test.open ? "Close" : "Test"}
+                          </Button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+              <div className="addon-actions">
+                {confirming ? (
+                  <>
+                    <Button
+                      variant="danger"
+                      icon="trash"
+                      disabled={pendingKey !== null}
+                      onClick={() => void removeRepo(repo.url, repo.name)}
+                    >
+                      {pending ? "Removing…" : "Remove"}
+                    </Button>
+                    <Button
+                      disabled={pendingKey !== null}
+                      onClick={() => setConfirmRepoUrl(null)}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <CardButton
+                      icon="refresh"
+                      label={`Refresh ${repo.name}`}
+                      disabled={pendingKey !== null}
+                      onClick={() => void refreshRepo(repo.url, repo.name)}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn danger"
+                      aria-label={`Remove ${repo.name}`}
+                      disabled={pendingKey !== null}
+                      onClick={() => setConfirmRepoUrl(repo.url)}
+                    >
+                      <Icon name="trash" size={17} />
+                    </button>
+                  </>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -375,10 +775,13 @@ export function AddonsPanel() {
         })}
       </div>
 
+      <LocalScrapersPanel />
+
       <footer className="page-note">
         <Icon name="info" size={15} />
         <span>
-          Stream addons supply the sources. Debrid keys and media servers are set up in Settings.
+          Stream addons and local scrapers supply the sources. Debrid keys and media servers are
+          set up in Settings.
         </span>
       </footer>
     </>

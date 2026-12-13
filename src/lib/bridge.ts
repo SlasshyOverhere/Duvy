@@ -21,6 +21,12 @@ import type {
   DownloadJob,
 } from "./cloud/types";
 import type {
+  ScraperHttpRequest,
+  ScraperHttpResponse,
+  ScraperInfo,
+  ScraperRepoInfo,
+} from "./scrapers/types";
+import type {
   AddonInfo,
   AppInfo,
   CastMember,
@@ -373,6 +379,50 @@ function readPerson(value: unknown): PersonDetails {
   });
 }
 
+function readHeaders(value: unknown): Record<string, string> | null {
+  const headers = dict(value);
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(headers)) {
+    if (Object.keys(out).length >= 20) break;
+    if (typeof entry === "string" && entry && !/[\r\n]/.test(entry)) out[key] = entry;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function readScraperInfo(value: unknown): ScraperInfo {
+  const scraper = dict(value);
+  return shaped<ScraperInfo>(scraper, {
+    repoUrl: text(scraper.repoUrl),
+    id: text(scraper.id),
+    name: text(scraper.name),
+    description: textOrNull(scraper.description),
+    version: textOrNull(scraper.version),
+    author: textOrNull(scraper.author),
+    supportedTypes: strings(scraper.supportedTypes),
+    filename: text(scraper.filename),
+    scriptUrl: text(scraper.scriptUrl),
+    logo: imageOrNull(scraper.logo),
+    contentLanguage: strings(scraper.contentLanguage),
+    formats: strings(scraper.formats),
+    enabled: scraper.enabled === true,
+    hasScript: scraper.hasScript === true,
+  });
+}
+
+function readScraperRepos(value: unknown): ScraperRepoInfo[] {
+  return arr(value)
+    .map((entry) => {
+      const repo = dict(entry);
+      return shaped<ScraperRepoInfo>(repo, {
+        url: text(repo.url),
+        name: text(repo.name),
+        version: textOrNull(repo.version),
+        scrapers: arr(repo.scrapers).map(readScraperInfo),
+      });
+    })
+    .filter((repo) => repo.url);
+}
+
 function readStreams(value: unknown): StreamOption[] {
   return arr(value)
     .filter((entry) => Boolean(entry) && typeof entry === "object")
@@ -396,6 +446,7 @@ function readStreams(value: unknown): StreamOption[] {
         cached: stream.cached === true,
         playable: stream.playable === true,
         score: num(stream.score),
+        headers: readHeaders(stream.headers),
       });
     });
 }
@@ -447,6 +498,10 @@ const readers: Record<string, (value: unknown) => unknown> = {
   meta_details: readDetails,
   person_details: readPerson,
   streams: readStreams,
+  scraper_normalize: readStreams,
+  scrapers_list: readScraperRepos,
+  scrapers_install: (value) => readScraperRepos([value])[0] ?? null,
+  scrapers_refresh: (value) => readScraperRepos([value])[0] ?? null,
   subtitles: readSubtitles,
   library_list: readLibrary,
   progress_list: readProgressList,
@@ -555,6 +610,44 @@ export const api = {
     /** Only after the user asks: download, install, restart. */
     /** Downloads and installs, then the installer restarts the app. */
     install: () => call<null>("update_install"),
+  },
+
+  scrapers: {
+    list: () => call<ScraperRepoInfo[]>("scrapers_list"),
+    install: (url: string) => call<ScraperRepoInfo>("scrapers_install", { url }),
+    refresh: (url: string) => call<ScraperRepoInfo>("scrapers_refresh", { url }),
+    remove: (url: string) => call<null>("scrapers_remove", { url }),
+    setEnabled: (repoUrl: string, id: string, enabled: boolean) =>
+      call<null>("scrapers_set_enabled", { repoUrl, id, enabled }),
+    /** The script body, fetched and cached by Rust; LAN scripts re-read fresh. */
+    script: (repoUrl: string, id: string) =>
+      call<string>("scraper_script", { repoUrl, id }),
+    /** The guarded HTTP round trip behind a scraper worker's fetch(). */
+    httpFetch: async (request: ScraperHttpRequest): Promise<ScraperHttpResponse> => {
+      if (!isTauri()) {
+        // Browser preview: the page's own fetch, CORS rules and all.
+        const response = await fetch(request.url, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body ?? undefined,
+        });
+        const headers: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          headers[key] = value;
+        });
+        return {
+          status: response.status,
+          statusText: response.statusText,
+          url: response.url,
+          headers,
+          body: await response.text(),
+        };
+      }
+      return call<ScraperHttpResponse>("scraper_http_fetch", { request });
+    },
+    /** Rank raw provider records with the same rules addon streams get. */
+    normalize: (label: string, streams: Record<string, unknown>[]) =>
+      call<StreamOption[]>("scraper_normalize", { label, streams }),
   },
 
   addons: {

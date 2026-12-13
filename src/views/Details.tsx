@@ -542,7 +542,13 @@ export function DetailsView({
         session = { ...session, cloudId: resolved.cloudId };
         if (settings?.autoResume && resolved.startAt != null) resume = resolved.startAt;
       }
-      const opened = await playRequest({ url, title, startAt: resume, session });
+      const opened = await playRequest({
+        url,
+        title,
+        startAt: resume,
+        session,
+        headers: resolved.headers ?? stream.headers ?? undefined,
+      });
       if (!opened) return;
       rememberSource(session.key, stream);
       // Only close once playback is actually opening, so a failed source can be
@@ -561,6 +567,7 @@ export function DetailsView({
           season: drawer.video?.season ?? null,
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
+          tmdbId: details.tmdbId,
         }
       : null;
 

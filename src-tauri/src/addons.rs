@@ -232,6 +232,9 @@ pub struct Stream {
     pub external_url: Option<String>,
     #[serde(default)]
     pub behavior_hints: Option<Value>,
+    /// Playback headers (local scrapers attach Referer and friends).
+    #[serde(default)]
+    pub headers: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

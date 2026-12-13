@@ -1,0 +1,256 @@
+// Scraper worker: runs one Nuvio-compatible script in a Web Worker.
+//
+// A worker has no DOM and no Tauri bridge, which is the point: script code
+// gets fetch (below), cheerio, crypto-js and timers, and nothing else. The
+// parent page answers fetch requests through Rust's guarded HTTP client, so
+// CORS never applies and the SSRF rules hold for scraper traffic too.
+import * as cheerio from "cheerio";
+import CryptoJS from "crypto-js";
+
+type Dict = Record<string, unknown>;
+
+interface Scope {
+  onmessage: ((event: MessageEvent) => void) | null;
+  postMessage(message: unknown): void;
+  importScripts(...urls: string[]): void;
+  fetch: typeof fetch;
+  console: Console;
+  CryptoJS: typeof CryptoJS;
+  require: (name: string) => unknown;
+  module: { exports: Dict };
+  exports: Dict;
+  global: Scope;
+  getStreams?: unknown;
+  [key: string]: unknown;
+}
+
+const scope = self as unknown as Scope;
+
+const MAX_LOGS = 200;
+let logLines = 0;
+
+function formatLog(args: unknown[]): string {
+  return args
+    .map((arg) => {
+      if (typeof arg === "string") return arg;
+      if (arg instanceof Error) return arg.message;
+      try {
+        return String(arg);
+      } catch {
+        return "";
+      }
+    })
+    .join(" ")
+    .slice(0, 500);
+}
+
+function capture(level: string) {
+  return (...args: unknown[]) => {
+    if (logLines >= MAX_LOGS) return;
+    logLines += 1;
+    scope.postMessage({ type: "log", text: `${level}: ${formatLog(args)}` });
+  };
+}
+
+// Script console output goes to the parent as test logs; it never reaches the
+// app console, so a chatty scraper cannot flood the real one.
+scope.console = {
+  log: capture("log"),
+  info: capture("info"),
+  warn: capture("warn"),
+  error: capture("error"),
+  debug: capture("debug"),
+} as Console;
+
+// The modules Nuvio preloads for its Hermes runtime. Built provider files
+// call require("cheerio-without-node-native") and require("crypto-js") and
+// read them through esbuild's __toESM interop, so the cheerio entry carries
+// both the named exports and a default pointing at itself.
+const cheerioModule = { ...cheerio, default: cheerio };
+const availableModules: Record<string, unknown> = {
+  cheerio,
+  "cheerio-without-node-native": cheerioModule,
+  "crypto-js": CryptoJS,
+};
+
+scope.require = (name: string) => {
+  if (name in availableModules) return availableModules[name];
+  throw new Error(
+    `Module "${name}" is not available in Duvy's scraper runtime (available: cheerio-without-node-native, crypto-js)`,
+  );
+};
+scope.CryptoJS = CryptoJS;
+scope.global = scope;
+
+interface PendingFetch {
+  resolve: (value: Dict) => void;
+  reject: (error: Error) => void;
+}
+
+const pending = new Map<number, PendingFetch>();
+let nextFetchId = 1;
+
+function headersToRecord(input: Headers | [string, string][] | Dict | undefined): Dict {
+  const out: Dict = {};
+  if (!input) return out;
+  if (input instanceof Headers) {
+    input.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const [key, value] of input) out[String(key)] = String(value);
+    return out;
+  }
+  for (const [key, value] of Object.entries(input)) {
+    if (value != null) out[key] = String(value);
+  }
+  return out;
+}
+
+async function bodyToText(body: unknown): Promise<string | undefined> {
+  if (body == null) return undefined;
+  if (typeof body === "string") return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(body);
+  if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body as ArrayBufferView);
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    throw new Error("FormData request bodies are not supported in Duvy scrapers; send a string body");
+  }
+  return String(body);
+}
+
+/** fetch() backed by the parent page: every request round-trips to Rust. */
+const bridgedFetch: typeof fetch = async (input, init) => {
+  let url: string;
+  let method = init?.method ?? "GET";
+  let headers = headersToRecord(
+    init?.headers as Headers | [string, string][] | Dict | undefined,
+  );
+  let body = init?.body as unknown;
+
+  if (typeof input === "string") {
+    url = input;
+  } else if (input instanceof URL) {
+    url = input.href;
+  } else if (input instanceof Request) {
+    url = input.url;
+    method = init?.method ?? input.method;
+    if (!init?.headers) headers = headersToRecord(input.headers);
+    if (body == null && method !== "GET" && method !== "HEAD") {
+      body = await input.clone().text();
+    }
+  } else {
+    url = String(input);
+  }
+
+  const text = await bodyToText(body);
+  const id = nextFetchId++;
+  const signal = init?.signal;
+  const payload = await new Promise<Dict>((resolvePromise, rejectPromise) => {
+    const fail = (error: Error) => {
+      pending.delete(id);
+      rejectPromise(error);
+    };
+    pending.set(id, { resolve: resolvePromise, reject: fail });
+    if (signal) {
+      if (signal.aborted) {
+        fail(new Error("The request was aborted"));
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => fail(new Error("The request was aborted")),
+        { once: true },
+      );
+    }
+    scope.postMessage({
+      type: "fetch",
+      id,
+      url,
+      method: method.toUpperCase(),
+      headers,
+      body: text,
+    });
+  });
+
+  const status = typeof payload.status === "number" ? payload.status : 200;
+  const responseHeaders = new Headers();
+  const rawHeaders = (payload.headers ?? {}) as Dict;
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value != null) responseHeaders.set(key, String(value));
+  }
+  const bodyText =
+    status === 204 || status === 304 ? null : String(payload.body ?? "");
+  const response = new Response(bodyText, {
+    status: status >= 200 && status <= 599 ? status : 200,
+    statusText: typeof payload.statusText === "string" ? payload.statusText : "",
+    headers: responseHeaders,
+  });
+  // A constructed Response reports an empty url; scrapers read the final one.
+  try {
+    Object.defineProperty(response, "url", {
+      value: typeof payload.url === "string" ? payload.url : url,
+      configurable: true,
+    });
+  } catch {
+    // The constructor's url stands; headers still carry the redirect trail.
+  }
+  return response;
+};
+
+scope.fetch = bridgedFetch;
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name;
+  return String(error);
+}
+
+async function run(source: string, args: unknown[]): Promise<void> {
+  scope.module = { exports: {} };
+  scope.exports = scope.module.exports;
+  const blob = new Blob([source], { type: "text/javascript" });
+  const scriptUrl = URL.createObjectURL(blob);
+  try {
+    scope.importScripts(scriptUrl);
+  } finally {
+    URL.revokeObjectURL(scriptUrl);
+  }
+  const exported = scope.module.exports.getStreams;
+  const fn = typeof exported === "function" ? exported : scope.getStreams;
+  if (typeof fn !== "function") {
+    throw new Error(
+      "This script does not export getStreams(tmdbId, mediaType, season, episode)",
+    );
+  }
+  const result = await (fn as (...values: unknown[]) => unknown)(...args);
+  // Only plain data crosses back: functions and class instances drop out here
+  // instead of failing the structured clone on the way.
+  const streams: unknown = result == null ? [] : JSON.parse(JSON.stringify(result));
+  scope.postMessage({ type: "done", streams });
+}
+
+scope.onmessage = (event: MessageEvent) => {
+  const data = (event.data ?? {}) as Dict;
+  if (data.type === "fetch-result") {
+    const id = Number(data.id);
+    pending.get(id)?.resolve((data.response ?? {}) as Dict);
+    pending.delete(id);
+    return;
+  }
+  if (data.type === "fetch-error") {
+    const id = Number(data.id);
+    pending.get(id)?.reject(new Error(String(data.message ?? "Request failed")));
+    pending.delete(id);
+    return;
+  }
+  if (data.type === "run") {
+    logLines = 0;
+    run(String(data.source ?? ""), Array.isArray(data.args) ? data.args : [])
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        scope.postMessage({ type: "error", message: errorMessage(error) });
+      });
+  }
+};

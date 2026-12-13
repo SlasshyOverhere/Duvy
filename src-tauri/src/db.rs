@@ -247,7 +247,32 @@ CREATE TABLE IF NOT EXISTS cloud_notifications (
 );
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+// Local scrapers: Nuvio-format plugin repositories. The manifest entry JSON
+// rides along whole (descriptions, logos, formats); the script body is cached
+// beside it so a title lookup never waits on the repository host twice.
+const V7: &str = r#"
+CREATE TABLE IF NOT EXISTS scraper_repos (
+  url          TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  manifest     TEXT NOT NULL,
+  position     INTEGER NOT NULL DEFAULT 0,
+  installed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scrapers (
+  repo_url   TEXT NOT NULL REFERENCES scraper_repos(url) ON DELETE CASCADE,
+  id         TEXT NOT NULL,
+  entry      TEXT NOT NULL,
+  script_url TEXT NOT NULL,
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  script     TEXT,
+  fetched_at INTEGER,
+  position   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (repo_url, id)
+);
+CREATE INDEX IF NOT EXISTS idx_scrapers_repo ON scrapers(repo_url, position);
+"#;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);
@@ -454,6 +479,191 @@ pub fn move_addon(conn: &Connection, url: &str, delta: i32) -> rusqlite::Result<
         params![urls[target], index as i64],
     )?;
     tx.commit()
+}
+
+// ---------------------------------------------------------------------------
+// Local scrapers
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredScraperRepo {
+    pub url: String,
+    pub name: String,
+    pub manifest: Value,
+    pub position: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredScraper {
+    pub repo_url: String,
+    pub id: String,
+    pub entry: Value,
+    pub script_url: String,
+    pub enabled: bool,
+    pub script: Option<String>,
+    pub fetched_at: Option<i64>,
+    pub position: i64,
+}
+
+fn stored_scraper_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredScraper> {
+    let repo_url: String = row.get(0)?;
+    let entry: String = row.get(2)?;
+    let entry = serde_json::from_str(&entry).unwrap_or_else(|_| {
+        eprintln!("[scrapers] corrupt entry for {}", crate::redact::url(&repo_url));
+        Value::Null
+    });
+    Ok(StoredScraper {
+        repo_url,
+        id: row.get(1)?,
+        entry,
+        script_url: row.get(3)?,
+        enabled: row.get::<_, i64>(4)? != 0,
+        script: row.get(5)?,
+        fetched_at: row.get(6)?,
+        position: row.get(7)?,
+    })
+}
+
+const SCRAPER_SELECT: &str =
+    "SELECT repo_url, id, entry, script_url, enabled, script, fetched_at, position FROM scrapers";
+
+/// Repositories in install order, each with its scrapers in manifest order.
+pub fn list_scraper_repos(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<(StoredScraperRepo, Vec<StoredScraper>)>> {
+    let mut repo_rows = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT url, name, manifest, position FROM scraper_repos ORDER BY position, name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let url: String = row.get(0)?;
+            let manifest: String = row.get(2)?;
+            let manifest = serde_json::from_str(&manifest).unwrap_or_else(|_| {
+                eprintln!("[scrapers] corrupt manifest for {}", crate::redact::url(&url));
+                Value::Null
+            });
+            Ok(StoredScraperRepo {
+                url,
+                name: row.get(1)?,
+                manifest,
+                position: row.get(3)?,
+            })
+        })?;
+        for row in rows {
+            repo_rows.push(row?);
+        }
+    }
+    let mut repos = Vec::new();
+    for repo in repo_rows {
+        let mut stmt =
+            conn.prepare(&format!("{SCRAPER_SELECT} WHERE repo_url = ?1 ORDER BY position, id"))?;
+        let rows = stmt.query_map(params![repo.url], stored_scraper_from_row)?;
+        let mut found = Vec::new();
+        for row in rows {
+            found.push(row?);
+        }
+        repos.push((repo, found));
+    }
+    Ok(repos)
+}
+
+pub fn get_scraper(
+    conn: &Connection,
+    repo_url: &str,
+    id: &str,
+) -> rusqlite::Result<Option<StoredScraper>> {
+    conn.query_row(
+        &format!("{SCRAPER_SELECT} WHERE repo_url = ?1 AND id = ?2"),
+        params![repo_url, id],
+        stored_scraper_from_row,
+    )
+    .optional()
+}
+
+/// Install or refresh one repository. An existing scraper keeps its on/off
+/// choice, and its cached script survives while the script URL is unchanged.
+pub fn upsert_scraper_repo(
+    conn: &Connection,
+    url: &str,
+    name: &str,
+    manifest: &Value,
+    entries: &[(Value, String, bool)],
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM scraper_repos",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO scraper_repos (url, name, manifest, position, installed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(url) DO UPDATE SET name = ?2, manifest = ?3",
+        params![url, name, serde_json::to_string(manifest).unwrap_or_default(), position, now()],
+    )?;
+    let mut kept: Vec<String> = Vec::new();
+    for (slot, (entry, script_url, manifest_enabled)) in entries.iter().enumerate() {
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if id.is_empty() {
+            continue;
+        }
+        kept.push(id.clone());
+        tx.execute(
+            "INSERT INTO scrapers (repo_url, id, entry, script_url, enabled, script, fetched_at, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)
+             ON CONFLICT(repo_url, id) DO UPDATE SET
+               entry = ?3,
+               script_url = ?4,
+               position = ?6,
+               script = CASE WHEN scrapers.script_url = ?4 THEN scrapers.script ELSE NULL END,
+               fetched_at = CASE WHEN scrapers.script_url = ?4 THEN scrapers.fetched_at ELSE NULL END",
+            params![
+                url,
+                id,
+                serde_json::to_string(entry).unwrap_or_default(),
+                script_url,
+                *manifest_enabled as i64,
+                slot as i64,
+            ],
+        )?;
+    }
+    // Entries the refreshed manifest no longer carries leave with it.
+    tx.execute(
+        "DELETE FROM scrapers WHERE repo_url = ?1 AND id NOT IN (SELECT value FROM json_each(?2))",
+        params![url, serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into())],
+    )?;
+    tx.commit()
+}
+
+pub fn remove_scraper_repo(conn: &Connection, url: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM scrapers WHERE repo_url = ?1", params![url])?;
+    conn.execute("DELETE FROM scraper_repos WHERE url = ?1", params![url])?;
+    Ok(())
+}
+
+pub fn set_scraper_enabled(conn: &Connection, repo_url: &str, id: &str, enabled: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE scrapers SET enabled = ?3 WHERE repo_url = ?1 AND id = ?2",
+        params![repo_url, id, enabled as i64],
+    )?;
+    Ok(())
+}
+
+pub fn set_scraper_script(
+    conn: &Connection,
+    repo_url: &str,
+    id: &str,
+    script: &str,
+    fetched_at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE scrapers SET script = ?3, fetched_at = ?4 WHERE repo_url = ?1 AND id = ?2",
+        params![repo_url, id, script, fetched_at],
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

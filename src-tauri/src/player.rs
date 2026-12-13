@@ -142,6 +142,9 @@ pub struct PlayRequest {
     pub start_at: Option<f64>,
     #[serde(default)]
     pub session: Option<PlaybackSession>,
+    /// Per-source playback headers from a local scraper (Referer, cookie...).
+    #[serde(default)]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 pub struct Player {
@@ -819,6 +822,20 @@ impl Player {
             let _ = init.set_option("dither-depth", "auto");
             let _ = init.set_option("force-media-title", request.title.as_str());
             let _ = init.set_option("user-agent", "Mozilla/5.0 Duvy/0.1");
+            // A scraper's own headers ride along as mpv open options, so they
+            // apply to the first load and every reconnect of this source.
+            if let Some(headers) = crate::streams::sanitize_header_map(request.headers.as_ref()) {
+                if let Some((_, agent)) = headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+                {
+                    let _ = init.set_option("user-agent", agent.as_str());
+                }
+                let fields = crate::streams::http_header_fields(&headers);
+                if !fields.is_empty() {
+                    let _ = init.set_option("http-header-fields", fields.as_str());
+                }
+            }
             // Resume is an open option, not a loadfile one: mpv answers
             // `loadfile url replace "start=..."` with "invalid parameter".
             if let Some(start) = request.start_at.filter(|value| *value > 5.0) {

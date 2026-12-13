@@ -1,0 +1,686 @@
+//! Local scrapers: Nuvio-format plugin repositories.
+//!
+//! A repository is a `manifest.json` holding `scrapers[]` entries, each with a
+//! JavaScript file that exports `getStreams(tmdbId, mediaType, season,
+//! episode)`. The scripts run on this device (in the web worker sandbox, see
+//! `src/lib/scrapers/`), never on a server Duvy chooses: the user installs the
+//! repository URL, exactly as in Nuvio, and the same files work in both apps.
+
+use crate::commands::validate_target;
+use crate::db::{self, StoredScraper};
+use crate::streams::StreamOption;
+use crate::AppState;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use tauri::State;
+use url::Url;
+
+const MAX_MANIFEST_BODY: usize = 256 * 1024;
+const MAX_SCRIPT_BODY: usize = 2 * 1024 * 1024;
+const MAX_FETCH_BODY: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
+/// A cached script is reused for a day; a LAN dev script is always re-read,
+/// since editing it locally is the whole point of that setup.
+const SCRIPT_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// Manifest models
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default, alias = "supported_types", alias = "types")]
+    pub supported_types: Vec<String>,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub formats: Vec<String>,
+    #[serde(default)]
+    pub logo: Option<String>,
+    #[serde(default, alias = "content_language")]
+    pub content_language: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoManifest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub scrapers: Vec<ScraperEntry>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperInfo {
+    pub repo_url: String,
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub supported_types: Vec<String>,
+    pub filename: String,
+    pub script_url: String,
+    pub logo: Option<String>,
+    pub content_language: Vec<String>,
+    pub formats: Vec<String>,
+    pub enabled: bool,
+    pub has_script: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperRepoInfo {
+    pub url: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub scrapers: Vec<ScraperInfo>,
+}
+
+fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
+    let entry: ScraperEntry = ScraperEntry::deserialize(&stored.entry).unwrap_or_default();
+    let mut supported = entry.supported_types;
+    if supported.is_empty() {
+        supported = vec!["movie".into(), "tv".into()];
+    }
+    ScraperInfo {
+        repo_url: stored.repo_url.clone(),
+        id: stored.id.clone(),
+        name: if entry.name.trim().is_empty() {
+            stored.id.clone()
+        } else {
+            entry.name
+        },
+        description: entry.description,
+        version: entry.version,
+        author: entry.author,
+        supported_types: supported,
+        filename: entry.filename,
+        script_url: stored.script_url.clone(),
+        logo: entry
+            .logo
+            .filter(|url| !crate::addons::outbound_url_blocked(url)),
+        content_language: entry.content_language,
+        formats: entry.formats,
+        enabled: stored.enabled,
+        has_script: stored.script.is_some(),
+    }
+}
+
+fn repo_info(state: &AppState, url: &str) -> Result<ScraperRepoInfo, String> {
+    let conn = state.db.conn();
+    let repos = db::list_scraper_repos(&conn).map_err(|e| e.to_string())?;
+    let (repo, scrapers) = repos
+        .into_iter()
+        .find(|(repo, _)| repo.url == url)
+        .ok_or("That scraper repository is not installed")?;
+    let manifest = RepoManifest::deserialize(&repo.manifest).unwrap_or_default();
+    Ok(ScraperRepoInfo {
+        url: repo.url,
+        name: repo.name,
+        version: manifest.version,
+        scrapers: scrapers.iter().map(scraper_info).collect(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// URL handling: every spelling Nuvio users paste
+// ---------------------------------------------------------------------------
+
+fn looks_local(input: &str) -> bool {
+    let host = input.split('/').next().unwrap_or("");
+    crate::addons::is_local_host(host) || !host.contains('.')
+}
+
+fn clean_url(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
+/// Manifest candidates for anything a user might paste: a raw GitHub file URL,
+/// a repository page, a blob page, a jsDelivr file, a plain directory, or a
+/// LAN dev-server address. Order matters only for GitHub pages (main, master).
+pub fn candidate_manifest_urls(input: &str) -> Vec<String> {
+    let raw = input.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // `owner/repo` shorthand, the way Nuvio and Kino accept it.
+    let raw_owned;
+    let raw: &str = if !raw.contains("://") {
+        let first = raw.split('/').next().unwrap_or("");
+        let segments = raw.split('/').count();
+        if segments >= 2
+            && !first.contains('.')
+            && !first.contains(':')
+            && !raw.ends_with(".json")
+        {
+            raw_owned = format!("https://github.com/{raw}");
+            &raw_owned
+        } else if looks_local(raw) {
+            raw_owned = format!("http://{raw}");
+            &raw_owned
+        } else {
+            raw_owned = format!("https://{raw}");
+            &raw_owned
+        }
+    } else {
+        raw
+    };
+    let Some(url) = clean_url(raw) else {
+        return Vec::new();
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+
+    if host == "github.com" && segments.len() >= 2 {
+        let owner = segments[0];
+        let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+        let raw_base = format!("https://raw.githubusercontent.com/{owner}/{repo}");
+        // .../blob/<branch>/<path> and .../raw/<branch>/<path>
+        if let Some(at) = segments.iter().position(|s| *s == "blob" || *s == "raw")
+            && let Some(branch) = segments.get(at + 1)
+        {
+            let rest = &segments[at + 2..];
+            let path = if rest.is_empty() {
+                "manifest.json".to_string()
+            } else if rest.last().is_some_and(|last| last.ends_with(".json")) {
+                rest.join("/")
+            } else {
+                format!("{}/manifest.json", rest.join("/"))
+            };
+            return vec![format!("{raw_base}/{branch}/{path}")];
+        }
+        // .../tree/<branch>/<dir...>
+        if segments.get(2) == Some(&"tree")
+            && let Some(branch) = segments.get(3)
+        {
+            let dir = &segments[4..];
+            let path = if dir.is_empty() {
+                "manifest.json".to_string()
+            } else {
+                format!("{}/manifest.json", dir.join("/"))
+            };
+            return vec![format!("{raw_base}/{branch}/{path}")];
+        }
+        // A repository page: try the usual default branches in order.
+        return vec![
+            format!("{raw_base}/main/manifest.json"),
+            format!("{raw_base}/master/manifest.json"),
+        ];
+    }
+
+    let text = url.to_string();
+    if url.path().ends_with(".json") {
+        vec![text.trim_end_matches('/').to_string()]
+    } else {
+        vec![format!("{}/manifest.json", text.trim_end_matches('/'))]
+    }
+}
+
+/// Resolve one entry's `filename` against its manifest URL. Relative paths
+/// stay inside the manifest's directory; absolute http(s) URLs are allowed
+/// (repositories host scripts on CDNs) but never internal addresses.
+pub fn resolve_script_url(manifest_url: &str, filename: &str) -> Result<String, String> {
+    let file = filename.trim();
+    if file.is_empty() {
+        return Err("a scraper entry has no filename".into());
+    }
+    if file.contains('\\') {
+        return Err("a scraper filename must use / paths".into());
+    }
+    if file.starts_with("//") || file.starts_with('/') {
+        return Err("a scraper filename must be relative to its repository".into());
+    }
+    if let Ok(parsed) = Url::parse(file) {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("a scraper filename must be http(s) or a repository path".into());
+        }
+        let host = parsed.host_str().ok_or("a scraper filename has no host")?;
+        if crate::addons::is_blocked_host(host) {
+            return Err("a scraper filename points at an internal address".into());
+        }
+        return clean_url(file)
+            .map(|url| url.to_string())
+            .ok_or_else(|| "a scraper filename is not a valid URL".to_string());
+    }
+    let escapes = file.split('/').any(|segment| {
+        let lowered = segment.to_ascii_lowercase();
+        segment == ".." || lowered.contains("%2e")
+    });
+    if escapes {
+        return Err("a scraper filename may not leave its repository".into());
+    }
+    let base = Url::parse(manifest_url).map_err(|e| format!("invalid manifest URL: {e}"))?;
+    let joined = base.join(file).map_err(|e| format!("invalid scraper filename: {e}"))?;
+    let host = joined.host_str().ok_or("a scraper filename has no host")?;
+    if crate::addons::is_blocked_host(host) {
+        return Err("a scraper filename points at an internal address".into());
+    }
+    Ok(joined.to_string())
+}
+
+fn repo_display_name(manifest_url: &str) -> String {
+    let Ok(url) = Url::parse(manifest_url) else {
+        return "Local scrapers".into();
+    };
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    if url.host_str() == Some("raw.githubusercontent.com") && segments.len() >= 2 {
+        return format!("{}/{}", segments[0], segments[1]);
+    }
+    url.host_str().unwrap_or("Local scrapers").to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Fetching
+// ---------------------------------------------------------------------------
+
+async fn fetch_manifest_at(url: &str) -> Result<(Value, RepoManifest), String> {
+    validate_target(url)?;
+    let response = crate::addon_client()
+        .get(url)
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let body = crate::read_capped(response, MAX_MANIFEST_BODY).await?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| "That URL did not return a scraper manifest (JSON)".to_string())?;
+    if value.get("resources").is_some() && value.get("scrapers").is_none() {
+        return Err(
+            "That URL is a Stremio addon manifest, not a Nuvio scraper repository. Install it under Addons above."
+                .into(),
+        );
+    }
+    let manifest: RepoManifest = RepoManifest::deserialize(&value)
+        .map_err(|e| format!("That URL did not return a scraper manifest: {e}"))?;
+    if manifest.scrapers.is_empty() {
+        return Err("That manifest lists no scrapers".into());
+    }
+    Ok((value, manifest))
+}
+
+async fn fetch_script_at(url: &str) -> Result<String, String> {
+    validate_target(url)?;
+    let response = crate::addon_client()
+        .get(url)
+        .header("accept", "text/javascript, application/javascript, */*")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let body = crate::read_capped(response, MAX_SCRIPT_BODY).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn scrapers_list(state: State<'_, AppState>) -> Result<Vec<ScraperRepoInfo>, String> {
+    let conn = state.db.conn();
+    let repos = db::list_scraper_repos(&conn).map_err(|e| e.to_string())?;
+    Ok(repos
+        .into_iter()
+        .map(|(repo, scrapers)| {
+            let manifest = RepoManifest::deserialize(&repo.manifest).unwrap_or_default();
+            ScraperRepoInfo {
+                url: repo.url,
+                name: repo.name,
+                version: manifest.version,
+                scrapers: scrapers.iter().map(scraper_info).collect(),
+            }
+        })
+        .collect())
+}
+
+async fn install_repo(state: &AppState, input: &str) -> Result<ScraperRepoInfo, String> {
+    let candidates = candidate_manifest_urls(input);
+    if candidates.is_empty() {
+        return Err("Enter a scraper repository URL (a manifest.json link, a GitHub repository, or a LAN address)".into());
+    }
+    let mut last_error = String::new();
+    for candidate in &candidates {
+        match fetch_manifest_at(candidate).await {
+            Ok((value, manifest)) => {
+                let raw_entries = value
+                    .get("scrapers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut entries: Vec<(Value, String, bool)> = Vec::new();
+                for (index, entry) in manifest.scrapers.iter().enumerate() {
+                    if entry.id.trim().is_empty() || !seen.insert(entry.id.clone()) {
+                        continue;
+                    }
+                    let Ok(script_url) = resolve_script_url(candidate, &entry.filename) else {
+                        continue;
+                    };
+                    let stored = raw_entries
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::to_value(entry).unwrap_or(Value::Null));
+                    entries.push((stored, script_url, entry.enabled.unwrap_or(true)));
+                }
+                if entries.is_empty() {
+                    return Err("That manifest lists no usable scrapers".into());
+                }
+                let name = manifest
+                    .name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| repo_display_name(candidate));
+                {
+                    let conn = state.db.conn();
+                    db::upsert_scraper_repo(&conn, candidate, &name, &value, &entries)
+                        .map_err(|e| e.to_string())?;
+                }
+                return repo_info(state, candidate);
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("Could not read a scraper manifest from that URL: {last_error}"))
+}
+
+#[tauri::command]
+pub async fn scrapers_install(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<ScraperRepoInfo, String> {
+    install_repo(&state, &url).await
+}
+
+#[tauri::command]
+pub async fn scrapers_refresh(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<ScraperRepoInfo, String> {
+    install_repo(&state, &url).await
+}
+
+#[tauri::command]
+pub async fn scrapers_remove(url: String, state: State<'_, AppState>) -> Result<(), String> {
+    let conn = state.db.conn();
+    db::remove_scraper_repo(&conn, &url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn scrapers_set_enabled(
+    repo_url: String,
+    id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let conn = state.db.conn();
+    db::set_scraper_enabled(&conn, &repo_url, &id, enabled).map_err(|e| e.to_string())
+}
+
+/// One scraper's script body, from cache when fresh. Local (LAN) scripts are
+/// always re-read so a developer editing on a local server sees the change.
+#[tauri::command]
+pub async fn scraper_script(
+    repo_url: String,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let stored = {
+        let conn = state.db.conn();
+        db::get_scraper(&conn, &repo_url, &id).map_err(|e| e.to_string())?
+    }
+    .ok_or("That scraper is not installed")?;
+    let local = Url::parse(&stored.script_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| crate::addons::is_local_host(&host));
+    let fresh = stored
+        .fetched_at
+        .is_some_and(|at| db::now() - at < SCRIPT_CACHE_TTL_MS);
+    if !local && fresh && stored.script.is_some() {
+        return Ok(stored.script.unwrap_or_default());
+    }
+    let script = fetch_script_at(&stored.script_url).await?;
+    {
+        let conn = state.db.conn();
+        let _ = db::set_scraper_script(&conn, &repo_url, &id, &script, db::now());
+    }
+    Ok(script)
+}
+
+// ---------------------------------------------------------------------------
+// The fetch bridge scrapers run against
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperHttpRequest {
+    pub url: String,
+    pub method: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScraperHttpResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+#[tauri::command]
+pub async fn scraper_http_fetch(
+    request: ScraperHttpRequest,
+) -> Result<ScraperHttpResponse, String> {
+    validate_target(&request.url)?;
+    let method = request.method.trim().to_ascii_uppercase();
+    let method = match method.as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        "HEAD" => reqwest::Method::HEAD,
+        "OPTIONS" => reqwest::Method::OPTIONS,
+        _ => return Err("That request method is not supported for scrapers".into()),
+    };
+    if request
+        .body
+        .as_ref()
+        .is_some_and(|body| body.len() > MAX_REQUEST_BODY)
+    {
+        return Err("That scraper request body is too large".into());
+    }
+    let is_head = method == reqwest::Method::HEAD;
+    let mut builder = crate::addon_client()
+        .request(method, &request.url)
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(headers) = crate::streams::sanitize_header_map(Some(&request.headers)) {
+        for (key, value) in headers {
+            if let (Ok(name), Ok(text)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&value),
+            ) {
+                builder = builder.header(name, text);
+            }
+        }
+    }
+    if let Some(body) = &request.body {
+        builder = builder.body(body.clone());
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {}", crate::redact::text(&e.to_string())))?;
+    let status = response.status();
+    let final_url = response.url().to_string();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in response.headers().iter() {
+        let text = value.to_str().unwrap_or_default().to_string();
+        headers
+            .entry(name.as_str().to_ascii_lowercase())
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&text);
+            })
+            .or_insert(text);
+    }
+    let body = if is_head {
+        String::new()
+    } else {
+        let bytes = crate::read_capped(response, MAX_FETCH_BODY).await?;
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok(ScraperHttpResponse {
+        status: status.as_u16(),
+        status_text: status.canonical_reason().unwrap_or_default().to_string(),
+        url: final_url,
+        headers,
+        body,
+    })
+}
+
+/// Turn raw provider records into picker rows with the shared ranking.
+#[tauri::command]
+pub fn scraper_normalize(label: String, streams: Vec<Value>) -> Vec<StreamOption> {
+    streams
+        .iter()
+        .take(100)
+        .filter_map(|raw| crate::streams::normalize_scraper(&label, raw))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_candidates_cover_the_pasted_forms() {
+        assert_eq!(
+            candidate_manifest_urls("https://raw.githubusercontent.com/o/r/refs/heads/main/manifest.json"),
+            vec!["https://raw.githubusercontent.com/o/r/refs/heads/main/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("https://raw.githubusercontent.com/phisher98/phisher-nuvio-providers/refs/heads/main/"),
+            vec!["https://raw.githubusercontent.com/phisher98/phisher-nuvio-providers/refs/heads/main/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("https://github.com/yoruix/nuvio-providers"),
+            vec![
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/manifest.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/manifest.json",
+            ]
+        );
+        assert_eq!(
+            candidate_manifest_urls("https://github.com/o/r/blob/main/manifest.json"),
+            vec!["https://raw.githubusercontent.com/o/r/main/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("https://cdn.jsdelivr.net/gh/o/r@main/manifest.json"),
+            vec!["https://cdn.jsdelivr.net/gh/o/r@main/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("http://192.168.1.5:3000/manifest.json"),
+            vec!["http://192.168.1.5:3000/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("http://192.168.1.5:3000"),
+            vec!["http://192.168.1.5:3000/manifest.json"]
+        );
+        assert_eq!(
+            candidate_manifest_urls("yoruix/nuvio-providers"),
+            vec![
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/manifest.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/manifest.json",
+            ]
+        );
+        assert!(candidate_manifest_urls("javascript:alert(1)").is_empty());
+        assert!(candidate_manifest_urls("").is_empty());
+    }
+
+    #[test]
+    fn script_urls_stay_inside_the_repository() {
+        let manifest = "https://raw.githubusercontent.com/o/r/main/manifest.json";
+        assert_eq!(
+            resolve_script_url(manifest, "providers/vixsrc.js").unwrap(),
+            "https://raw.githubusercontent.com/o/r/main/providers/vixsrc.js"
+        );
+        assert_eq!(
+            resolve_script_url(manifest, "https://cdn.example/x.js").unwrap(),
+            "https://cdn.example/x.js"
+        );
+        assert!(resolve_script_url(manifest, "../secret.js").is_err());
+        assert!(resolve_script_url(manifest, "a/../../secret.js").is_err());
+        assert!(resolve_script_url(manifest, "%2e%2e/secret.js").is_err());
+        assert!(resolve_script_url(manifest, "/rooted.js").is_err());
+        assert!(resolve_script_url(manifest, "//evil.example/x.js").is_err());
+        assert!(resolve_script_url(manifest, "file:///etc/passwd").is_err());
+        assert!(resolve_script_url(manifest, "http://169.254.169.254/x.js").is_err());
+        assert!(resolve_script_url(manifest, "").is_err());
+    }
+
+    #[test]
+    fn manifest_reads_nuvio_entries() {
+        let value: Value = serde_json::json!({
+            "name": "Yoru's Repo",
+            "version": "1.0.0",
+            "scrapers": [{
+                "id": "vixsrc",
+                "name": "Vixsrc",
+                "description": "Vixsrc M3U8 streaming",
+                "version": "1.0.0",
+                "author": "Nuvio Team",
+                "supportedTypes": ["movie", "tv"],
+                "filename": "providers/vixsrc.js",
+                "enabled": true,
+                "formats": ["m3u8"],
+                "logo": "https://vixsrc.to/favicon.ico",
+                "contentLanguage": ["en"]
+            }]
+        });
+        let manifest: RepoManifest = serde_json::from_value(value).expect("manifest");
+        assert_eq!(manifest.scrapers.len(), 1);
+        let entry = &manifest.scrapers[0];
+        assert_eq!(entry.id, "vixsrc");
+        assert_eq!(entry.supported_types, vec!["movie", "tv"]);
+        assert_eq!(entry.content_language, vec!["en"]);
+        assert_eq!(entry.enabled, Some(true));
+    }
+}

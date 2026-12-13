@@ -104,7 +104,7 @@ fn artwork(value: Option<String>) -> Option<String> {
 /// Reject targets the addon layer has no business reaching: non-HTTP schemes
 /// and the cloud metadata endpoints. Names are checked again by the guarded
 /// resolver when the connection is made, and every redirect hop is re-checked.
-fn validate_target(url: &str) -> Result<(), String> {
+pub(crate) fn validate_target(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -544,6 +544,14 @@ fn store_addon(
 /// manifest fetch gets the same target check and body cap either way.
 pub(crate) async fn fetch_manifest(base: &str) -> Result<(Value, Manifest), String> {
     let value = fetch_json(&format!("{base}/manifest.json")).await?;
+    // A Nuvio scraper repository pasted into the addon field is a common
+    // mix-up; say where it belongs instead of calling the manifest invalid.
+    if value.get("scrapers").is_some_and(Value::is_array) {
+        return Err(
+            "That URL is a Nuvio local-scraper repository, not a Stremio addon. Install it under Local scrapers below."
+                .into(),
+        );
+    }
     // Borrowed deserialize: the payload is returned to the caller, so cloning it
     // here would duplicate the whole manifest on every install.
     let manifest: Manifest = Manifest::deserialize(&value)

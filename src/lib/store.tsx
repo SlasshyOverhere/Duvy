@@ -13,6 +13,7 @@ import { api, cloudIdFromUrl, cloudStreamOption, isTauri, validUpdate } from "./
 import { rememberedLogo } from "./art";
 import { errorMessage, seasonLabel } from "./format";
 import { createFullscreenController } from "./fullscreen";
+import type { ScraperRepoInfo } from "./scrapers/types";
 import type {
   AddonInfo,
   AppInfo,
@@ -71,6 +72,7 @@ interface Store {
   appInfo: AppInfo | null;
   settings: Settings | null;
   addons: AddonInfo[];
+  scrapers: ScraperRepoInfo[];
   library: LibraryItem[];
   progress: ProgressItem[];
   /** Progress keyed by session key, for the hot lookups on every row. */
@@ -92,6 +94,7 @@ interface Store {
   /** Leave the player for the playing title, without stacking a second copy. */
   leavePlayer: () => void;
   refreshAddons: () => Promise<void>;
+  refreshScrapers: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
   refreshProgress: () => Promise<void>;
   saveSettings: (patch: Partial<Settings>) => Promise<void>;
@@ -127,7 +130,12 @@ interface Store {
   resolveStream: (stream: StreamOption) => Promise<string>;
   resolveStreamFull: (
     stream: StreamOption,
-  ) => Promise<{ url: string; startAt?: number; cloudId?: number }>;
+  ) => Promise<{
+    url: string;
+    startAt?: number;
+    cloudId?: number;
+    headers?: Record<string, string> | null;
+  }>;
   /** The source behind what is playing now; the next episode prefers its pack. */
   playingSource: StreamOption | null;
   /** The exact link mpv opened, after debrid or the local engine resolved it. */
@@ -465,6 +473,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [addons, setAddons] = useState<AddonInfo[]>([]);
+  const [scrapers, setScrapers] = useState<ScraperRepoInfo[]>([]);
   const [library, setLibrary] = useState<LibraryItem[]>([]);
   const [progress, setProgress] = useState<ProgressItem[]>([]);
   const [watched, setWatched] = useState<WatchedItem[]>([]);
@@ -698,6 +707,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const refreshScrapers = useCallback(async () => {
+    setScrapers(await api.scrapers.list());
+  }, []);
+
   const refreshLibrary = useCallback(async () => {
     try {
       setLibrary(await api.library.list());
@@ -741,6 +754,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           api.progress.list(),
           api.watched.list(),
           api.watched.keys(),
+          api.scrapers.list(),
         ]);
         const [info, loadedSettings] = await Promise.allSettled([
           api.appInfo(),
@@ -753,14 +767,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           setSettings(loadedSettings.value);
         // First paint no longer waits on the slowest of seven reads.
         if (alive) setBooting(false);
-        const [loadedAddons, loadedLibrary, loadedProgress, loadedWatched, loadedKeys] =
-          await restPromise;
+        const [
+          loadedAddons,
+          loadedLibrary,
+          loadedProgress,
+          loadedWatched,
+          loadedKeys,
+          loadedScrapers,
+        ] = await restPromise;
         if (!alive) return;
         if (loadedAddons.status === "fulfilled") setAddons(loadedAddons.value);
         if (loadedLibrary.status === "fulfilled") setLibrary(loadedLibrary.value);
         if (loadedProgress.status === "fulfilled") setProgress(loadedProgress.value);
         if (loadedWatched.status === "fulfilled") setWatched(loadedWatched.value);
         if (loadedKeys.status === "fulfilled") setWatchedKeys(new Set(loadedKeys.value));
+        if (loadedScrapers.status === "fulfilled") setScrapers(loadedScrapers.value);
         const failed = (
           [
             ["settings", loadedSettings.status],
@@ -768,6 +789,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             ["library", loadedLibrary.status],
             ["progress", loadedProgress.status],
             ["watched", loadedWatched.status],
+            ["scrapers", loadedScrapers.status],
           ] as const
         )
           .filter(([, status]) => status === "rejected")
@@ -1181,7 +1203,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const resolveStreamFull = useCallback(
     async (
       stream: StreamOption,
-    ): Promise<{ url: string; startAt?: number; cloudId?: number }> => {
+    ): Promise<{
+      url: string;
+      startAt?: number;
+      cloudId?: number;
+      headers?: Record<string, string> | null;
+    }> => {
       // A Google Drive row carries a duvy-cloud:// handle, resolved to the
       // loopback proxy the player can open.
       const cloudId = cloudIdFromUrl(stream.url);
@@ -1206,7 +1233,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ? await api.debrid.resolve(direct)
           : direct;
         setPlayingSource(stream);
-        return { url };
+        // Scraper headers describe the original link; a rewritten one may
+        // not want them.
+        return { url, headers: url === direct ? (stream.headers ?? undefined) : undefined };
       }
 
       const hashFromUrl = magnetUrl
@@ -1295,6 +1324,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             : 0;
         let source: StreamOption | null = null;
         let url: string | null = null;
+        let playHeaders: Record<string, string> | null | undefined;
         // A remembered Drive row names the previous episode's file, so it can
         // only steer the hunt (below), never play directly.
         if (memory && cloudIdFromUrl(memory.url) === null) {
@@ -1302,6 +1332,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           try {
             url = await resolveStream(memory);
             source = memory;
+            playHeaders = memory.headers ?? undefined;
           } catch {
             url = null;
           }
@@ -1342,6 +1373,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const resolved = await resolveStreamFull(found);
           url = resolved.url;
           source = found;
+          playHeaders = resolved.headers;
           if (resolved.cloudId != null) {
             session = { ...session, cloudId: resolved.cloudId };
             if (!fromStart && settings?.autoResume && resolved.startAt != null)
@@ -1355,7 +1387,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const label = video
           ? `${details.name} · S${video.season ?? 1}E${video.episode ?? video.number ?? 1}`
           : details.name;
-        const opened = await playRequest({ url, title: label, startAt: resume, session });
+        const opened = await playRequest({
+          url,
+          title: label,
+          startAt: resume,
+          session,
+          headers: playHeaders ?? undefined,
+        });
         if (opened) rememberSource(session.key, source);
         if (!opened && startToken.current === token) leaveStart();
       } catch (error) {
@@ -1418,6 +1456,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const memory = liveMemory(rememberedSource(session.key), addons);
         let source: StreamOption | null = null;
         let url: string | null = null;
+        let playHeaders: Record<string, string> | null | undefined;
         let pendingCloudStart: number | undefined;
         // A remembered Drive row names the previous episode's file, so it can
         // only steer the hunt (below), never play directly.
@@ -1426,6 +1465,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           try {
             url = await resolveStream(memory);
             source = memory;
+            playHeaders = memory.headers ?? undefined;
           } catch {
             url = null;
           }
@@ -1469,6 +1509,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const resolved = await resolveStreamFull(found);
           url = resolved.url;
           source = found;
+          playHeaders = resolved.headers;
           if (resolved.cloudId != null) {
             session = { ...session, cloudId: resolved.cloudId };
           }
@@ -1488,6 +1529,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               : entry.name,
           startAt,
           session,
+          headers: playHeaders ?? undefined,
         });
         if (opened) rememberSource(session.key, source);
         if (!opened && startToken.current === token) leaveStart();
@@ -1523,6 +1565,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       appInfo,
       settings,
       addons,
+      scrapers,
       library,
       progress,
       progressByKey,
@@ -1538,6 +1581,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       back,
       leavePlayer,
       refreshAddons,
+      refreshScrapers,
       refreshLibrary,
       refreshProgress,
       saveSettings,
@@ -1573,6 +1617,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       appInfo,
       settings,
       addons,
+      scrapers,
       library,
       progress,
       progressByKey,
@@ -1588,6 +1633,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       back,
       leavePlayer,
       refreshAddons,
+      refreshScrapers,
       refreshLibrary,
       refreshProgress,
       saveSettings,

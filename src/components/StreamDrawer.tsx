@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, cloudStreamOption, isTauri, openExternal } from "../lib/bridge";
 import { byFileSize, errorMessage } from "../lib/format";
+import { nuvioMediaType, runScraper, scraperTmdbId } from "../lib/scrapers/runtime";
 import { useApp } from "../lib/store";
 import type { StreamOption } from "../lib/types";
 import { Button, ContextMenu, EmptyState, Icon } from "./ui";
@@ -80,11 +81,12 @@ export function StreamDrawer({
     season?: number | null;
     episode?: number | null;
     imdbId?: string | null;
+    tmdbId?: number | null;
   } | null;
   onClose: () => void;
   onPlay: (stream: StreamOption) => void;
 }) {
-  const { addons: installed, notify, settings } = useApp();
+  const { addons: installed, scrapers, notify, settings } = useApp();
   const [groups, setGroups] = useState<Group[]>([]);
   const [filter, setFilter] = useState<string>("all");
   const [picker, setPicker] = useState(false);
@@ -101,15 +103,38 @@ export function StreamDrawer({
   const activeKey = useRef<string | null>(null);
   const targetKeys = useRef<string[]>([]);
 
+  type Target = {
+    key: string;
+    name: string;
+    repoUrl?: string;
+    scraperId?: string;
+  };
   const targets = useMemo(() => {
-    const addonTargets = installed
+    const addonTargets: Target[] = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
+    // Local scrapers run by TMDB id, in their own groups after the addons.
+    const wanted = request ? nuvioMediaType(request.mediaType) : null;
+    const scraperTargets: Target[] = scrapers.flatMap((repo) =>
+      repo.scrapers
+        .filter(
+          (scraper) =>
+            scraper.enabled &&
+            (wanted === null ||
+              scraper.supportedTypes.length === 0 ||
+              scraper.supportedTypes.includes(wanted)),
+        )
+        .map((scraper) => ({
+          key: `scraper:${scraper.repoUrl}#${scraper.id}`,
+          name: scraper.name,
+          repoUrl: scraper.repoUrl,
+          scraperId: scraper.id,
+        })),
+    );
     // The viewer's own Drive copies lead the picker when they exist.
-    return isTauri()
-      ? [{ key: "__drive", name: "Google Drive" }, ...addonTargets]
-      : addonTargets;
-  }, [installed]);
+    const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Google Drive" }] : [];
+    return [...drive, ...addonTargets, ...scraperTargets];
+  }, [installed, scrapers, request?.mediaType]);
   const signature = targets.map((target) => target.key).join("|");
   const requestKey = request
     ? [
@@ -136,6 +161,33 @@ export function StreamDrawer({
   const load = useCallback(
     (key: string) => {
       if (!request) return;
+      const loadScraperRows = (targetKey: string): Promise<StreamOption[]> => {
+        const target = targets.find((entry) => entry.key === targetKey);
+        if (!target?.repoUrl || !target.scraperId) {
+          return api.streams({ ...request, addon: targetKey });
+        }
+        const tmdbId = scraperTmdbId(request.id, request.tmdbId);
+        if (!tmdbId) {
+          return Promise.reject(
+            new Error("This title has no TMDB id, so local scrapers cannot run for it"),
+          );
+        }
+        return api.scrapers
+          .script(target.repoUrl, target.scraperId)
+          .then((source) =>
+            runScraper(source, {
+              tmdbId,
+              mediaType: request.mediaType,
+              season: request.season,
+              episode: request.episode,
+            }),
+          )
+          .then((result) =>
+            result.streams.length
+              ? api.scrapers.normalize(target.name, result.streams)
+              : [],
+          );
+      };
       const run = runId.current;
       setGroups((current) =>
         current.map((group) =>
@@ -146,7 +198,7 @@ export function StreamDrawer({
         ? api.cloud
             .streamsFor(request.id, request.imdbId, request.season, request.episode)
             .then((rows) => rows.map(cloudStreamOption))
-        : api.streams({ ...request, addon: key })
+        : loadScraperRows(key)
       )
         .then((rows) => {
           if (run !== runId.current) return;
@@ -167,7 +219,7 @@ export function StreamDrawer({
           );
         });
     },
-    [request],
+    [request, targets],
   );
 
   // A new title opens on All. Answers from each addon stay in their own
@@ -339,10 +391,10 @@ export function StreamDrawer({
   );
   const emptyBody =
     groups.length > 0
-      ? "No stream addon returned a source for this title. Refresh to ask them again."
+      ? "No stream addon or local scraper returned a source for this title. Refresh to ask them again."
       : hasDisabledStreams
         ? "Every stream addon is disabled. Enable one in Addons, then refresh the sources."
-        : "Install a stream addon in Addons. Torrent sources need a debrid account in Settings → Integrations.";
+        : "Install a stream addon or a local-scraper repository in Addons. Torrent sources need a debrid account in Settings → Integrations.";
   const sortBySize = settings?.sourceSort !== "addon";
   const byInstallOrder = targets
     .map((target) => groups.find((group) => group.key === target.key))
@@ -718,7 +770,7 @@ export function StreamDrawer({
               {groups.length === 1 ? "addon" : "addons"}
             </span>
           ) : (
-            <span>Streams are provided by your own addons. Duvy ships no content.</span>
+            <span>Streams are provided by your own addons and local scrapers. Duvy ships no content.</span>
           )}
         </footer>
       </aside>
