@@ -246,10 +246,13 @@ export function isCloudMediaWatched(
   );
 }
 
-/** "S01E02" for an episode, empty for anything without both numbers. */
+/** "S01E02" for an episode, empty for anything else. A movie row left
+ * with stray season/episode numbers by an old misparse must not wear
+ * them as a subtitle ("2020 · S01E265"). */
 export function cloudEpisodeCode(
-  media: Pick<CloudMedia, "seasonNumber" | "episodeNumber">,
+  media: Pick<CloudMedia, "mediaType" | "seasonNumber" | "episodeNumber">,
 ): string {
+  if (media.mediaType !== "tvepisode") return "";
   const season = media.seasonNumber;
   const episode = media.episodeNumber;
   if (season == null || episode == null) return "";

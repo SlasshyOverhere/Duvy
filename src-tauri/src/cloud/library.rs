@@ -864,7 +864,9 @@ pub(crate) struct RepairRow {
 }
 
 /// Top-level rows whose stored title/metadata looks wrong: no poster and no
-/// TMDB id, or a title still containing release-quality tags.
+/// TMDB id, a title still containing release-quality tags, or a movie row
+/// still carrying season/episode numbers from an old misparse (a codec
+/// `265` once filed a film as S01E265; re-parsing on repair clears it).
 pub(crate) fn suspicious_top_level(
     conn: &Connection,
     exclude_spent: bool,
@@ -890,6 +892,8 @@ pub(crate) fn suspicious_top_level(
              WHERE m.media_type IN ('movie', 'tvshow')
                AND (
                     (m.poster_path IS NULL AND m.tmdb_id IS NULL)
+                    OR (m.media_type = 'movie'
+                        AND (m.season_number IS NOT NULL OR m.episode_number IS NOT NULL))
                     OR lower(m.title) LIKE '%2160p%'
                     OR lower(m.title) LIKE '%1080p%'
                     OR lower(m.title) LIKE '%720p%'
