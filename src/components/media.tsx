@@ -471,6 +471,7 @@ export function ContinueCard({
             />
           ) : null}
           {airs ? <span className="continue-air">{airs}</span> : null}
+          {next ? <span className="continue-next">Next Up</span> : null}
           {next ? null : (
             <span className="continue-progress">
               <span style={{ width: `${percent}%` }} />

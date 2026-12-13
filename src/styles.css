@@ -1548,6 +1548,27 @@ button.pill:hover {
   object-fit: cover;
 }
 
+/* Next-up sits top-right so it reads even when the card only peeks in. */
+.continue-next {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: #ffffff;
+  background: rgba(0, 0, 0, 0.72);
+  pointer-events: none;
+  transition: opacity 0.16s var(--ease);
+}
+
+.continue-item:hover .continue-next,
+.continue-item:focus-within .continue-next {
+  opacity: 0;
+}
+
 /* An unreleased next episode is news, not something to resume. */
 .continue-air {
   position: absolute;
@@ -1647,7 +1668,8 @@ button.pill:hover {
   display: flex;
   align-items: flex-end;
   justify-content: flex-start;
-  height: clamp(38rem, min(62vh, 56vw), 56rem);
+  /* Tall enough to own the first screen: the first row only peeks in. */
+  height: clamp(42rem, min(80vh, 60vw), 62rem);
   /* Full window width: the overlay rail floats over the artwork. */
   margin: 0;
   border-radius: 0;
