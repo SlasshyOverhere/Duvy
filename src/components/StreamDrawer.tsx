@@ -108,25 +108,26 @@ export function StreamDrawer({
   type Target = {
     key: string;
     name: string;
+    repoUrl?: string;
   };
   const targets = useMemo(() => {
     const addonTargets: Target[] = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
-    // Every local scraper, JS or Cloudstream, shares one picker group.
+    // One picker group per scraper repository, named after the repository.
     const wanted = request ? nuvioMediaType(request.mediaType) : null;
-    const hasScrapers = scrapers.some((repo) =>
-      repo.scrapers.some(
+    const scraperTargets: Target[] = scrapers.flatMap((repo) => {
+      const anyEnabled = repo.scrapers.some(
         (scraper) =>
           scraper.enabled &&
           (wanted === null ||
             scraper.supportedTypes.length === 0 ||
             scraper.supportedTypes.includes(wanted)),
-      ),
-    );
-    const scraperTargets: Target[] = hasScrapers
-      ? [{ key: "__scrapers", name: "Local Scrapers" }]
-      : [];
+      );
+      return anyEnabled
+        ? [{ key: `repo:${repo.url}`, name: repo.name, repoUrl: repo.url }]
+        : [];
+    });
     // The viewer's own Drive copies lead the picker when they exist.
     const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Google Drive" }] : [];
     return [...drive, ...addonTargets, ...scraperTargets];
@@ -153,26 +154,26 @@ export function StreamDrawer({
   };
 
   // Every addon is asked on its own, so the first answer can be shown while
-  // the rest are still scraping. Local scrapers share one group: all of them
-  // run together and their rows merge, with failures named in the group.
+  // the rest are still scraping. Scrapers of one repository share that
+  // repository's group: they run together and their rows merge, with
+  // failures named in the group.
   const load = useCallback(
     (key: string) => {
       if (!request) return;
-      const loadAllScrapers = async (): Promise<{
+      const loadRepoScrapers = async (repoUrl: string): Promise<{
         rows: StreamOption[];
         error: string | null;
       }> => {
         const wanted = nuvioMediaType(request.mediaType);
-        const eligible = scrapers.flatMap((repo) =>
-          repo.scrapers
-            .filter(
-              (scraper) =>
-                scraper.enabled &&
-                (scraper.supportedTypes.length === 0 ||
-                  scraper.supportedTypes.includes(wanted)),
-            )
-            .map((scraper) => ({ scraper })),
-        );
+        const repo = scrapers.find((entry) => entry.url === repoUrl);
+        const eligible = (repo?.scrapers ?? [])
+          .filter(
+            (scraper) =>
+              scraper.enabled &&
+              (scraper.supportedTypes.length === 0 ||
+                scraper.supportedTypes.includes(wanted)),
+          )
+          .map((scraper) => ({ scraper }));
         const runOne = async (scraper: (typeof eligible)[number]["scraper"]) => {
           if (scraper.kind === "cloudstream") {
             return api.cloudstream.streams({
@@ -237,8 +238,8 @@ export function StreamDrawer({
         ? api.cloud
             .streamsFor(request.id, request.imdbId, request.season, request.episode)
             .then((rows) => ({ rows: rows.map(cloudStreamOption), error: null }))
-        : key === "__scrapers"
-          ? loadAllScrapers()
+        : key.startsWith("repo:")
+          ? loadRepoScrapers(key.slice("repo:".length))
           : api
               .streams({ ...request, addon: key })
               .then((rows) => ({ rows, error: null }))

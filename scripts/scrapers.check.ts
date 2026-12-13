@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
 import { cleanStreams, nuvioMediaType, scraperTmdbId } from "../src/lib/scrapers/runtime.ts";
+import { transformImports } from "../src/lib/scrapers/transform.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const read = (rel: string) => readFileSync(root + rel, "utf8");
@@ -139,14 +140,65 @@ check(
 // --- sandbox wiring guards --------------------------------------------------
 
 const worker = read("src/lib/scrapers/worker.ts");
-check("worker loads scripts with importScripts", worker.includes("importScripts("));
+check("worker loads scripts with dynamic import", worker.includes("await import("));
 check("worker offers cheerio-without-node-native", worker.includes("cheerio-without-node-native"));
 check(
   "worker has no DOM or Tauri reach",
   !worker.includes("document.") && !worker.includes("__TAURI") && !worker.includes("invoke("),
 );
 const runtime = read("src/lib/scrapers/runtime.ts");
-check("runtime uses a classic worker", runtime.includes('type: "classic"'));
+check("runtime uses a module worker", runtime.includes('type: "module"'));
+const drawer = read("src/components/StreamDrawer.tsx");
+check(
+  "picker groups scrapers by repository",
+  drawer.includes("repo:${repo.url}") && drawer.includes("name: repo.name"),
+);
+
+// --- ESM provider sources load through the transform --------------------------
+
+const esmSource = [
+  'import cheerio from "cheerio-without-node-native";',
+  'import CryptoJS from "crypto-js";',
+  "export async function getStreams(tmdbId, mediaType) {",
+  '  const response = await fetch("https://example.com/?q=" + tmdbId);',
+  "  const html = await response.text();",
+  "  const title = cheerio.load(html)('title').text();",
+  '  const stamp = CryptoJS.MD5(tmdbId).toString().slice(0, 6);',
+  "  return [{ name: 'Esm', title, url: 'https://cdn.example/' + stamp + '.mp4', quality: '720p' }];",
+  "}",
+].join("\n");
+const transformed = transformImports(esmSource);
+check("transform rewrites bare imports", !transformed.includes("import cheerio"));
+const inlineTransformed = transformImports(
+  'var x=1;import cheerio from "cheerio-without-node-native";var y=2;',
+);
+check(
+  "transform rewrites mid-line imports from minified files",
+  !inlineTransformed.includes("import cheerio") && inlineTransformed.includes("__duvyRequire"),
+);
+check("transform keeps the export reachable", transformed.includes("__duvyRegisterExport"));
+
+const esmExports: Record<string, unknown> = {};
+const globals = globalThis as unknown as Record<string, unknown>;
+globals.__duvyRequire = (name: string) => {
+  if (name === "cheerio-without-node-native") return cheerio;
+  if (name === "crypto-js") return { MD5: (text: string) => ({ toString: () => text + text }) };
+  throw new Error("unexpected module " + name);
+};
+globals.__duvyRegisterExport = (name: string, value: unknown) => {
+  esmExports[name] = value;
+};
+new Function("fetch", transformed)(stubFetch);
+const esmGetStreams = esmExports.getStreams as GetStreams;
+check("esm provider registers getStreams", typeof esmGetStreams === "function");
+const esmRows = await esmGetStreams("42", "movie");
+check(
+  "esm provider runs through the transform",
+  esmRows.length === 1 && esmRows[0]?.url === "https://cdn.example/4242.mp4",
+  JSON.stringify(esmRows),
+);
+delete globals.__duvyRequire;
+delete globals.__duvyRegisterExport;
 check("runtime forwards fetch to the bridge", runtime.includes("api.scrapers"));
 const tauriConf = read("src-tauri/tauri.conf.json");
 check(

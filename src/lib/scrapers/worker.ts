@@ -1,10 +1,13 @@
-// Scraper worker: runs one Nuvio-compatible script in a Web Worker.
+// Scraper worker: runs one Nuvio-compatible script in a module Web Worker.
 //
 // A worker has no DOM and no Tauri bridge, which is the point: script code
 // gets fetch (below), cheerio, crypto-js and timers, and nothing else. The
 // parent page answers fetch requests through Rust's guarded HTTP client, so
-// CORS never applies and the SSRF rules hold for scraper traffic too.
+// CORS never applies and the SSRF rules hold for scraper traffic too. Module
+// workers load in both Vite dev and production builds, and provider scripts
+// are loaded with a dynamic import of a blob URL.
 import * as cheerio from "cheerio";
+import { transformImports } from "./transform";
 import CryptoJS from "crypto-js";
 
 type Dict = Record<string, unknown>;
@@ -12,7 +15,6 @@ type Dict = Record<string, unknown>;
 interface Scope {
   onmessage: ((event: MessageEvent) => void) | null;
   postMessage(message: unknown): void;
-  importScripts(...urls: string[]): void;
   fetch: typeof fetch;
   console: Console;
   CryptoJS: typeof CryptoJS;
@@ -207,18 +209,32 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+scope.__duvyRequire = scope.require;
+(scope as unknown as Dict).__duvyRegisterExport = (name: string, value: unknown) => {
+  scope.module.exports[name] = value;
+};
+
 async function run(source: string, args: unknown[]): Promise<void> {
   scope.module = { exports: {} };
   scope.exports = scope.module.exports;
-  const blob = new Blob([source], { type: "text/javascript" });
+  const blob = new Blob([transformImports(source)], { type: "text/javascript" });
   const scriptUrl = URL.createObjectURL(blob);
+  let namespace: Dict = {};
   try {
-    scope.importScripts(scriptUrl);
+    namespace = (await import(/* @vite-ignore */ scriptUrl)) as Dict;
   } finally {
     URL.revokeObjectURL(scriptUrl);
   }
   const exported = scope.module.exports.getStreams;
-  const fn = typeof exported === "function" ? exported : scope.getStreams;
+  const fromModule =
+    typeof exported === "function"
+      ? exported
+      : typeof namespace.getStreams === "function"
+        ? namespace.getStreams
+        : typeof (namespace.default as Dict | undefined)?.getStreams === "function"
+          ? (namespace.default as Dict).getStreams
+          : undefined;
+  const fn = typeof fromModule === "function" ? fromModule : scope.getStreams;
   if (typeof fn !== "function") {
     throw new Error(
       "This script does not export getStreams(tmdbId, mediaType, season, episode)",

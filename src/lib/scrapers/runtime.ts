@@ -121,7 +121,7 @@ export function runScraper(
   if (typeof Worker === "undefined") {
     return Promise.reject(new Error("Scrapers need a browser worker, which this context has none"));
   }
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "classic" });
+  const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   const logs: string[] = [];
 
   return new Promise<ScraperRunResult>((resolvePromise, rejectPromise) => {
