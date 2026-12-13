@@ -140,19 +140,19 @@ export function TopBar() {
         <input
           ref={searchRef}
           value={text}
-          // Clicking the top box is the search button: it opens the search
-          // page, and typing there searches live (debounced, links excluded).
-          onFocus={() => {
-            if (route.name !== "search") {
-              navigate({ name: "search", query: text.trim() || undefined });
-            }
-          }}
+          // Clicking alone opens nothing. Typing (or pasting a link) opens
+          // the search page; continued typing updates it live, debounced.
           onChange={(event) => {
             const next = event.target.value;
             setText(next);
             window.clearTimeout(liveTimer.current);
             const query = next.trim();
-            if (!query.includes("://")) {
+            if (query.includes("://")) {
+              navigate({ name: "search", query });
+              return;
+            }
+            if (route.name !== "search" && query) navigate({ name: "search" });
+            if (route.name === "search" || query) {
               liveTimer.current = window.setTimeout(() => {
                 navigate({ name: "search", query: query || undefined });
               }, 250);
