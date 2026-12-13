@@ -9,6 +9,7 @@ use crate::secret::{self, SecretError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -279,6 +280,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(PRAGMAS)?;
     migrate(&conn)?;
+    dedupe_addons(&conn)?;
     prune_progress(&conn)?;
     // WAL sidecars carry the same data as the main file; cover them too.
     for suffix in ["-wal", "-shm"] {
@@ -409,6 +411,28 @@ pub fn list_addon_urls(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     rows.collect()
 }
 
+/// The stored URL for this addon's identity, when a variant spelling of it
+/// (http/https, www, default port) is already installed.
+fn existing_addon_url(conn: &Connection, normalized: &str) -> Option<String> {
+    let key = crate::addons::addon_dedupe_key(normalized);
+    list_addon_urls(conn)
+        .ok()?
+        .into_iter()
+        .find(|u| crate::addons::addon_dedupe_key(u) == key)
+}
+
+/// Merge rows a variant spelling slipped in before dedupe existed: the
+/// earliest position wins, later copies are deleted.
+pub fn dedupe_addons(conn: &Connection) -> rusqlite::Result<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    for url in list_addon_urls(conn)? {
+        if !seen.insert(crate::addons::addon_dedupe_key(&url)) {
+            conn.execute("DELETE FROM addons WHERE url = ?1", params![url])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn upsert_addon(
     conn: &Connection,
     url: &str,
@@ -416,6 +440,9 @@ pub fn upsert_addon(
     name: &str,
     manifest: &Value,
 ) -> rusqlite::Result<()> {
+    // One entry per addon: a variant spelling updates the row already
+    // stored (keeping its position and toggle) instead of adding another.
+    let stored_url = existing_addon_url(conn, url).unwrap_or_else(|| url.to_string());
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM addons",
         [],
@@ -426,7 +453,7 @@ pub fn upsert_addon(
          VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
          ON CONFLICT(url) DO UPDATE SET addon_id = ?2, name = ?3, manifest = ?4",
         params![
-            url,
+            stored_url,
             addon_id,
             name,
             serde_json::to_string(manifest).unwrap_or_default(),

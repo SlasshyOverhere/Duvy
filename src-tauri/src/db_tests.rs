@@ -161,6 +161,45 @@ fn addons_roundtrip() {
 }
 
 #[test]
+fn addon_url_variants_stay_one_entry() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let manifest = json!({ "id": "com.example.test", "name": "Test Addon" });
+
+    db::upsert_addon(&conn, "https://example.test", "com.example.test", "Test", &manifest)
+        .expect("install");
+    // http and www spellings of the same addon update the stored row.
+    db::upsert_addon(&conn, "http://example.test", "com.example.test", "Test HTTP", &manifest)
+        .expect("http variant");
+    db::upsert_addon(
+        &conn,
+        "https://www.example.test",
+        "com.example.test",
+        "Test WWW",
+        &manifest,
+    )
+    .expect("www variant");
+    let addons = db::list_addons(&conn).unwrap();
+    assert_eq!(addons.len(), 1);
+    assert_eq!(addons[0].url, "https://example.test");
+    assert_eq!(addons[0].name, "Test WWW");
+
+    // Duplicates already on disk (inserted before dedupe) merge on open:
+    // earliest position wins.
+    conn.execute_batch(
+        "INSERT INTO addons VALUES ('http://dup.test', 'dup', 'Dup', '{}', 1, 10, 1);
+         INSERT INTO addons VALUES ('https://dup.test', 'dup', 'Dup Again', '{}', 1, 11, 2);",
+    )
+    .expect("seed duplicates");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 3);
+    db::dedupe_addons(&conn).expect("dedupe");
+    let addons = db::list_addons(&conn).unwrap();
+    assert_eq!(addons.len(), 2);
+    assert!(addons.iter().any(|a| a.url == "http://dup.test"));
+    assert!(addons.iter().all(|a| a.name != "Dup Again"));
+}
+
+#[test]
 fn scraper_repos_keep_toggles_and_drop_removed_entries() {
     let temp = TempDb::new();
     let conn = temp.open();

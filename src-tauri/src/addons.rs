@@ -446,6 +446,51 @@ pub fn normalize_addon_url(input: &str) -> String {
     url.as_str().trim_end_matches('/').to_string()
 }
 
+/// Identity of an addon for duplicate detection. The same addon arrives as
+/// http or https, www or apex, with a default port spelled out, or with
+/// doubled path slashes; all of those are one entry, not several. Local
+/// hosts keep their scheme: an http LAN addon is not its https twin.
+pub fn addon_dedupe_key(normalized_url: &str) -> String {
+    let Ok(url) = Url::parse(normalized_url) else {
+        return normalized_url.to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return normalized_url.to_string();
+    };
+    let local = is_local_host(host);
+    let scheme = if local { url.scheme() } else { "https" };
+    let host = if local {
+        host.to_string()
+    } else {
+        host.strip_prefix("www.").unwrap_or(host).to_string()
+    }
+    .to_lowercase();
+    let port = match url.port() {
+        Some(p)
+            if (url.scheme() == "https" && p == 443) || (url.scheme() == "http" && p == 80) =>
+        {
+            None
+        }
+        other => other,
+    };
+    let mut path = String::new();
+    for segment in url.path().split('/') {
+        if !segment.is_empty() {
+            path.push('/');
+            path.push_str(segment);
+        }
+    }
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    match port {
+        Some(p) => format!("{scheme}://{host}:{p}{path}"),
+        None => format!("{scheme}://{host}{path}"),
+    }
+}
+
 /// Percent-encode a query value the way the addon protocol expects.
 pub fn encode(value: &str) -> String {
     encode_with(value, false)
@@ -563,6 +608,25 @@ mod tests {
             normalize_addon_url("http://192.168.1.10:8096"),
             "http://192.168.1.10:8096"
         );
+    }
+
+    #[test]
+    fn addon_variants_share_one_dedupe_key() {
+        let key = |u: &str| addon_dedupe_key(&normalize_addon_url(u));
+        assert_eq!(key("http://example.org"), key("https://example.org"));
+        assert_eq!(key("https://www.example.org"), key("https://example.org"));
+        assert_eq!(
+            key("https://example.org:443/a//b"),
+            key("https://example.org/a/b")
+        );
+        // A config token in the path is a different install, not a duplicate.
+        assert_ne!(
+            key("https://example.org/torbox=aaa"),
+            key("https://example.org/torbox=bbb")
+        );
+        // Local hosts keep their scheme and port.
+        assert_ne!(key("http://192.168.1.10:8096"), key("https://192.168.1.10:8096"));
+        assert_ne!(key("http://localhost:11434"), key("http://localhost:9999"));
     }
 
     #[test]
