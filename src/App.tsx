@@ -156,11 +156,21 @@ function Screen() {
   }, [route.name]);
 
   // Route changes move focus into the new view instead of dropping it on body.
+  // Typing in an input (the top search box opens search on the first
+  // keystroke) must never lose focus to the page container.
   const mainRef = useRef<HTMLElement | null>(null);
   const firstRoute = useRef(true);
   useEffect(() => {
     if (firstRoute.current) {
       firstRoute.current = false;
+      return;
+    }
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      (active as HTMLElement | null)?.isContentEditable
+    ) {
       return;
     }
     mainRef.current?.focus({ preventScroll: true });
