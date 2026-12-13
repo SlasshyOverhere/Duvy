@@ -244,7 +244,7 @@ run("pause is deterministic", () => {
   const surface = playerTsx.indexOf("target.closest(\"button, input, [role='slider'], a\")");
   if (surface < 0) out.push("surface click handler not found");
   else {
-    const handler = playerTsx.slice(Math.max(0, surface - 400), surface + 600);
+    const handler = playerTsx.slice(Math.max(0, surface - 400), surface + 1200);
     if (!calls(handler)) out.push(`surface click handler does not call ${helper}()`);
     else if (/\bsend\(\s*["']pause["']/.test(handler))
       out.push("surface click handler calls the sender directly");
