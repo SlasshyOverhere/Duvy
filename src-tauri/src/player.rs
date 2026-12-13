@@ -752,12 +752,22 @@ impl Player {
             let _ = std::fs::create_dir_all(&dir);
             dir.join("mpv.log").to_string_lossy().to_string()
         });
+        // Compiled gpu-next shaders persist between plays: without this every
+        // open pays libplacebo's compile cost again (Nuvio/Stremio both cache).
+        let shader_dir = app.path().app_data_dir().ok().map(|dir| {
+            let shaders = dir.join("mpv-shaders");
+            let _ = std::fs::create_dir_all(&shaders);
+            shaders.to_string_lossy().to_string()
+        });
 
         let mpv = Mpv::with_initializer(|init| {
             // Only `wid` and `vo` can fail the open. Everything else is
             // cosmetic, and one unknown option must not cost a playback.
             if let Some(log) = log_file.as_deref() {
                 let _ = init.set_option("log-file", log);
+            }
+            if let Some(shaders) = shader_dir.as_deref() {
+                let _ = init.set_option("gpu-shader-cache-dir", shaders);
             }
             let _ = init.set_option("config", "no");
             let _ = init.set_option("keep-open", "no");
@@ -782,7 +792,7 @@ impl Player {
             }
             // A socket that stops sending must not wait forever: ffmpeg only
             // notices a stall when nothing arrives for this long.
-            let _ = init.set_option("network-timeout", "15");
+            let _ = init.set_option("network-timeout", "10");
             // mpv's curl client does not retry HTTP errors yet, and a debrid CDN
             // answers 5xx while a new connection comes up.
             let _ = init.set_option("curl-enabled", "no");
@@ -794,8 +804,12 @@ impl Player {
                 "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_on_network_error=1,reconnect_on_http_error=#@408,429,500,502,503,504,reconnect_delay_max=15",
             );
             // Refill the cache before resuming, so an underrun does not become
-            // a play-pause loop at the edge of the buffer.
-            let _ = init.set_option("cache-pause-wait", "5");
+            // a play-pause loop at the edge of the buffer. 2s, not 5: at high
+            // bitrates 5s of media is tens of megabytes of dead air per seek.
+            let _ = init.set_option("cache-pause-wait", "2");
+            // Backward seeks replay from the demuxer cache instead of a fresh
+            // ranged fetch when the range is still resident.
+            let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("alang", language_arg(&settings.audio_language));
             let _ = init.set_option("slang", language_arg(&settings.subtitle_language));
             // A forced or foreign track is worse than none: only subtitles that
@@ -814,12 +828,22 @@ impl Player {
             // Pin the picture pipeline instead of relying on whatever the mpv
             // build picks as defaults: libplacebo renders, maps HDR and Dolby
             // Vision to the panel's real range (SDR included) and dithers the
-            // result, and every codec the GPU can decode is offloaded.
-            init.set_option("vo", "gpu-next")?;
+            // result, and every codec the GPU can decode is offloaded. The
+            // trailing-comma chain falls back to vo=gpu when gpu-next cannot
+            // initialise (some AMD drivers) instead of failing the whole open.
+            init.set_option("vo", "gpu-next,gpu,")?;
+            #[cfg(windows)]
+            let _ = init.set_option("gpu-context", "d3d11");
             let _ = init.set_option("hwdec-codecs", "all");
             let _ = init.set_option("tone-mapping", "bt.2390");
             let _ = init.set_option("hdr-compute-peak", "yes");
             let _ = init.set_option("dither-depth", "auto");
+            // Spline36 chroma/luma scaling and debanding: mpv defaults soften
+            // chroma (bicubic_fast) and band visibly in dark gradients.
+            let _ = init.set_option("scale", "spline36");
+            let _ = init.set_option("cscale", "spline36");
+            let _ = init.set_option("deband", "yes");
+            let _ = init.set_option("correct-downscaling", "yes");
             let _ = init.set_option("force-media-title", request.title.as_str());
             let _ = init.set_option("user-agent", "Mozilla/5.0 Duvy/0.1");
             // A scraper's own headers ride along as mpv open options, so they
