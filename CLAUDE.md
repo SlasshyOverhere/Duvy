@@ -29,6 +29,12 @@ These rules apply to every agent and every task in this repository.
 - Do not write long prose, restate what the code already says, or add per-function banners.
 - Never write a comment that merely narrates the next line.
 
+### Builds and target directory
+
+- Always build in the project's own target directory. Never set `CARGO_TARGET_DIR` or any alternate target directory to work around a lock.
+- If a running app holds the build lock, close the app and rebuild. That's it.
+- When clearing build cache, clear it inside the project target directory only. Never build into temp or external directories.
+
 ### Commits
 
 - Commit each fix or feature immediately after it is done. One issue or feature gets one commit.
