@@ -328,7 +328,9 @@ function LocalScrapersPanel() {
                     const key = `${scraper.repoUrl}#${scraper.id}`;
                     const test = tests[key] ?? emptyTest();
                     const meta = [
-                      scraper.kind === "cloudstream" ? "Cloudstream · JVM engine" : null,
+                      scraper.kind === "cloudstream"
+                        ? "Cloudstream · disabled in this build"
+                        : null,
                       scraper.supportedTypes.length
                         ? scraper.supportedTypes.join(", ")
                         : null,
@@ -453,7 +455,12 @@ function LocalScrapersPanel() {
                           />
                           <Button
                             icon={test.open ? "x" : "play"}
-                            disabled={pendingKey === key}
+                            title={
+                              scraper.kind === "cloudstream"
+                                ? "Cloudstream support is disabled in this build"
+                                : undefined
+                            }
+                            disabled={pendingKey === key || scraper.kind === "cloudstream"}
                             onClick={() =>
                               patchTest(key, { open: !test.open, error: null, result: null })
                             }

@@ -519,6 +519,14 @@ async fn run_plugin_streams(
     Ok(out)
 }
 
+fn disabled() -> Result<(), String> {
+    if crate::scrapers::CLOUDSTREAM_ENABLED {
+        Ok(())
+    } else {
+        Err("Cloudstream support is currently disabled in this build".into())
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cloudstream_streams(
@@ -532,6 +540,7 @@ pub async fn cloudstream_streams(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<StreamOption>, String> {
+    disabled()?;
     let _ = media_type;
     if title.trim().is_empty() {
         return Err("That title has no name to search Cloudstream with".into());
@@ -547,6 +556,7 @@ pub async fn cloudstream_test(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<StreamOption>, String> {
+    disabled()?;
     if query.trim().is_empty() {
         return Err("Enter a title to search for".into());
     }

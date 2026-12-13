@@ -16,6 +16,10 @@ use std::collections::{BTreeMap, HashSet};
 use tauri::State;
 use url::Url;
 
+/// Cloudstream (.cs3) support is parked: the engine stays in tree for a
+/// later revisit, but no Cloudstream URL is accepted or executed right now.
+pub(crate) const CLOUDSTREAM_ENABLED: bool = false;
+
 const MAX_MANIFEST_BODY: usize = 256 * 1024;
 const MAX_SCRIPT_BODY: usize = 2 * 1024 * 1024;
 const MAX_FETCH_BODY: usize = 16 * 1024 * 1024;
@@ -419,6 +423,12 @@ async fn fetch_repo(candidate: &str) -> Result<FetchedRepo, String> {
     let value = fetch_json_at(candidate, MAX_MANIFEST_BODY).await?;
     // Cloudstream plugin list pasted directly.
     if value.is_array() {
+        if !CLOUDSTREAM_ENABLED {
+            return Err(
+                "Cloudstream repositories are currently disabled in Duvy. Nuvio JS scraper repositories (manifest.json) are still supported."
+                    .into(),
+            );
+        }
         let entries = cs_entries(value.as_array().unwrap());
         if entries.is_empty() {
             return Err("That plugin list has no usable entries".into());
@@ -459,6 +469,12 @@ async fn fetch_repo(candidate: &str) -> Result<FetchedRepo, String> {
     }
     // Cloudstream repository index: { pluginLists: [...] }.
     if let Some(lists) = value.get("pluginLists").and_then(Value::as_array) {
+        if !CLOUDSTREAM_ENABLED {
+            return Err(
+                "Cloudstream repositories are currently disabled in Duvy. Nuvio JS scraper repositories (manifest.json) are still supported."
+                    .into(),
+            );
+        }
         let mut entries: Vec<(Value, String, bool)> = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
         for list_url in lists.iter().filter_map(Value::as_str) {

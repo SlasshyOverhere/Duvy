@@ -96,11 +96,11 @@ add, servers you connect, or files you open:
 - **Metadata and catalogs:** Cinemeta is installed on first launch; add more from the Addons panel.
 - **Streams:** an addon returning HTTP(S) links, magnets or info hashes. A magnet or info hash is
   resolved by a connected debrid account; with none connected the row is reported as unplayable.
-- **Local scrapers:** Nuvio-format plugin repositories and CloudStream repositories
-  (Settings → Addons → Local scrapers). JS scrapers run in a worker sandbox; CloudStream
-  `.cs3` plugins are converted to JVM bytecode and run on a bundled JRE host. Direct links
-  come back with any playback headers applied by the player. The same Nuvio repository URLs
-  work in Nuvio; see [docs/SCRAPERS.md](docs/SCRAPERS.md).
+- **Local scrapers:** Nuvio-format plugin repositories (Settings → Addons → Local scrapers).
+  Their JavaScript runs on this device in a worker sandbox and returns direct links, with any
+  playback headers applied by the player. The same repository URLs work in Nuvio; see
+  [docs/SCRAPERS.md](docs/SCRAPERS.md). (CloudStream `.cs3` support is in tree but currently
+  disabled.)
 - **Cloud playback** resolves its own library through a loopback-only proxy on an ephemeral
   port; the player itself stays in-process.
 - **Optional keys and accounts:** TMDB, a debrid provider, Trakt, a Nuvio Cloud account or a

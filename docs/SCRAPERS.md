@@ -161,6 +161,10 @@ confirm a script behaves the same in both).
 
 ## CloudStream repositories
 
+> **Currently disabled.** CloudStream URLs are rejected at install time and
+> the engine never runs, until the JVM work is revisited. (`CLOUDSTREAM_ENABLED`
+> in `src-tauri/src/scrapers.rs`.) The notes below describe the parked design.
+
 CloudStream's own plugin format works here too, through a JVM engine. Paste a
 CloudStream repository index (`repo.json`, which points at `plugins.json`
 lists) or a `plugins.json` URL into the same Local scrapers install field.

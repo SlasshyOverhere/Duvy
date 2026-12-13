@@ -75,7 +75,7 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 | Notifications | **Partial** | Desktop notification for new releases, plus in-app Cloud notifications (bell) for background indexing results; no notification service or per-event controls |
 | Diagnostics | **Done** | Local `playback.log` only, shown in Settings, Privacy; there is no telemetry or crash reporting in any build |
 | Discord rich presence | **Planned** | Not built |
-| Plugin runtime | **Done** | Nuvio-format local scrapers in a worker sandbox (fetch bridged through Rust, cheerio and crypto-js provided), plus CloudStream `.cs3` plugins converted to JVM bytecode and run on a bundled JRE against a clean-room host API; see [SCRAPERS.md](SCRAPERS.md) |
+| Plugin runtime | **Done** | Nuvio-format local scrapers in a worker sandbox (fetch bridged through Rust, cheerio and crypto-js provided). CloudStream `.cs3` support exists in tree (JVM engine in `cs3-host/`) but is currently disabled at install and runtime; see [SCRAPERS.md](SCRAPERS.md) |
 | Auto-updater | **Done** | Signed and verified, single channel, launch and 5-minute checks, installs only when asked |
 
 ## Platform

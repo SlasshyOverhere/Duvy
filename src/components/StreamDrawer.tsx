@@ -120,6 +120,7 @@ export function StreamDrawer({
       const anyEnabled = repo.scrapers.some(
         (scraper) =>
           scraper.enabled &&
+          scraper.kind !== "cloudstream" &&
           (wanted === null ||
             scraper.supportedTypes.length === 0 ||
             scraper.supportedTypes.includes(wanted)),
@@ -170,6 +171,7 @@ export function StreamDrawer({
           .filter(
             (scraper) =>
               scraper.enabled &&
+              scraper.kind !== "cloudstream" &&
               (scraper.supportedTypes.length === 0 ||
                 scraper.supportedTypes.includes(wanted)),
           )

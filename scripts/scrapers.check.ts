@@ -224,6 +224,10 @@ check(
   "cloudstream commands are registered",
   libRs.includes("cs3::cloudstream_streams") && libRs.includes("cs3::cloudstream_test"),
 );
+check(
+  "cloudstream support stays disabled until deliberately re-enabled",
+  read("src-tauri/src/scrapers.rs").includes("CLOUDSTREAM_ENABLED: bool = false"),
+);
 const cs3Rs = read("src-tauri/src/cs3.rs");
 check("cs3 downloads are hash-checked", cs3Rs.includes("sha256_hex"));
 check("cs3 runtime resolves beside the app", cs3Rs.includes("cs3-runtime"));
