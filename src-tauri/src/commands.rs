@@ -1729,7 +1729,20 @@ pub async fn player_open(
     if let Some(host) = host {
         crate::refit_webview(host);
     }
-    let player = match Player::spawn(app.clone(), &settings, &request, host) {
+    // Warm core: reuse the previous player core when one is live, so a
+    // source/episode switch is a loadfile, not a cold respawn.
+    let core = {
+        let guard = crate::player_slot(&state);
+        guard.as_ref().map(|player| player.core_handle())
+    };
+    let player = match (core.and_then(|core| core.open(&request).ok()), host) {
+        (Some(player), _) => Ok(player),
+        (None, host) => match crate::player::Core::create(app.clone(), &settings, host) {
+            Ok(core) => core.open(&request),
+            Err(error) => Err(error),
+        },
+    };
+    let player = match player {
         Ok(player) => player,
         Err(error) => {
             // A stream started for this open has no player to feed.
