@@ -4,7 +4,7 @@
 // keep the path shape below (or adapt it), and serve this folder anywhere:
 //   bunx serve examples/local-scraper        (or any static file server)
 // then add http://<your-lan-ip>:3000/manifest.json in
-// Duvy Settings -> Addons -> Local scrapers, or the same URL in Nuvio under
+// Duvy Addons -> Scrapers panel, or the same URL in Nuvio under
 // Settings -> Plugins. See docs/SCRAPERS.md for the full contract.
 
 var BASE_URL = "https://example.com";

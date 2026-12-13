@@ -1,45 +1,74 @@
-# Local scrapers
+# Writing Duvy local scrapers
 
-Local scrapers are the Nuvio plugin format: small JavaScript files that run on
-your device, fetch pages, and return direct stream links. Unlike Stremio
-addons, there is no server in between: the scraping logic is the script
-itself. Duvy installs the same repositories Nuvio does, runs the same files,
-and returns their results through the same ranked source picker. A repository
-URL that works in Nuvio works here, and a scraper written for Duvy runs in
-Nuvio unchanged.
+A local scraper is a small JavaScript file that returns direct stream links
+for a movie or TV episode. It runs **on the user's device** inside a sandbox:
+no server, no account, no build step required on Duvy's side.
 
-Duvy ships no scrapers. You install repositories yourself, and only those you
-trust: a scraper is a program, and it gets network access (through Duvy's
-guarded client, below) for as long as it runs.
+Duvy's format is the **Nuvio plugin format**, unchanged:
 
-## Installing a repository
+- A repository URL that works in Nuvio works in Duvy.
+- A scraper written to this guide runs in Nuvio unchanged.
+- CloudStream (`.cs3`) plugins are **not** accepted right now; see the
+  CloudStream section at the end.
 
-Settings → Addons → **Local scrapers** → paste a URL → Install, then switch on
-the scrapers you want. Accepted forms:
+This document is the complete contract. Everything in it was verified against
+the runtime in `src/lib/scrapers/` and the Rust store in
+`src-tauri/src/scrapers.rs`.
+
+## Quick start
+
+1. Write `manifest.json` listing your scrapers (below).
+2. Write one `.js` file per scraper exporting
+   `getStreams(tmdbId, mediaType, season, episode)`.
+3. Serve the folder over HTTP (any static host, GitHub, or a LAN server).
+4. In Duvy: **Addons** (left rail) → **Scrapers** panel (right column) →
+   paste the manifest URL → Install → switch the scraper on.
+5. Test it with the scraper's **Test** bench before publishing.
+
+A runnable starting point lives in
+[`examples/local-scraper/`](../examples/local-scraper). Copy it, point
+`BASE_URL` at your source, adapt the watch-page path.
+
+## Installing a repository: accepted URL forms
 
 | You paste | Duvy reads |
 | --- | --- |
 | `https://raw.githubusercontent.com/owner/repo/main/manifest.json` | that file |
-| `https://raw.githubusercontent.com/owner/repo/refs/heads/main/` | `…/main/manifest.json` |
-| `https://github.com/owner/repo` | `main`, then `master` |
 | `https://github.com/owner/repo/blob/main/manifest.json` | the raw file |
-| `owner/repo` | `main`, then `master` on GitHub |
+| `https://github.com/owner/repo/tree/main/subdir` | `subdir/manifest.json` |
+| `https://github.com/owner/repo` | `main`, then `master` |
+| `owner/repo` | GitHub `main`, then `master` |
 | `https://cdn.jsdelivr.net/gh/owner/repo@main/manifest.json` | that file |
 | `http://192.168.1.5:3000/manifest.json` | that file (LAN dev server) |
 | any other `https://…/manifest.json` | that file |
+| any other directory URL | `manifest.json` appended |
 
-The manifest is capped at 256 KiB, each script at 2 MiB. Refreshing a
-repository re-reads its manifest: new scrapers appear, removed ones leave,
-your on/off choices survive, and a cached script is dropped only when its URL
-changes. Scripts from LAN hosts are re-read on every use, so a local dev
-server always serves your latest edit; remote scripts are cached for a day.
+Limits at install: manifest ≤ 256 KiB. Refreshing a repository re-reads its
+manifest (new scrapers appear, removed ones leave, your on/off choices
+survive). Scripts are cached for a day; scripts served from LAN/local hosts
+are re-read on every use, which makes a local server the fastest dev loop.
 
-Pasting a scraper repository into the addon field (or an addon manifest into
-the scraper field) gives an error naming the right panel.
+## The manifest
 
-## The repository format
+One `manifest.json` per repository:
 
-`manifest.json` at the repository root:
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | no | Repository display name. Falls back to `owner/repo` or the host. |
+| `version` | no | Repository version string, shown in the UI. |
+| `scrapers` | **yes** | Array of scraper entries (below). |
+| `scrapers[].id` | **yes** | Stable unique id within the repo (used for toggles/cache). |
+| `scrapers[].filename` | **yes** | Script path, relative to the manifest (below). |
+| `scrapers[].name` | no | Display name. Falls back to `id`. |
+| `scrapers[].description` | no | One-line description shown in the UI. |
+| `scrapers[].version` | no | Scraper version string. |
+| `scrapers[].author` | no | Author shown in the UI. |
+| `scrapers[].supportedTypes` | no | `"movie"` and/or `"tv"` (Nuvio spellings — **not** `"series"`). Empty/missing defaults to both. |
+| `scrapers[].enabled` | no | Default on/off. Missing = on. |
+| `scrapers[].formats` | no | Informational container list, e.g. `["mkv", "mp4", "m3u8"]`. |
+| `scrapers[].logo` | no | Logo URL shown in the UI. |
+| `scrapers[].contentLanguage` | no | Language codes, e.g. `["en"]`. Informational. |
+| `scrapers[].kind` | no | Omit for JavaScript scrapers. `"cloudstream"` entries exist for the parked CloudStream engine and are **not accepted** today. |
 
 ```json
 {
@@ -49,7 +78,7 @@ the scraper field) gives an error naming the right panel.
     {
       "id": "mysource",
       "name": "MySource",
-      "description": "What it does, in one line",
+      "description": "Direct links from mysource.example watch pages",
       "version": "1.0.0",
       "author": "Your name",
       "supportedTypes": ["movie", "tv"],
@@ -63,176 +92,241 @@ the scraper field) gives an error naming the right panel.
 }
 ```
 
-`filename` is resolved against the manifest's directory. It may not escape
-the repository (`..`, root-relative and protocol-relative paths are refused);
-an absolute `https://` filename on another host is allowed. Unknown manifest
-fields are preserved and ignored.
+`filename` rules:
+
+- Relative paths resolve against the manifest's directory
+  (`providers/mysource.js` next to `manifest.json`).
+- It must stay inside the repository: `..`, root-relative (`/x.js`) and
+  protocol-relative (`//host/x.js`) paths are refused; use `/` separators.
+- An absolute `http(s)://` filename on another host is allowed (CDN-hosted
+  scripts), except internal/metadata addresses.
+- Maximum script size: **2 MiB**. Unknown manifest fields are ignored.
 
 ## The script contract
 
-A scraper is a single classic script. It must export one function:
+### The one export
+
+The script must provide `getStreams`. All of these forms work:
 
 ```js
-// tmdbId: string ("550") · mediaType: "movie" | "tv"
-// season/episode: number or null (TV only)
-function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
-  // Promise of an array of stream objects. Fail soft: return [] on error.
-}
-module.exports = { getStreams };   // or: global.getStreams = getStreams;
+// CommonJS (what bundled Nuvio providers ship)
+module.exports = { getStreams };
+
+// ESM (rewritten onto the runtime's require shim at load)
+export async function getStreams(tmdbId, mediaType, seasonNum, episodeNum) { ... }
+
+// default export object
+export default { getStreams };
+
+// legacy global
+global.getStreams = getStreams;
 ```
 
-Both `async`/`await` and `.then()` chains work. The return value is plain
-data:
+ESM `import`/`export` in source-style files is rewritten automatically, but
+only bare specifiers the runtime provides resolve (next section). Relative
+imports (`./helper.js`) do **not** resolve — ship one self-contained file
+per scraper, or bundle first (esbuild's usual Nuvio output works as-is).
 
-```js
-[{
-  name: "MySource Server1",          // provider + server label (shown in the picker)
-  title: "Movie Title (2024)",       // human title
-  url: "https://cdn.example/x.mkv",  // direct http(s) link
-  quality: "1080p",                  // 720p, 1080p, 4K, Auto... (parsed when absent)
-  size: "1.4 GB",                    // or a byte count as a number
-  headers: { "Referer": "https://source.example/" },  // playback headers, see below
-  provider: "mysource"
-}]
-```
+### Arguments
 
-Rows go through the same ranking as addon streams (quality, size, cached
-heuristics, de-duplication). At most 100 rows per scraper are kept.
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `tmdbId` | string | TMDB id as a decimal string, e.g. `"550"`. Scrapers only run when the title has a known TMDB id. |
+| `mediaType` | `"movie"` \| `"tv"` | Nuvio spelling: TV is `"tv"`, never `"series"`. |
+| `seasonNum` | number \| null | TV only; `null` for movies. |
+| `episodeNum` | number \| null | TV only; `null` for movies. |
 
-### What the runtime provides
+### Return value
 
-The script runs in a Web Worker: no DOM, no Tauri bridge, no filesystem, no
-`localStorage`. That isolation is the security boundary, and it is also why
-the available surface is exactly the one Nuvio's Hermes sandbox offers:
+A Promise (or plain value) resolving to an **array of stream objects**.
+Fail soft: return `[]` when the source has nothing for this title instead of
+throwing — an exception is shown to the user as a scraper failure.
 
-- `fetch(url, init)`: `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS`; string or
-  `URLSearchParams` bodies; `Headers`/record/array header forms. Responses
-  expose `ok`, `status`, `statusText`, `url` (the final URL after redirects),
-  `headers.get()`, `text()`, `json()` and `arrayBuffer()`. Requests are proxied
-  to Rust's addon HTTP client: the same redirect policy (no https→http
-  downgrade, no pivot onto local addresses), the same refusal of internal and
-  cloud-metadata addresses, a 20 s timeout and a 16 MiB body cap. CORS never
-  applies, since the request never comes from the page. `FormData` bodies are
-  not supported; send a string.
-- `require("cheerio-without-node-native")` and `require("cheerio")`: the
-  real cheerio library (`load(html)` plus the usual `$` API).
-- `require("crypto-js")` and a global `CryptoJS`: the full crypto-js build,
-  for the AES/DES/obfuscation work many sources need.
-- `console.log/warn/error/info/debug`: captured and shown in the test bench.
-- Timers (`setTimeout`/`clearTimeout`), `URL`, `TextEncoder`, `atob`/`btoa`,
-  `AbortController`: the standard worker globals.
+| Field | Type | Notes |
+| --- | --- | --- |
+| `url` | string, **required** | Direct `http(s)` media link, or a `magnet:?xt=urn:btih:…` link. Rows without one are dropped. Max 8192 chars. |
+| `name` | string | Server/provider label shown in the picker, e.g. `"MySource Server1"`. |
+| `title` | string | Human-readable stream title, e.g. `"Movie Title (2024) 1080p"`. |
+| `description` | string | Optional extra line. |
+| `quality` | string | `"2160p"`, `"1080p"`, `"720p"`, `"480p"`, `"4K"`, `"Auto"`… Parsed/normalised if absent. |
+| `size` | number **or** string | Number = bytes. String = display text (`"1.4 GB"`, max 24 chars; `"Unknown"` is discarded). |
+| `provider` | string | Fallback label when `name` is empty. |
+| `type` | string | Passthrough label (rarely needed). |
+| `infoHash` / `info_hash` | string | Torrent info hash (makes the row torrent/debrid playable). |
+| `fileIdx` | number | File index inside a multi-file torrent. |
+| `externalUrl` / `external_url` | string | External page for the row. |
+| `headers` | object | Playback headers for the player (below). |
 
-Anything else `require`d throws with a line naming the available modules, so
-a script that bundles its own dependencies (the usual esbuild output) works,
-and one that expects a Node builtin fails loudly in the test bench instead of
-silently returning nothing.
+Unknown fields are dropped. At most **100 rows** per scraper are kept, each
+string field capped at 2048 chars. Rows then go through the same ranking as
+addon streams (quality, size, cached/debrid heuristics, de-duplication) and
+appear in the source picker grouped under your repository's name.
 
-One run gets one fresh worker, terminated when `getStreams` settles or after
-30 seconds (60 in the test bench). Top-level state therefore starts clean on
-every lookup; module-level caches in a script only live for that call.
+Magnet notes: a magnet glued behind a site URL (`https://site/…magnet:?xt=…`)
+is repaired automatically. `{ infoHash, fileIdx }` without a magnet URL is
+also accepted downstream.
 
 ### Playback headers
 
-`headers` on a returned stream are applied by the player (`Referer`,
-`User-Agent`, `Origin`, `Cookie`, …) as mpv `http-header-fields`. Keys and
-values are sanitized in Rust: no CRLF, no `Host`/`Content-Length`/`Connection`
-steering, at most 20 headers. A value containing a comma is dropped at
-playback time because mpv separates fields with commas.
+`headers: { "Referer": "…", "User-Agent": "…", "Origin": "…", "Cookie": "…" }`
+are applied by mpv as `http-header-fields`. Sanitised twice (runtime + Rust):
 
-### TMDB ids
+- at most 20 headers; keys ≤ 64 chars, values ≤ 2048 chars;
+- values containing CR/LF are dropped;
+- `Host`, `Content-Length` and `Connection` steering is refused;
+- a value containing a comma is dropped at playback time (mpv separates
+  fields with commas) — don't encode lists in one header.
 
-Scrapers key on TMDB ids. Duvy calls a scraper only when the title has a known
-TMDB id (from its details record); otherwise that scraper's group in the
-picker explains why it did not run. `supportedTypes` is honoured: a
-movie-only scraper is not asked about series.
+## The runtime surface
 
-## Testing a scraper
+The script runs in a **Web Worker**: no DOM, no Tauri bridge, no filesystem,
+no `localStorage`, no Node.js. One fresh worker per run; it is terminated
+when `getStreams` settles or after **30 s** (60 s in the test bench), so
+module-level state never survives a lookup. Design for that.
 
-Each scraper row in Settings → Addons → Local scrapers has a **Test** bench:
-enter a TMDB id, a type (and season/episode for TV), and Run. You get the
-stream count and names, or the exact error, plus everything the script logged
-with `console.log`: the same loop Nuvio's Plugin Tester gives you.
+### `fetch`
 
-There is also a runnable starting point in
-[`examples/local-scraper/`](../examples/local-scraper): serve that folder with
-any static server (`bunx serve examples/local-scraper`, `python -m http.server`,
-…) and add `http://<lan-ip>:<port>/manifest.json` in Duvy (or in Nuvio, to
-confirm a script behaves the same in both).
+`fetch(url, init)` is a real `Response`-returning fetch, proxied to Rust's
+guarded HTTP client (CORS never applies):
+
+- Methods: `GET POST PUT PATCH DELETE HEAD OPTIONS`.
+- Bodies: string or `URLSearchParams` (also `ArrayBuffer`/typed arrays).
+  `FormData` is **not** supported — send a string.
+- You get `ok`, `status`, `statusText`, `url` (final URL after redirects),
+  `headers.get(...)`, `text()`, `json()`, `arrayBuffer()`.
+- Redirects are followed under Rust's policy: no https→http downgrade, no
+  pivot onto local addresses, every hop re-checked; internal and
+  cloud-metadata addresses are refused (SSRF guard), each request times out
+  after 20 s, responses are capped at 16 MiB, request bodies at 1 MiB.
+- The body is decoded as UTF-8 text in Rust (lossy). `text()`/`json()` are
+  exact; `arrayBuffer()` returns the UTF-8 bytes of that text, so **binary
+  payloads do not survive** — don't fetch binary blobs through scraper fetch.
+- `redirect: "manual"` is not distinguishable through the proxy; inspect
+  `response.url` and headers (e.g. `hx-redirect`) instead.
+
+### Modules
+
+`require(name)` (and the globals) provide exactly:
+
+| Specifier | What it is |
+| --- | --- |
+| `cheerio-without-node-native` | The real cheerio (`load(html)`, full `$` API). This is the name bundled Nuvio providers use. |
+| `cheerio` | Same library, plain export shape. |
+| `crypto-js` | Full crypto-js build; also global `CryptoJS`. |
+
+Anything else throws an error naming the available modules. Bundle every
+other dependency into your file.
+
+ESM equivalents work the same:
+
+```js
+import cheerio from "cheerio-without-node-native";
+import CryptoJS from "crypto-js";
+```
+
+### Globals
+
+Standard worker globals are available: `setTimeout`/`clearTimeout`/`setInterval`,
+`URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
+`AbortController`, `console`. `console.log/info/warn/error/debug` output is
+captured (max 200 lines, 500 chars each) and shown in the test bench; it
+never reaches the app console.
+
+Not available: `document`/`window`, `localStorage`, `process`, Node builtins
+(`fs`, `Buffer`, `crypto` node module), top-level `await` if you also target
+Nuvio's Hermes runtime (avoid it; wrap in an async function).
+
+## A complete template
+
+Copy [`examples/local-scraper/`](../examples/local-scraper) for the full
+working version. The shape of it:
+
+```js
+var BASE_URL = "https://example.com";
+
+var HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Referer: BASE_URL + "/",
+};
+
+async function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
+  var path =
+    mediaType === "tv"
+      ? "/watch/tv/" + tmdbId + "/" + (seasonNum || 1) + "/" + (episodeNum || 1)
+      : "/watch/movie/" + tmdbId;
+  try {
+    var response = await fetch(BASE_URL + path, { headers: HEADERS });
+    if (!response.ok) return [];
+    var html = await response.text();
+    // scrape html (cheerio or regex) into direct media links...
+    return links.map(function (link) {
+      return {
+        name: "MySource Server1",
+        title: "Example stream",
+        url: link.url,
+        quality: "1080p",
+        headers: HEADERS,
+        provider: "mysource",
+      };
+    });
+  } catch (e) {
+    return [];
+  }
+}
+
+module.exports = { getStreams };
+```
+
+Authoring rules of thumb:
+
+- Return `[]`, don't throw, for "not found / blocked / changed markup".
+- Dedupe URLs yourself; resolve relative links against the page URL.
+- Set a browser-like `User-Agent` and the site's `Referer` — many CDNs
+  refuse default clients, and playback headers make the player pass.
+- Keep the whole run inside the time budget: one or two fetches usually
+  beat ten; parallelise independent fetches with `Promise.all`.
+- Log sparingly with `console.log` — it is your only debug channel in the
+  test bench.
+
+## Testing
+
+- **Test bench:** Addons page → Scrapers panel → your scraper row → **Test**.
+  Enter a TMDB id + type (season/episode for TV) and Run. You get the stream
+  count/names or the exact error, plus captured console output. 60 s budget.
+- **LAN dev loop:** serve the folder (`bunx serve examples/local-scraper`,
+  `python -m http.server`, …), install `http://<lan-ip>:<port>/manifest.json`.
+  LAN scripts are re-read on every use, so edits apply immediately.
+- **Repo guards:** `bun scripts/scrapers.check.ts` runs the example provider
+  end-to-end (stubbed fetch, real cheerio) and asserts the sandbox wiring.
+  If you edit the example, keep it green.
 
 ## CloudStream repositories
 
 > **Currently disabled.** CloudStream URLs are rejected at install time and
-> the engine never runs, until the JVM work is revisited. (`CLOUDSTREAM_ENABLED`
-> in `src-tauri/src/scrapers.rs`.) The notes below describe the parked design.
+> the engine never runs. Don't write `.cs3` plugins for Duvy yet.
+> (`CLOUDSTREAM_ENABLED` in `src-tauri/src/scrapers.rs`.)
 
-CloudStream's own plugin format works here too, through a JVM engine. Paste a
-CloudStream repository index (`repo.json`, which points at `plugins.json`
-lists) or a `plugins.json` URL into the same Local scrapers install field.
-Each entry is a `.cs3` bundle: a ZIP with a `manifest.json` and compiled
-Android bytecode (`classes.dex`).
+The parked design, for when it returns: a CloudStream `repo.json` index or
+`plugins.json` list, each entry a `.cs3` bundle (manifest + dex), converted
+with dex2jar and run by Duvy's clean-room Java host (`cs3-host/`) on a
+bundled JRE. Providers search by title text rather than TMDB id, and
+WebView-dependent providers would run headless. None of that is active.
 
-At install time Duvy only stores the plugin list. On first use a plugin is
-downloaded (hash-checked against the list when one is published), converted
-from dex to JVM bytecode with dex2jar (Apache-2.0), and run by the bundled
-host in `cs3-host/` on a trimmed Temurin JRE. The host is a clean-room
-reimplementation of the CloudStream provider API in Java: providers subclass
-its `MainAPI`, and their `search`/`load`/`loadLinks` calls run against it,
-with HTTP through the same OkHttp-based client shape providers expect.
-Converted plugins are cached on disk keyed by their download URL.
+## Compatibility and security, briefly
 
-Differences from JS scrapers to expect:
-
-- CloudStream providers search by title text, not TMDB id. Duvy searches with
-  the title (and year when known) and picks the closest match; a provider
-  with no close match reports that in its picker group instead of guessing.
-- The test bench for a CloudStream plugin takes a title, not a TMDB id.
-- Plugins that need Android UI (settings screens, WebView-based bot solving)
-  run headless: their UI calls are inert stubs, so a provider whose only path
-  to links goes through a WebView challenge may return nothing. Plain
-  HTTP/API providers work as they do in CloudStream.
-- The engine ships as app resources built by
-  `scripts/fetch-cs3-runtime.ps1` (JRE download, dependency jars, host
-  compile); release and CI builds run it before packaging.
-
-## Compatibility notes and limits
-
-- Files are identical to Nuvio's: `providers/*.js` built bundles with
-  `module.exports = { getStreams }` run as-is. The two runtime differences
-  that matter in practice: Duvy's fetch is Chromium-grade (full `Response`
-  API) but goes out over Rustls, so a source whose anti-bot checks the TLS
-  fingerprint may answer differently than it does from Nuvio's React Native
-  stack; and Duvy refuses private/metadata destinations a scraper might
-  otherwise probe.
-- `redirect: "manual"` is not distinguishable through the proxy: redirects
-  are followed under the policy above, and the final URL plus headers (for
-  example `hx-redirect`) are exposed on the response, which covers the
-  providers that inspect them.
-- Scripts should target ES2020-ish JavaScript, like Nuvio's Hermes output:
-  no top-level `await`, no ESM `import` in the shipped file (bundle first).
-- The picker in the desktop app only: the browser preview (`bun run dev`)
-  runs a canned example scraper and routes script fetches through the page's
-  own `fetch`, where CORS applies.
-
-## Security model, briefly
-
-- Script code never touches the page: it runs in a classic Web Worker created
-  from Duvy's own bundle. The CSP was widened by exactly `worker-src 'self'
-  blob:` and `blob:` in `script-src` so the worker (and its script blob) can
-  load; `frame-src 'none'` and the ban on `unsafe-eval` in the page are
-  unchanged. The worker has no DOM and no IPC handle.
-- All script network traffic passes through Rust's guarded client
-  (`scraper_http_fetch`): typed-URL installs from a human, literal internal
-  addresses refused, DNS answers that point at this machine or its network
-  refused for public names, every redirect hop re-checked.
-- Playback headers can never steer mpv into sending a forged `Host` or
-  smuggling CRLF; header values never reach the playback log.
-- Installing a repository only stores its manifest. Script bodies are fetched
-  lazily, size-capped, and cached locally; nothing runs until a title lookup
-  or a test asks for it.
-
-## Privacy
-
-A scraper run sends the TMDB id of the title you open to the script's fetch
-targets, exactly as opening a title sends requests to your addons. Duvy itself
-adds nothing: no telemetry, and the script's own console output stays on this
-device (test bench only).
+- Files are identical to Nuvio's. Runtime differences that matter:
+  Duvy's fetch is Chromium-shaped but goes out over Rustls, so a source
+  checking TLS fingerprints may answer differently than from Nuvio; and
+  Duvy refuses private/metadata destinations a scraper might probe.
+- Target ES2020-ish JavaScript, like Nuvio's Hermes output.
+- The desktop app only: the browser preview (`bun run dev`) runs a canned
+  example scraper and routes fetches through the page, where CORS applies.
+- Script code never touches the page or IPC. All network traffic passes
+  through Rust's guarded client (same SSRF/redirect rules as addon
+  traffic). Installing a repository only stores its manifest; script bodies
+  are fetched lazily, size-capped, and nothing runs until a title lookup or
+  a test asks for it.
+- A scraper run sends the TMDB id you looked up to the script's fetch
+  targets, exactly as opening a title sends requests to your addons. Duvy
+  adds no telemetry of its own.
