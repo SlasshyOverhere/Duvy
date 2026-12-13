@@ -3682,8 +3682,8 @@ button.pill:hover {
 
 .settings-layout {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
-  gap: clamp(28px, 3.5vw, 48px);
+  grid-template-columns: 264px minmax(0, 1fr);
+  gap: clamp(28px, 3vw, 44px);
   align-items: start;
 }
 
@@ -3836,7 +3836,6 @@ button.pill:hover {
 
 .settings-body {
   min-width: 0;
-  max-width: 760px;
 }
 
 .settings-body-head {
@@ -3907,7 +3906,7 @@ button.pill:hover {
 
 .settings-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 360px);
   align-items: center;
   gap: 20px 28px;
   padding: 16px 0;
@@ -4661,7 +4660,6 @@ input[type="range"]::-webkit-slider-thumb {
   align-items: stretch;
   flex-wrap: wrap;
   gap: 10px;
-  max-width: 640px;
 }
 
 .install-form input {
@@ -4777,6 +4775,10 @@ input[type="range"]::-webkit-slider-thumb {
   color: var(--muted);
   line-height: 1.55;
   max-width: 72ch;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .addon-tags {
@@ -4930,6 +4932,21 @@ input[type="range"]::-webkit-slider-thumb {
 .scraper-more {
   padding: 12px 0 2px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* Inline addon preview: two cards per row on wide screens so the tab uses
+   the full settings width instead of one tall column. The Show more popup
+   keeps the single-column list. */
+.addon-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
+}
+
+@media (max-width: 1250px) {
+  .addon-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .scraper-modal-backdrop,

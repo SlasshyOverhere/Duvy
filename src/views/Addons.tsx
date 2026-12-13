@@ -916,7 +916,7 @@ export function AddonsPanel() {
         />
       ) : null}
 
-      <div className="addon-list">
+      <div className="addon-list addon-grid">
         {addons.slice(0, 5).map(renderAddonCard)}
       </div>
       {addons.length > 5 ? (
