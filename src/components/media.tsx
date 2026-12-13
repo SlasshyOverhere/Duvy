@@ -149,10 +149,8 @@ export const PosterCard = memo(function PosterCard({
   wide?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
-  const [logoFailed, setLogoFailed] = useState(false);
   // A corrected URL for the same card gets a fresh attempt.
   useEffect(() => setFailed(false), [item.poster]);
-  useEffect(() => setLogoFailed(false), [item.logo]);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const gradient = placeholderGradient(item.name);
   const percent = entry ? progressPercent(entry.position, entry.duration) : 0;
@@ -197,25 +195,6 @@ export const PosterCard = memo(function PosterCard({
             if (at) setMenu(at);
           }}
         />
-        <div className="poster-hover">
-          {item.logo && !logoFailed ? (
-            <img
-              className="poster-hover-logo"
-              src={item.logo}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              onError={() => setLogoFailed(true)}
-            />
-          ) : (
-            <span className="poster-hover-title">{item.name}</span>
-          )}
-          <span className="poster-hover-meta">
-            {[item.releaseInfo, runtimeLabel(item.runtime), item.imdbRating ? `${item.imdbRating} IMDb` : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        </div>
       </div>
       {caption ? (
         <div className="poster-caption">
@@ -718,7 +697,7 @@ export function Hero({
             {item.description ? <p className="hero-overview">{item.description}</p> : null}
             <div className="hero-actions">
               <button type="button" className="btn btn-primary" onClick={onPlay}>
-                <Icon name="play" size={24} />
+                <Icon name="play" size={20} />
                 <span>Watch</span>
               </button>
               <button
@@ -729,7 +708,7 @@ export function Hero({
                 aria-label={inLibrary ? "Remove from library" : "Add to library"}
                 aria-pressed={inLibrary}
               >
-                <Icon name="library" size={28} />
+                <Icon name="library" size={22} />
               </button>
               <button
                 type="button"
@@ -738,7 +717,7 @@ export function Hero({
                 title="More info"
                 aria-label="More info"
               >
-                <Icon name="info" size={28} />
+                <Icon name="info" size={22} />
               </button>
             </div>
           </div>

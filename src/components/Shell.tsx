@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useApp, usePlayer, type Route } from "../lib/store";
 import { WindowControls } from "./TitleBar";
-import { Icon, IconButton, LogoMark, type IconName } from "./ui";
+import { Icon, IconButton, type IconName } from "./ui";
 
 const RAIL: { route: Route; label: string; icon: IconName }[] = [
   { route: { name: "home" }, label: "Home", icon: "home" },
@@ -20,20 +20,12 @@ function isActive(route: Route, target: Route) {
   return route.name === target.name;
 }
 
-/** Icon-only left rail, Stremio-style: logo on top, settings pinned low. */
+/** Icon-only left rail, Stremio-style: navigation anchored to the bottom. */
 export function Rail() {
   const { navigate, route } = useApp();
   return (
     <nav className="rail" aria-label="Primary">
-      <button
-        type="button"
-        className="rail-logo"
-        onClick={() => navigate({ name: "home" })}
-        aria-label="Duvy home"
-        title="Home"
-      >
-        <LogoMark />
-      </button>
+      <span className="rail-spacer" aria-hidden="true" />
       {RAIL.map((item) => {
         const active = isActive(route, item.route);
         return (
@@ -50,7 +42,6 @@ export function Rail() {
           </button>
         );
       })}
-      <span className="rail-spacer" aria-hidden="true" />
       <button
         type="button"
         className={`rail-btn${route.name === "settings" ? " is-active" : ""}`}
@@ -166,18 +157,6 @@ export function TopBar() {
           label={fullscreen ? "Exit full screen" : "Full screen"}
           onClick={() => void requestFullscreen(!fullscreen)}
         />
-        <button
-          type="button"
-          className="avatar-btn"
-          aria-label="Settings"
-          title="Settings"
-          onClick={() => navigate({ name: "settings", section: "general" })}
-        >
-          <span className="avatar-circle" aria-hidden="true">
-            D
-          </span>
-          <Icon name="chevron" size={14} />
-        </button>
         <WindowControls />
       </div>
     </header>
