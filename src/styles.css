@@ -1833,17 +1833,17 @@ button.pill:hover {
 /* Bottom-right pager: prev/next circles, dash index, pause. */
 .hero-pager {
   position: absolute;
-  right: 32px;
-  bottom: 106px;
+  right: 28px;
+  bottom: 80px;
   z-index: 4;
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
 }
 
 .hero-pager-btn {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -1869,7 +1869,7 @@ button.pill:hover {
 
 .hero-dot {
   position: relative;
-  width: 28px;
+  width: 24px;
   height: 24px;
   padding: 0;
   border: 0;

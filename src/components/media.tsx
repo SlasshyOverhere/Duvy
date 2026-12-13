@@ -693,7 +693,7 @@ export function Hero({
             aria-label="Previous featured title"
             onClick={() => onSelect((index - 1 + count) % count)}
           >
-            <Icon name="back" size={18} />
+            <Icon name="back" size={15} />
           </button>
           <div key={run} className="hero-dots" role="group" aria-label="Featured titles">
             {Array.from({ length: count }, (_, dot) => (
@@ -713,7 +713,7 @@ export function Hero({
             aria-label="Next featured title"
             onClick={() => onSelect((index + 1) % count)}
           >
-            <Icon name="forward" size={18} />
+            <Icon name="forward" size={15} />
           </button>
           {onNext ? (
             <button
@@ -730,7 +730,7 @@ export function Hero({
               title={held ? "Resume featured titles" : "Pause featured titles"}
               aria-label={held ? "Resume featured titles" : "Pause featured titles"}
             >
-              <Icon name={held ? "play" : "pause"} size={16} />
+              <Icon name={held ? "play" : "pause"} size={13} />
             </button>
           ) : null}
         </div>
