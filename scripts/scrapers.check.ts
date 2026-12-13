@@ -153,6 +153,14 @@ check(
   "picker groups scrapers by repository",
   drawer.includes("repo:${repo.url}") && drawer.includes("name: repo.name"),
 );
+const addonsView = read("src/views/Addons.tsx");
+check(
+  "repo cards start collapsed with a five-row preview and Show more popup",
+  addonsView.includes("expandedRepos[repo.url] ?? false") &&
+    addonsView.includes("slice(0, 5)") &&
+    addonsView.includes("Show more") &&
+    addonsView.includes("scraper-modal-card"),
+);
 
 // --- ESM provider sources load through the transform --------------------------
 

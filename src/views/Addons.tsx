@@ -1,11 +1,20 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, openExternal } from "../lib/bridge";
 import { runScraper } from "../lib/scrapers/runtime";
 import type { ScraperInfo } from "../lib/scrapers/types";
 import { useApp } from "../lib/store";
 import type { AddonInfo } from "../lib/types";
 import { errorMessage } from "../lib/format";
-import { Badge, Button, EmptyState, Icon, Loading, Toggle, type IconName } from "../components/ui";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  Icon,
+  Loading,
+  Toggle,
+  useFocusTrap,
+  type IconName,
+} from "../components/ui";
 
 const RESOURCE_LABELS: Record<string, string> = {
   catalog: "Catalogs",
@@ -119,6 +128,26 @@ function LocalScrapersPanel() {
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const [confirmRepoUrl, setConfirmRepoUrl] = useState<string | null>(null);
   const [tests, setTests] = useState<Record<string, ScraperTestState>>({});
+  // Repo cards start collapsed; expanded ones preview five scrapers and the
+  // rest open in the scrollable Show more popup.
+  const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
+  const [showAllRepoUrl, setShowAllRepoUrl] = useState<string | null>(null);
+  const showAllRepo = showAllRepoUrl
+    ? (scrapers.find((repo) => repo.url === showAllRepoUrl) ?? null)
+    : null;
+  const showAllTrap = useFocusTrap<HTMLDivElement>(Boolean(showAllRepo));
+
+  useEffect(() => {
+    if (!showAllRepo) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setShowAllRepoUrl(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [showAllRepo]);
 
   const reload = () =>
     refreshScrapers().catch((e: unknown) => notify(errorMessage(e), "error"));
@@ -244,87 +273,7 @@ function LocalScrapersPanel() {
     }
   };
 
-  return (
-    <div className="scrapers-section">
-      <section className="install-card">
-        <div className="install-copy">
-          <h2>Local scrapers</h2>
-          <p>
-            Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
-            addon server. CloudStream repo.json links work too: those Android plugins run on the
-            bundled JVM engine. Paste a manifest.json or repo.json link, a GitHub repository, or a
-            LAN address from a local dev server, then switch on what you want.
-          </p>
-        </div>
-        <form
-          className="install-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!busy && url.trim()) void install(url);
-          }}
-        >
-          <input
-            value={url}
-            onChange={(event) => setUrl(event.target.value)}
-            placeholder="https://raw.githubusercontent.com/owner/repo/main/manifest.json"
-            aria-label="Scraper repository URL"
-            aria-invalid={error ? true : undefined}
-            spellCheck={false}
-            disabled={busy}
-          />
-          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
-            {busy ? "Installing…" : "Install"}
-          </Button>
-        </form>
-        <p className="install-copy">
-          <span>
-            Scrapers are third-party programs: they run locally with network access through Duvy,
-            and only ever return stream links. Install only repositories you trust, the same as in
-            Nuvio.
-          </span>
-        </p>
-        {error ? (
-          <p className="form-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </section>
-
-      {booting && scrapers.length === 0 ? (
-        <Loading variant="list" label="Loading scrapers" />
-      ) : null}
-
-      {!booting && scrapers.length === 0 ? (
-        <EmptyState
-          icon="puzzle"
-          title="No local scrapers installed"
-          body="Add a Nuvio scraper repository above and its scrapers join the source picker next to your addons."
-        />
-      ) : null}
-
-      <div className="addon-list">
-        {scrapers.map((repo) => {
-          const confirming = confirmRepoUrl === repo.url;
-          const pending = pendingKey === repo.url;
-          return (
-            <article className="addon-card" key={repo.url}>
-              <div className="addon-logo" aria-hidden="true">
-                <Icon name="puzzle" size={26} />
-              </div>
-              <div className="addon-main">
-                <div className="addon-title">
-                  <h3>{repo.name}</h3>
-                  {repo.version ? <span className="addon-version">v{repo.version}</span> : null}
-                </div>
-                <p className="addon-url" title={repo.url}>
-                  {repo.url}
-                </p>
-                <p className="addon-count">
-                  {repo.scrapers.length}{" "}
-                  {repo.scrapers.length === 1 ? "scraper" : "scrapers"}
-                </p>
-                <ul className="scraper-list">
-                  {repo.scrapers.map((scraper) => {
+  const renderScraperRow = (scraper: ScraperInfo) => {
                     const key = `${scraper.repoUrl}#${scraper.id}`;
                     const test = tests[key] ?? emptyTest();
                     const meta = [
@@ -470,8 +419,102 @@ function LocalScrapersPanel() {
                         </div>
                       </li>
                     );
-                  })}
-                </ul>
+  };
+
+  return (
+    <div className="scrapers-section">
+      <section className="install-card">
+        <div className="install-copy">
+          <h2>Local scrapers</h2>
+          <p>
+            Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
+            addon server. CloudStream repo.json links work too: those Android plugins run on the
+            bundled JVM engine. Paste a manifest.json or repo.json link, a GitHub repository, or a
+            LAN address from a local dev server, then switch on what you want.
+          </p>
+        </div>
+        <form
+          className="install-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && url.trim()) void install(url);
+          }}
+        >
+          <input
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://raw.githubusercontent.com/owner/repo/main/manifest.json"
+            aria-label="Scraper repository URL"
+            aria-invalid={error ? true : undefined}
+            spellCheck={false}
+            disabled={busy}
+          />
+          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
+            {busy ? "Installing…" : "Install"}
+          </Button>
+        </form>
+        <p className="install-copy">
+          <span>
+            Scrapers are third-party programs: they run locally with network access through Duvy,
+            and only ever return stream links. Install only repositories you trust, the same as in
+            Nuvio.
+          </span>
+        </p>
+        {error ? (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </section>
+
+      {booting && scrapers.length === 0 ? (
+        <Loading variant="list" label="Loading scrapers" />
+      ) : null}
+
+      {!booting && scrapers.length === 0 ? (
+        <EmptyState
+          icon="puzzle"
+          title="No local scrapers installed"
+          body="Add a Nuvio scraper repository above and its scrapers join the source picker next to your addons."
+        />
+      ) : null}
+
+      <div className="addon-list">
+        {scrapers.map((repo) => {
+          const confirming = confirmRepoUrl === repo.url;
+          const pending = pendingKey === repo.url;
+          const expanded = expandedRepos[repo.url] ?? false;
+          return (
+            <article className="addon-card" key={repo.url}>
+              <div className="addon-logo" aria-hidden="true">
+                <Icon name="puzzle" size={26} />
+              </div>
+              <div className="addon-main">
+                <div className="addon-title">
+                  <h3>{repo.name}</h3>
+                  {repo.version ? <span className="addon-version">v{repo.version}</span> : null}
+                </div>
+                <p className="addon-url" title={repo.url}>
+                  {repo.url}
+                </p>
+                <p className="addon-count">
+                  {repo.scrapers.length}{" "}
+                  {repo.scrapers.length === 1 ? "scraper" : "scrapers"}
+                </p>
+                {expanded ? (
+                  <>
+                    <ul className="scraper-list">
+                      {repo.scrapers.slice(0, 5).map(renderScraperRow)}
+                    </ul>
+                    {repo.scrapers.length > 5 ? (
+                      <div className="scraper-more">
+                        <Button onClick={() => setShowAllRepoUrl(repo.url)}>
+                          Show more ({repo.scrapers.length - 5} more)
+                        </Button>
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
               </div>
               <div className="addon-actions">
                 {confirming ? (
@@ -494,6 +537,17 @@ function LocalScrapersPanel() {
                 ) : (
                   <>
                     <CardButton
+                      icon="chevron"
+                      label={`${expanded ? "Collapse" : "Expand"} ${repo.name}`}
+                      rotate={expanded ? 180 : 0}
+                      onClick={() =>
+                        setExpandedRepos((current) => ({
+                          ...current,
+                          [repo.url]: !expanded,
+                        }))
+                      }
+                    />
+                    <CardButton
                       icon="refresh"
                       label={`Refresh ${repo.name}`}
                       disabled={pendingKey !== null}
@@ -515,6 +569,44 @@ function LocalScrapersPanel() {
           );
         })}
       </div>
+
+      {showAllRepo ? (
+        <div
+          className="scraper-modal-backdrop"
+          onClick={() => setShowAllRepoUrl(null)}
+        >
+          <div
+            ref={showAllTrap}
+            className="scraper-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${showAllRepo.name} scrapers`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="scraper-modal-head">
+              <div>
+                <h2>{showAllRepo.name}</h2>
+                <p className="addon-count">
+                  {showAllRepo.scrapers.length}{" "}
+                  {showAllRepo.scrapers.length === 1 ? "scraper" : "scrapers"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                autoFocus
+                aria-label="Close"
+                onClick={() => setShowAllRepoUrl(null)}
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
+            <ul className="scraper-list scraper-modal-list">
+              {showAllRepo.scrapers.map(renderScraperRow)}
+            </ul>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
