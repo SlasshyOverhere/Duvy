@@ -5,11 +5,13 @@ import { rememberSource, useApp } from "../lib/store";
 import type { Details, MetaPreview, StreamOption, Video } from "../lib/types";
 import { StreamDrawer } from "../components/StreamDrawer";
 import { PosterCard, Row, menuFromKey, useDragScroll } from "../components/media";
-import { Button, ContextMenu, EmptyState, Icon, IconButton, ImdbMark, Loading, type ContextAction } from "../components/ui";
+import { Button, ContextMenu, EmptyState, Icon, IconButton, Loading, type ContextAction } from "../components/ui";
 import {
   airOrder,
   episodeCode,
   episodesUpTo,
+  formatRuntimeForDisplay,
+  mediaStatusLabel,
   placeholderGradient,
   progressPercent,
   runtimeLabel,
@@ -41,15 +43,6 @@ function firstSeason(details: Details): number | null {
   );
   // Prefer a real season over Specials (season 0).
   return seasons.find((value) => value > 0) ?? seasons[0] ?? null;
-}
-
-/** TMDB sends a language code; the table reads better as its name. */
-function languageName(code: string): string {
-  try {
-    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) ?? code;
-  } catch {
-    return code;
-  }
 }
 
 /** Episode still or trailer frame. Addons ship dead image URLs often enough
@@ -163,6 +156,7 @@ export function DetailsView({
   const [menu, setMenu] = useState<{ x: number; y: number; video: Video } | null>(null);
   const [actionsMenu, setActionsMenu] = useState<{ x: number; y: number } | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [brokenSeasons, setBrokenSeasons] = useState<ReadonlySet<number>>(new Set());
@@ -348,6 +342,8 @@ export function DetailsView({
         <PosterCard
           key={item.id}
           item={item}
+          wide
+          caption
           onOpen={() =>
             navigate({ name: "details", id: item.id, type: item.type, preview: item })
           }
@@ -619,12 +615,15 @@ export function DetailsView({
     : details.country ?? [];
   const factRows = (
     [
-      ["Status", details.status ?? ""],
-      ["Release info", details.releaseInfo ?? ""],
-      ["Runtime", runtimeLabel(details.runtime) ?? ""],
+      ["Status", details.status ? mediaStatusLabel(details.status) : ""],
+      ["Release Info", details.year ?? details.releaseInfo ?? ""],
+      ["Runtime", formatRuntimeForDisplay(details.runtime) ?? ""],
       ["Certification", details.certification ?? ""],
-      ["Origin country", origin.join(", ")],
-      ["Original language", details.originalLanguage ? languageName(details.originalLanguage) : ""],
+      ["Origin Country", origin.join(", ")],
+      [
+        "Original Language",
+        details.originalLanguage ? details.originalLanguage.toUpperCase() : "",
+      ],
     ] as Array<[string, string]>
   ).filter(([, value]) => value);
 
@@ -677,23 +676,47 @@ export function DetailsView({
               )}
             </h1>
               <div className="detail-meta">
-                <span className="detail-kind">{details.type === "series" ? "Show" : "Movie"}</span>
-                {details.year ? <span>{details.year}</span> : null}
-                {runtimeLabel(details.runtime) ? <span>{runtimeLabel(details.runtime)}</span> : null}
+                <div className="detail-meta-row">
+                  {details.year ? <span className="detail-meta-strong">{details.year}</span> : null}
+                  {runtimeLabel(details.runtime) ? (
+                    <span className="detail-meta-strong">
+                      {formatRuntimeForDisplay(details.runtime)}
+                    </span>
+                  ) : null}
+                  {details.certification ? (
+                    <span className="hero-status-pill detail-cert">{details.certification}</span>
+                  ) : null}
+                </div>
                 {rating ? (
-                  <span className="detail-rating">
-                    <span>{rating}</span>
-                    <ImdbMark />
-                  </span>
+                  <div className="detail-meta-row">
+                    <span className="hero-imdb">
+                      <span className="imdb-chip">IMDb</span>
+                      <span className="hero-imdb-rating">{rating}</span>
+                    </span>
+                  </div>
                 ) : null}
-                {details.status ? <span>{details.status}</span> : null}
-                {(details.genres ?? []).slice(0, 3).map((genre) => (
-                  <span key={genre} className="detail-genre">
-                    {genre}
-                  </span>
-                ))}
+                {(details.genres ?? []).length ? (
+                  <div className="detail-genres">
+                    {(details.genres ?? []).join(" • ")}
+                  </div>
+                ) : null}
               </div>
-              <p className="detail-overview">{details.description || "No overview yet."}</p>
+              <div className="detail-overview-wrap">
+                <p className={`detail-overview${overviewOpen ? " is-open" : ""}`}>
+                  {details.description || "No overview yet."}
+                </p>
+                {details.description && details.description.length > 220 ? (
+                  <button
+                    type="button"
+                    className="detail-overview-toggle"
+                    aria-expanded={overviewOpen}
+                    onClick={() => setOverviewOpen((open) => !open)}
+                  >
+                    {overviewOpen ? "Show Less" : "Show More"}
+                    <Icon name="chevron" size={12} />
+                  </button>
+                ) : null}
+              </div>
 
               <div className={`detail-actions${actionsOpen ? " is-open" : ""}`}>
                 <button
@@ -829,18 +852,19 @@ export function DetailsView({
           <h2>{isSeries ? "Network" : "Production"}</h2>
           <div className="network-row">
             {studios.slice(0, 6).map((studio) => (
-              <span className="network" key={studio.name}>
+              <span className="network" key={studio.name} title={studio.name}>
                 {studio.logo && !brokenPhotos[studio.name] ? (
                   <img
                     src={studio.logo}
-                    alt=""
+                    alt={studio.name}
                     loading="lazy"
                     onError={() =>
                       setBrokenPhotos((current) => ({ ...current, [studio.name]: true }))
                     }
                   />
-                ) : null}
-                <span className="network-name">{studio.name}</span>
+                ) : (
+                  <span className="network-name">{studio.name}</span>
+                )}
               </span>
             ))}
           </div>
@@ -939,7 +963,7 @@ export function DetailsView({
 
       {factRows.length ? (
         <section className="detail-shell detail-section">
-          <h2>Details</h2>
+          <h2>{isSeries ? "Series Details" : "Movie Details"}</h2>
           <dl className="detail-table">
             {factRows.map(([label, value]) => (
               <div key={label}>
@@ -958,6 +982,8 @@ export function DetailsView({
               <PosterCard
                 key={item.id}
                 item={item}
+                wide
+                caption
                 onOpen={() =>
                   navigate({ name: "details", id: item.id, type: item.type, preview: item })
                 }

@@ -2380,53 +2380,85 @@ button.pill:hover {
   display: block;
   width: auto;
   height: auto;
-  max-width: min(340px, 52%);
-  max-height: clamp(58px, 6.2vw, 94px);
+  max-width: min(560px, 62%);
+  max-height: clamp(72px, 9vw, 150px);
   object-fit: contain;
   object-position: left center;
 }
 
+/* Nuvio's stacked hero meta: year/runtime/cert, ratings, then genres. */
 .detail-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.detail-meta-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  row-gap: 4px;
-  margin-top: 14px;
-  font-size: 13.5px;
-  color: var(--muted);
+  gap: 10px;
+  font-size: 15px;
 }
 
-.detail-meta > * + *::before {
-  content: "·";
-  margin: 0 10px;
-  color: var(--faint);
-}
-
-.detail-kind {
+.detail-meta-strong {
   color: var(--text);
+  font-weight: 700;
+}
+
+.detail-cert {
+  font-size: 0.72rem;
+}
+
+.detail-genres {
+  font-size: 14px;
   font-weight: 600;
+  color: rgba(255, 255, 255, 0.75);
 }
 
-.detail-rating {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.detail-rating > span {
-  color: var(--accent);
-}
-
-.detail-genre {
-  color: var(--muted);
+.detail-overview-wrap {
+  margin-top: 16px;
 }
 
 .detail-overview {
-  margin-top: 16px;
-  max-width: 58ch;
-  font-size: 14.5px;
+  margin: 0;
+  max-width: 72ch;
+  font-size: 15px;
   line-height: 1.65;
+  color: rgba(255, 255, 255, 0.82);
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.detail-overview.is-open {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.detail-overview-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.detail-overview-toggle svg {
+  transition: transform 0.2s var(--ease);
+}
+
+.detail-overview-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
 }
 
 .detail-actions {
@@ -2460,6 +2492,10 @@ button.pill:hover {
 
 /* Play carries its label, so it sizes to the text like the rest of the row. */
 .detail-actions .btn.btn-primary {
+  min-width: min(400px, 85%);
+  min-height: 52px;
+  padding-inline: 28px;
+  font-size: 15px;
   font-weight: 600;
   color: #0a0a0a;
   background: #ffffff;
@@ -2663,34 +2699,37 @@ button.pill:hover {
   gap: 18px 32px;
 }
 
+/* Studio marks sit in light tiles, logos centred, as in Nuvio. */
 .network {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  max-width: 180px;
-  font-size: 13px;
-  color: var(--muted);
+  align-items: center;
+  justify-content: center;
+  width: 132px;
+  height: 68px;
+  padding: 12px 18px;
+  border-radius: 12px;
+  background: #e9e9e9;
 }
 
-/* Artwork keeps its own colour: inverting it flattened every mark to a white blob. */
 .network img {
   display: block;
-  height: 38px;
+  height: 36px;
   width: auto;
   max-width: 100%;
   object-fit: contain;
 }
 
 .network-name {
-  font-size: 12.5px;
+  font-size: 13px;
+  font-weight: 650;
   line-height: 1.35;
-  color: var(--faint);
+  color: #161616;
+  text-align: center;
 }
 
 .trailer-card {
   flex: 0 0 auto;
-  width: 260px;
+  width: 300px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2768,12 +2807,13 @@ button.pill:hover {
 }
 
 .detail-table dt {
-  color: var(--faint);
+  color: rgba(255, 255, 255, 0.85);
+  font-weight: 600;
 }
 
 .detail-table dd {
   margin: 0;
-  color: var(--muted);
+  color: rgba(255, 255, 255, 0.62);
   overflow-wrap: anywhere;
 }
 
@@ -3011,7 +3051,7 @@ button.pill:hover {
 
 .cast-card {
   flex: 0 0 auto;
-  width: 112px;
+  width: 132px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3021,7 +3061,7 @@ button.pill:hover {
 }
 
 .cast-photo {
-  width: 100px;
+  width: 122px;
   aspect-ratio: 1;
   border-radius: 50%;
   overflow: hidden;

@@ -152,8 +152,10 @@ export const PosterCard = memo(function PosterCard({
   wide?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
+  // Wide cards are landscape rows: the backdrop is the art, poster cropped.
+  const artSrc = wide ? item.background ?? item.poster : item.poster;
   // A corrected URL for the same card gets a fresh attempt.
-  useEffect(() => setFailed(false), [item.poster]);
+  useEffect(() => setFailed(false), [artSrc]);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const gradient = placeholderGradient(item.name);
   const percent = entry ? progressPercent(entry.position, entry.duration) : 0;
@@ -170,9 +172,9 @@ export const PosterCard = memo(function PosterCard({
           setMenu({ x: event.clientX, y: event.clientY });
         }}
       >
-        {item.poster && !failed ? (
+        {artSrc && !failed ? (
           <img
-            src={item.poster}
+            src={artSrc}
             alt=""
             loading="lazy"
             decoding="async"
