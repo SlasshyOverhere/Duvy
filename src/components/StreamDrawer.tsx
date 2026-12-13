@@ -108,33 +108,25 @@ export function StreamDrawer({
   type Target = {
     key: string;
     name: string;
-    repoUrl?: string;
-    scraperId?: string;
-    kind?: string;
   };
   const targets = useMemo(() => {
     const addonTargets: Target[] = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
-    // Local scrapers run by TMDB id, in their own groups after the addons.
+    // Every local scraper, JS or Cloudstream, shares one picker group.
     const wanted = request ? nuvioMediaType(request.mediaType) : null;
-    const scraperTargets: Target[] = scrapers.flatMap((repo) =>
-      repo.scrapers
-        .filter(
-          (scraper) =>
-            scraper.enabled &&
-            (wanted === null ||
-              scraper.supportedTypes.length === 0 ||
-              scraper.supportedTypes.includes(wanted)),
-        )
-        .map((scraper) => ({
-          key: `scraper:${scraper.repoUrl}#${scraper.id}`,
-          name: scraper.name,
-          repoUrl: scraper.repoUrl,
-          scraperId: scraper.id,
-          kind: scraper.kind,
-        })),
+    const hasScrapers = scrapers.some((repo) =>
+      repo.scrapers.some(
+        (scraper) =>
+          scraper.enabled &&
+          (wanted === null ||
+            scraper.supportedTypes.length === 0 ||
+            scraper.supportedTypes.includes(wanted)),
+      ),
     );
+    const scraperTargets: Target[] = hasScrapers
+      ? [{ key: "__scrapers", name: "Local Scrapers" }]
+      : [];
     // The viewer's own Drive copies lead the picker when they exist.
     const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Google Drive" }] : [];
     return [...drive, ...addonTargets, ...scraperTargets];
@@ -161,47 +153,79 @@ export function StreamDrawer({
   };
 
   // Every addon is asked on its own, so the first answer can be shown while
-  // the rest are still scraping. One dead addon only costs its own section.
+  // the rest are still scraping. Local scrapers share one group: all of them
+  // run together and their rows merge, with failures named in the group.
   const load = useCallback(
     (key: string) => {
       if (!request) return;
-      const loadScraperRows = (targetKey: string): Promise<StreamOption[]> => {
-        const target = targets.find((entry) => entry.key === targetKey);
-        if (!target?.repoUrl || !target.scraperId) {
-          return api.streams({ ...request, addon: targetKey });
-        }
-        if (target.kind === "cloudstream") {
-          return api.cloudstream.streams({
-            repoUrl: target.repoUrl,
-            id: target.scraperId,
-            title: request.title ?? title,
-            year: request.year ?? null,
+      const loadAllScrapers = async (): Promise<{
+        rows: StreamOption[];
+        error: string | null;
+      }> => {
+        const wanted = nuvioMediaType(request.mediaType);
+        const eligible = scrapers.flatMap((repo) =>
+          repo.scrapers
+            .filter(
+              (scraper) =>
+                scraper.enabled &&
+                (scraper.supportedTypes.length === 0 ||
+                  scraper.supportedTypes.includes(wanted)),
+            )
+            .map((scraper) => ({ scraper })),
+        );
+        const runOne = async (scraper: (typeof eligible)[number]["scraper"]) => {
+          if (scraper.kind === "cloudstream") {
+            return api.cloudstream.streams({
+              repoUrl: scraper.repoUrl,
+              id: scraper.id,
+              title: request.title ?? title,
+              year: request.year ?? null,
+              mediaType: request.mediaType,
+              season: request.season,
+              episode: request.episode,
+            });
+          }
+          const tmdbId = scraperTmdbId(request.id, request.tmdbId);
+          if (!tmdbId) {
+            throw new Error("This title has no TMDB id, so JS scrapers cannot run for it");
+          }
+          const source = await api.scrapers.script(scraper.repoUrl, scraper.id);
+          const result = await runScraper(source, {
+            tmdbId,
             mediaType: request.mediaType,
             season: request.season,
             episode: request.episode,
           });
-        }
-        const tmdbId = scraperTmdbId(request.id, request.tmdbId);
-        if (!tmdbId) {
-          return Promise.reject(
-            new Error("This title has no TMDB id, so local scrapers cannot run for it"),
-          );
-        }
-        return api.scrapers
-          .script(target.repoUrl, target.scraperId)
-          .then((source) =>
-            runScraper(source, {
-              tmdbId,
-              mediaType: request.mediaType,
-              season: request.season,
-              episode: request.episode,
-            }),
-          )
-          .then((result) =>
-            result.streams.length
-              ? api.scrapers.normalize(target.name, result.streams)
-              : [],
-          );
+          return result.streams.length
+            ? api.scrapers.normalize(scraper.name, result.streams)
+            : [];
+        };
+        const settled = await Promise.allSettled(eligible.map(({ scraper }) => runOne(scraper)));
+        const rows: StreamOption[] = [];
+        const seen = new Set<string>();
+        const errors: string[] = [];
+        settled.forEach((outcome, index) => {
+          if (outcome.status === "fulfilled") {
+            for (const row of outcome.value) {
+              const dedupeKey = row.infoHash
+                ? `hash:${row.infoHash.toLowerCase()}:${row.fileIdx ?? -1}`
+                : (row.url ?? row.title ?? row.name ?? "");
+              if (dedupeKey && !seen.has(dedupeKey)) {
+                seen.add(dedupeKey);
+                rows.push(row);
+              } else if (!dedupeKey) {
+                rows.push(row);
+              }
+            }
+          } else {
+            errors.push(`${eligible[index]?.scraper.name ?? "Scraper"}: ${errorMessage(outcome.reason)}`);
+          }
+        });
+        const joined = errors.join(" · ");
+        return {
+          rows,
+          error: joined ? (joined.length > 240 ? `${joined.slice(0, 240)}…` : joined) : null,
+        };
       };
       const run = runId.current;
       setGroups((current) =>
@@ -212,14 +236,18 @@ export function StreamDrawer({
       (key === "__drive"
         ? api.cloud
             .streamsFor(request.id, request.imdbId, request.season, request.episode)
-            .then((rows) => rows.map(cloudStreamOption))
-        : loadScraperRows(key)
+            .then((rows) => ({ rows: rows.map(cloudStreamOption), error: null }))
+        : key === "__scrapers"
+          ? loadAllScrapers()
+          : api
+              .streams({ ...request, addon: key })
+              .then((rows) => ({ rows, error: null }))
       )
-        .then((rows) => {
+        .then(({ rows, error }) => {
           if (run !== runId.current) return;
           setGroups((current) =>
             current.map((group) =>
-              group.key === key ? { ...group, streams: rows, state: "done" } : group,
+              group.key === key ? { ...group, streams: rows, state: "done", error } : group,
             ),
           );
         })
@@ -234,7 +262,7 @@ export function StreamDrawer({
           );
         });
     },
-    [request, targets],
+    [request, targets, scrapers],
   );
 
   // A new title opens on All. Answers from each addon stay in their own
