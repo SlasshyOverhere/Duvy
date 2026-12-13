@@ -4964,45 +4964,84 @@ input[type="range"]::-webkit-slider-thumb {
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-/* Inline addon preview: two cards per row on wide screens so the tab uses
-   the full settings width instead of one tall column. The Show more popup
-   keeps the single-column list. */
-.addon-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: stretch;
+/* Addon rows, Stremio-style: big bare logo, name and type line, then the
+   description; an outlined Uninstall pill and a quiet links row on the
+   right. The Show more popup reuses the same cards at popup width. */
+.addon-card-row {
+  grid-template-columns: 72px minmax(0, 1fr) 204px;
+  padding: 20px 22px;
 }
 
-@media (max-width: 1250px) {
-  .addon-grid {
-    grid-template-columns: 1fr;
-  }
+.addon-card-row .addon-logo {
+  width: 72px;
+  height: 72px;
 }
 
-/* In the two-column preview the action buttons move under the copy instead
-   of squeezing the middle column into ribbons. */
-@media (min-width: 1251px) {
-  .addon-grid .addon-card {
-    grid-template-columns: 48px minmax(0, 1fr);
-    grid-template-areas:
-      "logo main"
-      "logo actions";
+.addon-card-row .addon-logo img {
+  max-width: 72px;
+  max-height: 72px;
+}
+
+.addon-side {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.addon-side > .btn {
+  border-radius: var(--pill);
+  justify-content: center;
+}
+
+.addon-side-links {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.addon-text-link {
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.addon-text-link:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.addon-text-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (max-width: 900px) {
+  .addon-card-row {
+    grid-template-columns: 56px minmax(0, 1fr);
   }
 
-  .addon-grid .addon-logo {
-    grid-area: logo;
+  .addon-card-row .addon-logo {
+    width: 56px;
+    height: 56px;
   }
 
-  .addon-grid .addon-main {
-    grid-area: main;
+  .addon-side {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
   }
 
-  .addon-grid .addon-actions {
-    grid-area: actions;
-    justify-content: flex-start;
-    padding-top: 12px;
-    margin-top: 6px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  .addon-side > .btn {
+    width: auto;
   }
 }
 

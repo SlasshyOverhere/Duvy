@@ -687,6 +687,15 @@ export function AddonsPanel() {
     }
   };
 
+  const copyAddonUrl = async (addon: AddonInfo) => {
+    try {
+      await navigator.clipboard.writeText(addon.url);
+      notify("Addon link copied");
+    } catch {
+      notify("Could not copy the addon link", "error");
+    }
+  };
+
   const move = async (addon: AddonInfo, delta: number) => {
     setPendingUrl(addon.url);
     try {
@@ -718,7 +727,11 @@ export function AddonsPanel() {
           const pending = pendingUrl === addon.url;
           const pendingAny = pendingUrl !== null;
           const confirming = confirmUrl === addon.url;
-          const tags = [
+          const typeLabel = addon.types
+            .map((type) => type.charAt(0).toUpperCase() + type.slice(1))
+            .join(", ");
+          const meta = [
+            typeLabel || null,
             ...addon.resources
               .filter((resource) => RESOURCE_LABELS[resource])
               .map((resource) => RESOURCE_LABELS[resource]),
@@ -734,12 +747,15 @@ export function AddonsPanel() {
           const builtin = isBuiltin(addon);
 
           return (
-            <article className={`addon-card${addon.enabled ? "" : " is-off"}`} key={addon.url}>
+            <article
+              className={`addon-card addon-card-row${addon.enabled ? "" : " is-off"}`}
+              key={addon.url}
+            >
               <div className="addon-logo">
                 {addon.logo ? (
                   <img src={addon.logo} alt="" />
                 ) : (
-                  <span>{addon.name.slice(0, 1)}</span>
+                  <Icon name="puzzle" size={46} />
                 )}
               </div>
               <div className="addon-main">
@@ -748,15 +764,11 @@ export function AddonsPanel() {
                   {addon.version ? <span className="addon-version">v{addon.version}</span> : null}
                   {addon.configurationRequired ? <Badge tone="warn">Setup required</Badge> : null}
                 </div>
+                {meta ? <p className="addon-count">{meta}</p> : null}
+                {addon.description ? <p className="addon-desc">{addon.description}</p> : null}
                 <p className="addon-url" title={addon.url}>
                   {addon.url}
                 </p>
-                {addon.description ? <p className="addon-desc">{addon.description}</p> : null}
-                {tags ? (
-                  <div className="addon-tags">
-                    <span className="addon-count">{tags}</span>
-                  </div>
-                ) : null}
                 <div className="addon-switch">
                   {builtin && addon.enabled ? null : (
                     <Toggle
@@ -785,18 +797,20 @@ export function AddonsPanel() {
                   </p>
                 ) : null}
               </div>
-              <div className="addon-actions" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <div className="addon-side">
                 {confirming ? (
                   <>
                     <Button
                       variant="danger"
-                      icon="trash"
+                      full
                       disabled={pendingAny}
                       onClick={() => void remove(addon)}
                     >
                       {pending ? "Removing…" : "Remove"}
                     </Button>
                     <Button
+                      variant="ghost"
+                      full
                       disabled={pendingAny}
                       autoFocus
                       onClick={() => {
@@ -809,50 +823,63 @@ export function AddonsPanel() {
                   </>
                 ) : (
                   <>
-                    <CardButton
-                      icon="chevron"
-                      label={`Move ${addon.name} up`}
-                      rotate={-90}
-                      disabled={pendingAny || index === 0}
-                      onClick={() => void move(addon, -1)}
-                    />
-                    <CardButton
-                      icon="chevron"
-                      label={`Move ${addon.name} down`}
-                      rotate={90}
-                      disabled={pendingAny || index === addons.length - 1}
-                      onClick={() => void move(addon, 1)}
-                    />
-                    <CardButton
-                      icon="refresh"
-                      label={`Refresh ${addon.name}`}
+                    <Button
+                      variant="ghost"
+                      full
                       disabled={pendingAny}
-                      onClick={() => void refresh(addon)}
-                    />
-                    {configureUrl ? (
-                      <Button
-                        icon="external"
-                        onClick={() =>
-                          void openExternal(configureUrl).catch(() =>
-                            notify("Could not open the addon settings", "error"),
-                          )
-                        }
-                      >
-                        Configure
-                      </Button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="icon-btn danger"
-                      aria-label={`Remove ${addon.name}`}
-                      disabled={pendingAny}
-                      onClick={(event) => {
-                        removeOpener.current = event.currentTarget;
+                      onClick={() => {
+                        removeOpener.current =
+                          document.activeElement instanceof HTMLElement
+                            ? document.activeElement
+                            : null;
                         setConfirmUrl(addon.url);
                       }}
                     >
-                      <Icon name="trash" size={17} />
-                    </button>
+                      {pending ? "Removing…" : "Uninstall"}
+                    </Button>
+                    <div className="addon-side-links">
+                      <CardButton
+                        icon="chevron"
+                        label={`Move ${addon.name} up`}
+                        rotate={-90}
+                        disabled={pendingAny || index === 0}
+                        onClick={() => void move(addon, -1)}
+                      />
+                      <CardButton
+                        icon="chevron"
+                        label={`Move ${addon.name} down`}
+                        rotate={90}
+                        disabled={pendingAny || index === addons.length - 1}
+                        onClick={() => void move(addon, 1)}
+                      />
+                      <CardButton
+                        icon="refresh"
+                        label={`Refresh ${addon.name}`}
+                        disabled={pendingAny}
+                        onClick={() => void refresh(addon)}
+                      />
+                      {configureUrl ? (
+                        <button
+                          type="button"
+                          className="addon-text-link"
+                          onClick={() =>
+                            void openExternal(configureUrl).catch(() =>
+                              notify("Could not open the addon settings", "error"),
+                            )
+                          }
+                        >
+                          Configure
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="addon-text-link"
+                        disabled={pendingAny}
+                        onClick={() => void copyAddonUrl(addon)}
+                      >
+                        Copy link
+                      </button>
+                    </div>
                   </>
                 )}
               </div>
@@ -916,7 +943,7 @@ export function AddonsPanel() {
         />
       ) : null}
 
-      <div className="addon-list addon-grid">
+      <div className="addon-list">
         {addons.slice(0, 5).map(renderAddonCard)}
       </div>
       {addons.length > 5 ? (
