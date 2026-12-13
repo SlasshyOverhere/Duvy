@@ -5205,6 +5205,149 @@ input[type="range"]::-webkit-slider-thumb {
   width: min(880px, 100%);
 }
 
+.list-modal-card.addon-dialog-card {
+  width: min(480px, 100%);
+  padding: 26px 28px 22px;
+}
+
+.addon-dialog-title {
+  margin: 0 0 12px;
+  font-size: 1.4rem;
+  font-weight: 600;
+}
+
+.addon-dialog-notice {
+  margin: 0 0 20px;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.addon-dialog-input {
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.addon-dialog-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.addon-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.addon-dialog-actions .btn {
+  height: 44px;
+  padding: 0 24px;
+  border-radius: 4rem;
+  font-weight: 700;
+}
+
+.addon-dialog-quick {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.addon-share-head {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+
+.addon-share-logo {
+  flex: 0 0 auto;
+  width: 80px;
+  height: 80px;
+  display: grid;
+  place-items: center;
+}
+
+.addon-share-logo img {
+  max-width: 100%;
+  max-height: 100%;
+  padding: 8px;
+  object-fit: contain;
+}
+
+.addon-share-logo svg {
+  width: 100%;
+  height: 100%;
+  padding: 12px;
+  color: var(--text);
+}
+
+.addon-share-name {
+  font-size: 1.6rem;
+  line-height: 1.25;
+}
+
+.addon-share-version {
+  margin-top: 6px;
+  opacity: 0.6;
+}
+
+.addon-share-box {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.addon-share-box input {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  padding: 0 18px;
+  border-radius: 4rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.addon-share-box .btn {
+  height: 48px;
+  padding: 0 22px;
+  border-radius: 4rem;
+  font-weight: 700;
+}
+
+.addon-details-desc {
+  display: block;
+  margin-top: 10px;
+  color: var(--text);
+  overflow: visible;
+}
+
+.addon-details-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+}
+
+.addon-details-actions .btn {
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 4rem;
+  font-weight: 700;
+}
+
+.addon-card-row {
+  cursor: pointer;
+}
+
 @media (max-width: 900px) {
   .addon-card-row {
     grid-template-columns: 96px minmax(0, 1fr);

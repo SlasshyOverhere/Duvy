@@ -625,20 +625,28 @@ export function AddonsPanel() {
   const [filterMode, setFilterMode] = useState<"installed" | "enabled" | "disabled">("installed");
   const [typeFilter, setTypeFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const installInputRef = useRef<HTMLInputElement | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [shareAddon, setShareAddon] = useState<AddonInfo | null>(null);
+  const [detailsAddon, setDetailsAddon] = useState<AddonInfo | null>(null);
   const addonsTrap = useFocusTrap<HTMLDivElement>(showAllAddons);
+  const addTrap = useFocusTrap<HTMLDivElement>(addModalOpen);
+  const shareTrap = useFocusTrap<HTMLDivElement>(Boolean(shareAddon));
+  const detailsTrap = useFocusTrap<HTMLDivElement>(Boolean(detailsAddon));
 
   useEffect(() => {
-    if (!showAllAddons) return;
+    if (!showAllAddons && !addModalOpen && !shareAddon && !detailsAddon) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      setShowAllAddons(false);
+      if (detailsAddon) setDetailsAddon(null);
+      else if (shareAddon) setShareAddon(null);
+      else if (addModalOpen) setAddModalOpen(false);
+      else setShowAllAddons(false);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [showAllAddons]);
+  }, [showAllAddons, addModalOpen, shareAddon, detailsAddon]);
 
   const typeOptions = [...new Set(addons.flatMap((addon) => addon.types))];
   const query = searchQuery.trim().toLowerCase();
@@ -652,9 +660,8 @@ export function AddonsPanel() {
   );
 
   const focusInstall = () => {
-    const el = installInputRef.current;
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    window.setTimeout(() => el?.focus({ preventScroll: true }), 250);
+    setError(null);
+    setAddModalOpen(true);
   };
 
   // A failed list reload must not read as a failed action, and must not reject
@@ -670,6 +677,7 @@ export function AddonsPanel() {
       const installed = await api.addons.install(target);
       await reload();
       setUrl("");
+      setAddModalOpen(false);
       notify(`${installed.name} installed`, "success");
     } catch (e) {
       const message = errorMessage(e);
@@ -743,6 +751,10 @@ export function AddonsPanel() {
   };
 
   const loading = booting || (busy && addons.length === 0);
+  const detailsConfigureUrl =
+    detailsAddon && detailsAddon.configureUrl && /^https?:\/\//i.test(detailsAddon.configureUrl)
+      ? detailsAddon.configureUrl
+      : null;
 
   const renderAddonCard = (addon: AddonInfo, _index: number) => {
           const pending = pendingUrl === addon.url;
@@ -778,6 +790,19 @@ export function AddonsPanel() {
             <article
               className={`addon-card addon-card-row${addon.enabled ? "" : " is-off"}`}
               key={addon.url}
+              tabIndex={0}
+              role="button"
+              aria-label={`${addon.name} details`}
+              onClick={(event) => {
+                if ((event.target as HTMLElement).closest("button, a, input, select")) return;
+                setDetailsAddon(addon);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                if ((event.target as HTMLElement).closest("button, a, input, select")) return;
+                event.preventDefault();
+                setDetailsAddon(addon);
+              }}
             >
               <div className="addon-logo">
                 {addon.logo ? (
@@ -921,7 +946,7 @@ export function AddonsPanel() {
                         type="button"
                         className="addon-text-link addon-share"
                         disabled={pendingAny}
-                        onClick={() => void copyAddonUrl(addon)}
+                        onClick={() => setShareAddon(addon)}
                       >
                         <Icon name="arrowUpRight" size={24} />
                         <span>Share addon</span>
@@ -936,50 +961,7 @@ export function AddonsPanel() {
 
   return (
     <>
-      <section className="install-card">
-        <div className="install-copy">
-          <h2>Install from URL</h2>
-          <p>Paste an addon link. A trailing manifest.json is resolved automatically.</p>
-        </div>
-        <form
-          className="install-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!busy && url.trim()) void install(url);
-          }}
-        >
-          <input
-            ref={installInputRef}
-            value={url}
-            onChange={(event) => {
-              setUrl(event.target.value);
-              setError(null);
-            }}
-            placeholder="https://example.com/manifest.json"
-            aria-label="Addon URL"
-            aria-invalid={error ? true : undefined}
-            spellCheck={false}
-            disabled={busy}
-          />
-          <Button type="submit" variant="primary" icon="download" disabled={busy || !url.trim()}>
-            {busy ? "Installing…" : "Install"}
-          </Button>
-        </form>
-        <div className="install-quick">
-          <Button
-            onClick={() => void install("https://v3-cinemeta.strem.io")}
-            disabled={busy}
-          >
-            Add Cinemeta (metadata only)
-          </Button>
-          <span>Catalog and metadata addon. Add a stream addon of your choice for playback.</span>
-        </div>
-        {error ? (
-          <p className="form-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </section>
+      
 
       <div className="addon-toolbar">
         <div className="addon-toolbar-left">
@@ -1082,6 +1064,192 @@ export function AddonsPanel() {
             </div>
             <div className="addon-list list-modal-list">
               {filteredAddons.map(renderAddonCard)}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {addModalOpen ? (
+        <div className="list-modal-backdrop" onClick={() => setAddModalOpen(false)}>
+          <div
+            ref={addTrap}
+            className="list-modal-card addon-dialog-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add addon"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 className="addon-dialog-title">Add addon</h2>
+            <p className="addon-dialog-notice">
+              Paste an addon link. A trailing manifest.json is resolved automatically.
+            </p>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!busy && url.trim()) void install(url);
+              }}
+            >
+              <input
+                className="addon-dialog-input"
+                autoFocus
+                value={url}
+                onChange={(event) => {
+                  setUrl(event.target.value);
+                  setError(null);
+                }}
+                placeholder="Paste addon URL"
+                aria-label="Addon URL"
+                aria-invalid={error ? true : undefined}
+                spellCheck={false}
+                disabled={busy}
+              />
+              {error ? (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              ) : null}
+              <div className="addon-dialog-actions">
+                <Button variant="text" onClick={() => setAddModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" disabled={busy || !url.trim()}>
+                  {busy ? "Adding…" : "Add addon"}
+                </Button>
+              </div>
+            </form>
+            <div className="addon-dialog-quick">
+              <button
+                type="button"
+                className="addon-text-link"
+                disabled={busy}
+                onClick={() => void install("https://v3-cinemeta.strem.io")}
+              >
+                Add Cinemeta (metadata only)
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {shareAddon ? (
+        <div className="list-modal-backdrop" onClick={() => setShareAddon(null)}>
+          <div
+            ref={shareTrap}
+            className="list-modal-card addon-dialog-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Share addon"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 className="addon-dialog-title">Share addon</h2>
+            <div className="addon-share-head">
+              <div className="addon-share-logo">
+                {shareAddon.logo ? (
+                  <img src={shareAddon.logo} alt="" />
+                ) : (
+                  <Icon name="puzzle" size={64} />
+                )}
+              </div>
+              <div>
+                <div className="addon-share-name">{shareAddon.name}</div>
+                {shareAddon.version ? (
+                  <div className="addon-share-version">v{shareAddon.version}</div>
+                ) : null}
+              </div>
+            </div>
+            <div className="addon-share-box">
+              <input
+                readOnly
+                value={shareAddon.url}
+                aria-label="Addon link"
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <Button variant="primary" onClick={() => void copyAddonUrl(shareAddon)}>
+                Copy
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {detailsAddon ? (
+        <div className="list-modal-backdrop" onClick={() => setDetailsAddon(null)}>
+          <div
+            ref={detailsTrap}
+            className="list-modal-card addon-dialog-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${detailsAddon.name} details`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="addon-share-head">
+              <div className="addon-share-logo">
+                {detailsAddon.logo ? (
+                  <img src={detailsAddon.logo} alt="" />
+                ) : (
+                  <Icon name="puzzle" size={64} />
+                )}
+              </div>
+              <div>
+                <div className="addon-share-name">{detailsAddon.name}</div>
+                {detailsAddon.version ? (
+                  <div className="addon-share-version">v{detailsAddon.version}</div>
+                ) : null}
+              </div>
+            </div>
+            {detailsAddon.types.length ? (
+              <p className="addon-count">
+                {detailsAddon.types
+                  .map((type) => type.charAt(0).toUpperCase() + type.slice(1))
+                  .join(", ")}
+              </p>
+            ) : null}
+            {detailsAddon.description ? (
+              <p className="addon-desc addon-details-desc">{detailsAddon.description}</p>
+            ) : null}
+            <div className="addon-share-box">
+              <input
+                readOnly
+                value={detailsAddon.url}
+                aria-label="Addon link"
+                title={detailsAddon.url}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <Button variant="ghost" onClick={() => void copyAddonUrl(detailsAddon)}>
+                Copy link
+              </Button>
+            </div>
+            <div className="addon-details-actions">
+              {detailsConfigureUrl ? (
+                <Button
+                  variant="ghost"
+                  onClick={() =>
+                    void openExternal(detailsConfigureUrl).catch(() =>
+                      notify("Could not open the addon settings", "error"),
+                    )
+                  }
+                >
+                  Configure
+                </Button>
+              ) : null}
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setShareAddon(detailsAddon);
+                  setDetailsAddon(null);
+                }}
+              >
+                Share addon
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  setConfirmUrl(detailsAddon.url);
+                  setDetailsAddon(null);
+                }}
+              >
+                Uninstall
+              </Button>
             </div>
           </div>
         </div>
