@@ -148,6 +148,77 @@ export function runtimeLabel(value?: string | null): string | null {
   return rest ? `${hours}h ${rest}m` : `${hours}h`;
 }
 
+/** Nuvio's runtime shape: "2h 6m", "24m"; unparseable text passes through. */
+export function formatRuntimeForDisplay(raw?: string | null): string | null {
+  const normalized = raw?.trim();
+  if (!normalized) return null;
+  const total = parseRuntimeMinutes(normalized);
+  if (total === null) return normalized;
+  if (total <= 0) return null;
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  if (hours > 0 && minutes > 0) return `${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${minutes}m`;
+}
+
+function parseRuntimeMinutes(value: string): number | null {
+  const colon = value.match(/^\s*(\d+)\s*:\s*(\d{1,2})\s*$/);
+  if (colon) return Number(colon[1]) * 60 + Number(colon[2]);
+  const hours = value.match(/(\d+)\s*h(?:ours?)?/i)?.[1];
+  const minutes = value.match(/(\d+)\s*m(?:in(?:ute)?s?)?/i)?.[1];
+  if (hours !== undefined || minutes !== undefined) {
+    return (hours ? Number(hours) : 0) * 60 + (minutes ? Number(minutes) : 0);
+  }
+  if (/^\s*\d+\s*$/.test(value)) return Number(value.trim());
+  return null;
+}
+
+/** ISO dates read long ("17 October 2017"); year-only ranges read as the year. */
+export function formatReleaseDateForDisplay(raw: string): string {
+  const iso = raw.match(/(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/)?.[0];
+  if (iso) {
+    const date = new Date(`${iso}T00:00:00`);
+    if (!Number.isNaN(date.getTime())) {
+      return new Intl.DateTimeFormat(undefined, {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      }).format(date);
+    }
+  }
+  if (/^[\d\s\-–—]+$/.test(raw.trim())) return raw.match(/\d{4}/)?.[0] ?? raw.trim();
+  return raw;
+}
+
+/** TMDB/provider status words, Nuvio's labels. Unknown values pass through. */
+export function mediaStatusLabel(status: string): string {
+  switch (status.trim().toLowerCase()) {
+    case "ended":
+      return "Ended";
+    case "continuing":
+    case "returning series":
+      return "Ongoing";
+    case "current":
+      return "Current";
+    case "cancelled":
+    case "canceled":
+      return "Cancelled";
+    case "released":
+      return "Released";
+    case "planned":
+      return "Planned";
+    case "rumored":
+      return "Rumored";
+    case "in production":
+      return "In Production";
+    case "post production":
+      return "Post Production";
+    default:
+      return status.trim();
+  }
+}
+
 export function scoreLabel(value?: string | null): string | null {
   if (!value) return null;
   const number = Number(value);

@@ -11,13 +11,15 @@ import {
 } from "react";
 import { api } from "../lib/bridge";
 import { useApp } from "../lib/store";
-import type { MetaPreview, ProgressItem } from "../lib/types";
+import type { Details, MetaPreview, ProgressItem } from "../lib/types";
 import {
   airsLabel,
+  formatReleaseDateForDisplay,
+  formatRuntimeForDisplay,
+  mediaStatusLabel,
   placeholderGradient,
   progressPercent,
   remainingLabel,
-  runtimeLabel,
 } from "../lib/format";
 import { ContextMenu, Icon, IconButton, type ContextAction } from "./ui";
 
@@ -522,6 +524,10 @@ function reducedMotion(): boolean {
 // How long a featured title holds the hero. The dot progress reads from this.
 const SLIDE_MS = 9000;
 
+// Hero details, fetched once per title (Nuvio enriches hero rows the same
+// way): status, certification and language only exist on the detail record.
+const heroDetailCache = new Map<string, Details>();
+
 export function Hero({
   item,
   onOpen,
@@ -549,41 +555,63 @@ export function Hero({
   const [focused, setFocused] = useState(false);
   const [held, setHeld] = useState(false);
   const paused = hovered || focused || held;
-  // Nuvio-style meta lines: type/genre/runtime/year, then status/rating/lang.
-  const heroYear = item.releaseInfo?.match(/\d{4}/)?.[0] ?? null;
-  const heroYearNum = heroYear ? Number(heroYear) : null;
-  const heroIsFuture = heroYearNum !== null && heroYearNum > new Date().getFullYear();
-  const heroDetailLine = [
-    item.type === "series"
-      ? "Series"
-      : item.type === "movie"
-        ? "Movie"
-        : item.type
-          ? item.type[0].toUpperCase() + item.type.slice(1)
-          : null,
-    item.genres?.[0] ?? null,
-    // Speculative runtimes on unreleased titles are made up; leave them out.
-    heroIsFuture ? null : (runtimeLabel(item.runtime)?.replace(/(\d+) min$/, "$1m") ?? null),
-    heroYear,
-  ].filter(Boolean) as string[];
-  const heroStatus =
-    item.status?.trim().toUpperCase() ||
-    (heroIsFuture
-      ? "Coming Soon"
-      : item.type === "series"
-        ? /\d{4}\D+\d{4}/.test(item.releaseInfo ?? "")
-          ? "Ended"
-          : "Ongoing"
-        : item.type === "movie" && heroYearNum !== null && heroYearNum < new Date().getFullYear()
-          ? "Released"
-          : null);
-  // A lone derived pill reads as fake; the line earns its place with a
-  // certification, a rating, or a language alongside it.
-  const heroShowStatusRow = Boolean(
-    item.certification ||
-      item.imdbRating ||
-      (heroStatus && item.originalLanguage),
+  const [heroDetail, setHeroDetail] = useState<Details | null>(
+    () => heroDetailCache.get(`${item.type}:${item.id}`) ?? null,
   );
+  useEffect(() => {
+    const key = `${item.type}:${item.id}`;
+    const cached = heroDetailCache.get(key);
+    if (cached) {
+      setHeroDetail(cached);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      api
+        .details(item.id, item.type)
+        .then((details) => {
+          heroDetailCache.set(key, details);
+          if (alive) setHeroDetail(details);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [item.id, item.type]);
+  // Nuvio's meta rows, ported: details win over the catalog row when present.
+  const isSeries = item.type === "series" || item.type === "tv";
+  const heroGenre =
+    (heroDetail?.genres?.length ? heroDetail.genres : item.genres)?.[0]?.trim() || null;
+  const heroRuntime = formatRuntimeForDisplay(heroDetail?.runtime || item.runtime);
+  const heroRelease = item.releaseInfo?.trim()
+    ? formatReleaseDateForDisplay(item.releaseInfo)
+    : null;
+  const heroStatusRaw =
+    heroDetail?.status?.trim() || item.status?.trim() || null;
+  const heroBadges = [
+    heroDetail?.certification?.trim() || item.certification?.trim() || null,
+    heroStatusRaw ? mediaStatusLabel(heroStatusRaw) : null,
+  ].filter(Boolean) as string[];
+  const heroLanguage =
+    (heroDetail?.originalLanguage || item.originalLanguage)?.trim()?.toUpperCase() || null;
+  const heroImdbNum = Number(item.imdbRating);
+  const heroImdb =
+    Number.isFinite(heroImdbNum) && heroImdbNum > 0 ? heroImdbNum.toFixed(1) : null;
+  // Movies with no badges carry the rating on line one; series never do.
+  const heroPrimaryImdb = !isSeries && heroBadges.length === 0 ? heroImdb : null;
+  const heroSecondaryImdb = heroPrimaryImdb ? null : heroImdb;
+  const heroTypeLabel = isSeries
+    ? "Series"
+    : item.type === "movie"
+      ? "Movie"
+      : item.type
+        ? item.type[0].toUpperCase() + item.type.slice(1)
+        : null;
+  const heroLineOne = [heroTypeLabel, heroGenre, heroRuntime, heroRelease].filter(
+    Boolean,
+  ) as string[];
   // Bumped whenever the rotation clock restarts, to replay the dot fill.
   const [run, setRun] = useState(0);
   // The outgoing artwork stays under the incoming one so the crossfade never
@@ -680,44 +708,53 @@ export function Hero({
           </h1>
           <div className="hero-copy">
             <div className="hero-meta">
-              {heroDetailLine.length ? (
+              {heroLineOne.length || heroPrimaryImdb ? (
                 <div className="hero-meta-row">
-                  {heroDetailLine.map((part, index) => (
+                  {heroLineOne.map((part, index) => (
                     <Fragment key={index}>
                       {index > 0 ? <span className="hero-meta-sep">•</span> : null}
                       <span>{part}</span>
                     </Fragment>
                   ))}
-                </div>
-              ) : null}
-              {heroShowStatusRow ? (
-                <div className="hero-meta-row hero-meta-row-2">
-                  {item.certification || heroStatus ? (
-                    <span className="hero-status-pill">
-                      {item.certification ? (
-                        <>
-                          <b>{item.certification}</b>
-                          <i>|</i>
-                        </>
-                      ) : null}
-                      {heroStatus}
-                    </span>
-                  ) : null}
-                  {item.imdbRating ? (
+                  {heroPrimaryImdb ? (
                     <>
-                      {item.certification || heroStatus ? (
-                        <span className="hero-meta-sep">•</span>
-                      ) : null}
+                      {heroLineOne.length ? <span className="hero-meta-sep">•</span> : null}
                       <span className="hero-imdb">
                         <span className="imdb-chip">IMDb</span>
-                        <span className="hero-imdb-rating">{item.imdbRating}</span>
+                        <span className="hero-imdb-rating">{heroPrimaryImdb}</span>
                       </span>
                     </>
                   ) : null}
-                  {item.originalLanguage ? (
+                </div>
+              ) : null}
+              {heroBadges.length || heroSecondaryImdb || heroLanguage ? (
+                <div className="hero-meta-row hero-meta-row-2">
+                  {heroBadges.length ? (
+                    <span className="hero-status-pill">
+                      <b>{heroBadges[0]}</b>
+                      {heroBadges[1] ? (
+                        <>
+                          <i>|</i>
+                          <b>{heroBadges[1]}</b>
+                        </>
+                      ) : null}
+                    </span>
+                  ) : null}
+                  {heroSecondaryImdb ? (
                     <>
-                      <span className="hero-meta-sep">•</span>
-                      <span className="hero-lang">{item.originalLanguage.toUpperCase()}</span>
+                      {heroBadges.length ? <span className="hero-meta-sep">•</span> : null}
+                      <span className="hero-imdb">
+                        <span className="imdb-chip">IMDb</span>
+                        <span className="hero-imdb-rating">{heroSecondaryImdb}</span>
+                      </span>
+                    </>
+                  ) : null}
+                  {heroLanguage ? (
+                    <>
+                      {heroBadges.length || heroSecondaryImdb ? (
+                        <span className="hero-meta-sep">•</span>
+                      ) : null}
+                      <span className="hero-lang">{heroLanguage}</span>
                     </>
                   ) : null}
                 </div>
