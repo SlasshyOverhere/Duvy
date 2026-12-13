@@ -3866,12 +3866,39 @@ button.pill:hover {
   max-width: 60ch;
 }
 
-/* Tonal panels: one surface step above the page, a self-colored edge, no
-   fogged glass and no hairline dividers between rows. */
+/* Section caption above its card, then compact rows inside one tonal panel
+   separated by hairlines: label left, control right. */
+.settings-section {
+  margin-bottom: 22px;
+}
+
+.settings-section:last-child {
+  margin-bottom: 0;
+}
+
+.settings-section-title {
+  margin: 0 0 9px 2px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-section-hint {
+  margin: -3px 0 10px 2px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-width: 72ch;
+}
+
+.settings-section .settings-group {
+  margin-bottom: 0;
+}
+
 .settings-group {
   margin-bottom: 16px;
-  padding: 22px 24px;
-  border-radius: 16px;
+  padding: 4px 22px;
+  border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.06);
   background: var(--surface);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
@@ -3881,11 +3908,13 @@ button.pill:hover {
   margin-bottom: 0;
 }
 
-.settings-group h2 {
+/* Raw sections (Sync, Debrid, Trakt...) keep their heading inside the card. */
+.settings-group > h2 {
   margin: 0;
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  padding: 12px 0 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .settings-hint {
@@ -3906,23 +3935,24 @@ button.pill:hover {
 
 .settings-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(260px, 360px);
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 340px);
   align-items: center;
-  gap: 20px 28px;
-  padding: 16px 0;
+  gap: 12px 28px;
+  padding: 13px 0;
 }
 
-.settings-row:first-child {
-  padding-top: 2px;
+.settings-row + .settings-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .settings-group > h2 + .settings-row,
 .settings-group > .settings-hint + .settings-row {
-  padding-top: 6px;
+  padding-top: 12px;
+  border-top: 0;
 }
 
 .settings-row:last-child {
-  padding-bottom: 4px;
+  padding-bottom: 14px;
 }
 
 .settings-row-copy {

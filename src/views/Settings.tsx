@@ -144,11 +144,11 @@ function Card({
   children?: ReactNode;
 }) {
   return (
-    <section className="settings-group">
-      <h2>{title}</h2>
-      {description ? <p className="settings-hint">{description}</p> : null}
-      {children}
-    </section>
+    <div className="settings-section">
+      <h2 className="settings-section-title">{title}</h2>
+      {description ? <p className="settings-section-hint">{description}</p> : null}
+      <section className="settings-group">{children}</section>
+    </div>
   );
 }
 
