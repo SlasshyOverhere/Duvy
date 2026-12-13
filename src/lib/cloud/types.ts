@@ -57,6 +57,14 @@ export interface CloudFolder {
   lastScanned?: number | null;
 }
 
+/** A tracked folder on this computer, indexed like a Drive folder. */
+export interface LocalFolder {
+  id: number;
+  path: string;
+  name: string;
+  lastScanned?: number | null;
+}
+
 /** One background event (scan finished, failures) kept for later review. */
 export interface CloudNotification {
   id: number;
@@ -180,11 +188,13 @@ export interface CloudStream {
   title: string;
 }
 
-/** One Drive copy of a title, offered in the main Duvy source picker. */
+/** One Cloud copy of a title (Drive or local folder), offered in the source picker. */
 export interface CloudDriveSource {
   cloudId: number;
   label: string;
   sizeBytes?: number | null;
+  /** "drive" or "local": where this copy lives. */
+  kind?: string;
 }
 
 /** The stages a deflated archive entry goes through before playback. */

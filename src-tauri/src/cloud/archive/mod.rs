@@ -37,6 +37,9 @@ const GZIP_MIME: &[&str] = &["application/gzip", "application/x-gzip"];
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ZipArchiveRecord {
     pub(crate) zip_file_id: String,
+    /// Absolute path when the archive lives on this disk (local folders);
+    /// `None` for Drive and direct-link archives.
+    pub(crate) local_path: Option<String>,
     pub(crate) filename: String,
     pub(crate) archive_format: String,
     pub(crate) file_size_bytes: Option<i64>,
@@ -212,15 +215,39 @@ pub(crate) async fn extract_only_entry(
     out: &mut (dyn std::io::Write + Send),
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
+    let file = drive::file_meta(state, archive_id).await?;
+    let size = file
+        .size
+        .ok_or_else(|| "Google Drive did not report the archive size.".to_string())?;
     let reader = DriveReader {
         state,
         file_id: archive_id,
     };
+    extract_only_entry_from(&reader, format, entry, size, &file.name, password, out, cancel).await
+}
+
+/// The same extraction over any range source (a local file for local folders).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_only_entry_from<R: RangeReader>(
+    reader: &R,
+    format: &str,
+    entry: &IndexedEntry,
+    archive_size: u64,
+    archive_name: &str,
+    password: Option<&str>,
+    out: &mut (dyn std::io::Write + Send),
+    cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), String> {
     let mut guarded = CancelWriter::new(out, cancel);
     match format {
-        "rar" => rar::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
-        "tar" | "tar.gz" => tar::extract_entry(&reader, entry, &mut guarded).await,
-        "7z" => sevenz::extract_entry(&reader, entry, password, &mut guarded, cancel).await,
+        "rar" => {
+            rar::extract_from(reader, archive_size, archive_name, entry, password, &mut guarded, cancel)
+                .await
+        }
+        "tar" | "tar.gz" => tar::extract_from(reader, entry, &mut guarded).await,
+        "7z" => {
+            sevenz::extract_from(reader, archive_size, entry, password, &mut guarded, cancel).await
+        }
         other => Err(format!(
             "Extracting from {other} archives is not supported here."
         )),
@@ -351,6 +378,7 @@ pub(crate) async fn analyze_with<R: RangeReader>(
 
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
+        local_path: None,
         filename: filename.to_string(),
         archive_format: "zip".into(),
         file_size_bytes: Some(file_size.min(i64::MAX as u64) as i64),
@@ -465,296 +493,6 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     crc32_finish(crc32_update(!0, data))
 }
 
-/// Bit reader over a raw DEFLATE stream: LSB-first within each byte.
-struct BitReader<R: std::io::Read> {
-    reader: R,
-    buffer: u64,
-    bits: u32,
-}
-
-impl<R: std::io::Read> BitReader<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            buffer: 0,
-            bits: 0,
-        }
-    }
-
-    fn need(&mut self, count: u32) -> Result<u32, String> {
-        while self.bits < count {
-            let mut byte = [0u8; 1];
-            let read = self
-                .reader
-                .read(&mut byte)
-                .map_err(|error| format!("could not read the compressed entry: {error}"))?;
-            if read == 0 {
-                return Err("the compressed entry ended early".into());
-            }
-            self.buffer |= u64::from(byte[0]) << self.bits;
-            self.bits += 8;
-        }
-        let value = (self.buffer & ((1u64 << count) - 1)) as u32;
-        self.buffer >>= count;
-        self.bits -= count;
-        Ok(value)
-    }
-
-    fn bit(&mut self) -> Result<u32, String> {
-        self.need(1)
-    }
-
-    /// A stored block starts on a byte boundary.
-    fn align(&mut self) {
-        let drop = self.bits % 8;
-        self.buffer >>= drop;
-        self.bits -= drop;
-    }
-}
-
-/// Canonical Huffman decoding, built from code lengths (the DEFLATE form).
-struct Huffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8]) -> Result<Self, String> {
-        let mut counts = [0u16; 16];
-        for &length in lengths {
-            if length as usize >= 16 {
-                return Err("the compressed entry has an invalid code length".into());
-            }
-            counts[length as usize] += 1;
-        }
-        counts[0] = 0;
-        let mut offsets = [0u16; 16];
-        for length in 1..16 {
-            offsets[length] = offsets[length - 1] + counts[length - 1];
-        }
-        let mut symbols = vec![0u16; lengths.iter().filter(|&&length| length != 0).count()];
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                symbols[offsets[length as usize] as usize] = symbol as u16;
-                offsets[length as usize] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode<R: std::io::Read>(&self, bits: &mut BitReader<R>) -> Result<u16, String> {
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: i32 = 0;
-        for length in 1..=15usize {
-            code |= bits.bit()? as i32;
-            let count = i32::from(self.counts[length]);
-            if code - first < count {
-                return Ok(self.symbols[(index + code - first) as usize]);
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err("the compressed entry has an invalid Huffman code".into())
-    }
-}
-
-const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LENGTH_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DISTANCE_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DISTANCE_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-const CODE_LENGTH_ORDER: [usize; 19] = [
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-/// The 32 KiB sliding window, the CRC and the output sink of one inflate.
-struct Window<'a, W: std::io::Write> {
-    buffer: [u8; 32768],
-    position: usize,
-    written: u64,
-    crc: u32,
-    limit: u64,
-    out: &'a mut W,
-}
-
-impl<W: std::io::Write> Window<'_, W> {
-    fn new(out: &mut W, limit: u64) -> Window<'_, W> {
-        Window {
-            buffer: [0u8; 32768],
-            position: 0,
-            written: 0,
-            crc: !0,
-            limit,
-            out,
-        }
-    }
-
-    fn push(&mut self, byte: u8) -> Result<(), String> {
-        if self.written >= self.limit {
-            return Err(format!(
-                "the entry inflates past its stated size of {} bytes",
-                self.limit
-            ));
-        }
-        self.buffer[self.position] = byte;
-        self.position = (self.position + 1) & 0x7fff;
-        self.written += 1;
-        self.crc = CRC_TABLE[((self.crc ^ u32::from(byte)) & 0xff) as usize] ^ (self.crc >> 8);
-        self.out
-            .write_all(&[byte])
-            .map_err(|error| format!("could not write the extracted entry: {error}"))
-    }
-
-    fn get(&self, distance: usize) -> Result<u8, String> {
-        if distance == 0 || distance as u64 > self.written {
-            return Err("the compressed entry refers before its start".into());
-        }
-        Ok(self.buffer[(self.position + 32768 - (distance & 0x7fff)) & 0x7fff])
-    }
-}
-
-fn read_extra<R: std::io::Read>(
-    bits: &mut BitReader<R>,
-    count: u8,
-) -> Result<u32, String> {
-    if count == 0 {
-        Ok(0)
-    } else {
-        bits.need(u32::from(count))
-    }
-}
-
-fn fixed_literal_lengths() -> [u8; 288] {
-    let mut lengths = [0u8; 288];
-    for (symbol, length) in lengths.iter_mut().enumerate() {
-        *length = match symbol {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    lengths
-}
-
-fn stored_block<R: std::io::Read, W: std::io::Write>(
-    bits: &mut BitReader<R>,
-    window: &mut Window<'_, W>,
-) -> Result<(), String> {
-    bits.align();
-    let length = bits.need(16)?;
-    let complement = bits.need(16)?;
-    if length != (!complement & 0xffff) {
-        return Err("the stored block length is corrupt".into());
-    }
-    for _ in 0..length {
-        let byte = bits.need(8)? as u8;
-        window.push(byte)?;
-    }
-    Ok(())
-}
-
-fn huffman_block<R: std::io::Read, W: std::io::Write>(
-    bits: &mut BitReader<R>,
-    window: &mut Window<'_, W>,
-    literals: &Huffman,
-    distances: &Huffman,
-) -> Result<(), String> {
-    loop {
-        let symbol = literals.decode(bits)?;
-        match symbol {
-            0..=255 => window.push(symbol as u8)?,
-            256 => return Ok(()),
-            257..=285 => {
-                let index = (symbol - 257) as usize;
-                let length = u64::from(LENGTH_BASE[index])
-                    + u64::from(read_extra(bits, LENGTH_EXTRA[index])?);
-                let distance_symbol = distances.decode(bits)? as usize;
-                if distance_symbol >= 30 {
-                    return Err("the compressed entry has an invalid distance".into());
-                }
-                let distance = usize::from(DISTANCE_BASE[distance_symbol])
-                    + read_extra(bits, DISTANCE_EXTRA[distance_symbol])? as usize;
-                for _ in 0..length {
-                    let byte = window.get(distance)?;
-                    window.push(byte)?;
-                }
-            }
-            _ => return Err("the compressed entry has an invalid length symbol".into()),
-        }
-    }
-}
-
-fn dynamic_tables<R: std::io::Read>(
-    bits: &mut BitReader<R>,
-) -> Result<(Huffman, Huffman), String> {
-    let literal_count = bits.need(5)? as usize + 257;
-    let distance_count = bits.need(5)? as usize + 1;
-    let code_count = bits.need(4)? as usize + 4;
-
-    let mut code_lengths = [0u8; 19];
-    for &index in CODE_LENGTH_ORDER.iter().take(code_count) {
-        code_lengths[index] = bits.need(3)? as u8;
-    }
-    let code_huffman = Huffman::new(&code_lengths)?;
-
-    let total = literal_count + distance_count;
-    let mut lengths = vec![0u8; total];
-    let mut index = 0;
-    while index < total {
-        let symbol = code_huffman.decode(bits)?;
-        match symbol {
-            0..=15 => {
-                lengths[index] = symbol as u8;
-                index += 1;
-            }
-            16 => {
-                let Some(&previous) = lengths.get(index.wrapping_sub(1)) else {
-                    return Err("the compressed entry repeats a missing code length".into());
-                };
-                if index == 0 {
-                    return Err("the compressed entry repeats a missing code length".into());
-                }
-                let repeat = 3 + bits.need(2)? as usize;
-                for _ in 0..repeat {
-                    if index >= total {
-                        return Err("the compressed entry overflows its code lengths".into());
-                    }
-                    lengths[index] = previous;
-                    index += 1;
-                }
-            }
-            17 | 18 => {
-                let repeat = if symbol == 17 {
-                    3 + bits.need(3)? as usize
-                } else {
-                    11 + bits.need(7)? as usize
-                };
-                if index + repeat > total {
-                    return Err("the compressed entry overflows its code lengths".into());
-                }
-                index += repeat;
-            }
-            _ => return Err("the compressed entry has an invalid code length".into()),
-        }
-    }
-    let literals = Huffman::new(&lengths[..literal_count])?;
-    let distances = Huffman::new(&lengths[literal_count..])?;
-    Ok((literals, distances))
-}
-
 /// Inflates one raw DEFLATE stream, writing at most `limit` bytes.
 /// Returns the bytes written and their CRC32.
 pub(crate) fn inflate<R: std::io::Read, W: std::io::Write>(
@@ -762,28 +500,30 @@ pub(crate) fn inflate<R: std::io::Read, W: std::io::Write>(
     writer: &mut W,
     limit: u64,
 ) -> Result<(u64, u32), String> {
-    let mut bits = BitReader::new(reader);
-    let mut window = Window::new(writer, limit);
+    use std::io::Read as _;
+    let mut decoder = flate2::read::DeflateDecoder::new(reader);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    let mut crc = !0u32;
     loop {
-        let last = bits.need(1)? == 1;
-        match bits.need(2)? {
-            0 => stored_block(&mut bits, &mut window)?,
-            1 => {
-                let literals = Huffman::new(&fixed_literal_lengths())?;
-                let distances = Huffman::new(&[5u8; 32])?;
-                huffman_block(&mut bits, &mut window, &literals, &distances)?;
-            }
-            2 => {
-                let (literals, distances) = dynamic_tables(&mut bits)?;
-                huffman_block(&mut bits, &mut window, &literals, &distances)?;
-            }
-            _ => return Err("the compressed entry has an invalid block type".into()),
-        }
-        if last {
+        let read = decoder
+            .read(&mut buffer)
+            .map_err(|error| format!("could not inflate the entry: {error}"))?;
+        if read == 0 {
             break;
         }
+        written += read as u64;
+        if written > limit {
+            return Err(format!(
+                "the entry inflates past its stated size of {limit} bytes"
+            ));
+        }
+        crc = crc32_update(crc, &buffer[..read]);
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("could not write the extracted entry: {error}"))?;
     }
-    Ok((window.written, window.crc ^ !0))
+    Ok((written, crc ^ !0))
 }
 
 fn copy_entry<R: std::io::Read, W: std::io::Write>(

@@ -51,6 +51,9 @@ sha2 = "0.10"
 base64 = "0.23"
 rand = "0.10"
 tar = "0.4.46"
+# Fast raw-DEFLATE for archive entries (already transitive via reqwest/tar);
+# the hand-rolled inflate is far too slow for multi-GB episodes.
+flate2 = "1"
 sevenz-rust = "0.6.1"
 unrar = "0.5.8"
 
