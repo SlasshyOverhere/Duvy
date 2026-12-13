@@ -121,7 +121,7 @@ const emptyTest = (): ScraperTestState => ({
 // Local scrapers: Nuvio-format repositories whose JavaScript runs on this
 // device. Same install shape as Nuvio, so a repository URL from there drops
 // straight in.
-function LocalScrapersPanel() {
+export function LocalScrapersPanel() {
   const { scrapers, booting, refreshScrapers, notify } = useApp();
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -612,17 +612,24 @@ function LocalScrapersPanel() {
   );
 }
 
-/** Full-width addons page (rail route); AddonsPanel is the same body. */
+/** Full-width addons page (rail route): addons left, scrapers right. */
 export function AddonsPage() {
   return (
     <div className="page addons-page">
-      <AddonsPanel />
+      <div className="addons-split">
+        <div className="addons-split-main">
+          <AddonsPanel hideScrapers />
+        </div>
+        <div className="addons-split-side">
+          <LocalScrapersPanel />
+        </div>
+      </div>
     </div>
   );
 }
 
 // Addon management lives in Settings, so this is the body without a page shell.
-export function AddonsPanel() {
+export function AddonsPanel({ hideScrapers = false }: { hideScrapers?: boolean }) {
   const { addons, booting, refreshAddons, notify } = useApp();
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -734,7 +741,20 @@ export function AddonsPanel() {
 
   const copyAddonUrl = async (addon: AddonInfo) => {
     try {
-      await navigator.clipboard.writeText(addon.url);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(addon.url);
+      } else {
+        // WebViews without the async clipboard API: select-and-copy fallback.
+        const area = document.createElement("textarea");
+        area.value = addon.url;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand("copy");
+        area.remove();
+        if (!ok) throw new Error("copy unavailable");
+      }
       notify("Addon link copied");
     } catch {
       notify("Could not copy the addon link", "error");
@@ -1276,7 +1296,7 @@ export function AddonsPanel() {
         </div>
       ) : null}
 
-      <LocalScrapersPanel />
+      {hideScrapers ? null : <LocalScrapersPanel />}
 
       <footer className="page-note">
         <Icon name="info" size={15} />

@@ -766,9 +766,11 @@ button.pill:hover {
   outline: none;
 }
 
-/* New screens settle in instead of snapping on. */
+/* New screens settle in instead of snapping on. Fill backwards only: a
+   forwards fill would keep this box a containing block for the fixed
+   modal backdrops inside it, centering dialogs in the page, not the window. */
 .view > * {
-  animation: view-in 0.24s var(--ease) both;
+  animation: view-in 0.24s var(--ease) backwards;
 }
 
 @keyframes view-in {
@@ -5447,6 +5449,65 @@ input[type="range"]::-webkit-slider-thumb {
 
   .addon-side-top .btn {
     flex: 1;
+  }
+}
+
+/* Addons page: addons and scrapers split the width; cards run compact. */
+.addons-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.addons-split .addon-toolbar {
+  flex-wrap: wrap;
+}
+
+.addons-split .addon-card-row {
+  grid-template-columns: 64px minmax(0, 1fr) 156px;
+  column-gap: 6px;
+  padding: 14px 16px;
+}
+
+.addons-split .addon-card-row .addon-logo {
+  width: 64px;
+  height: 64px;
+}
+
+.addons-split .addon-card-row .addon-logo svg {
+  padding: 8px;
+}
+
+.addons-split .addon-card-row .addon-title h3 {
+  font-size: 1.15rem;
+}
+
+.addons-split .addon-card-row .addon-version,
+.addons-split .addon-card-row .addon-count {
+  font-size: 0.8125rem;
+  margin-top: 4px;
+}
+
+.addons-split .addon-side-top .btn,
+.addons-split .addon-side > .btn {
+  height: 38px;
+  font-size: 0.9rem;
+}
+
+.addons-split .addon-share {
+  height: 38px;
+  font-size: 0.85rem;
+  gap: 8px;
+}
+
+.addons-split .addon-list:has(> .addon-card-row) {
+  gap: 12px;
+}
+
+@media (max-width: 1150px) {
+  .addons-split {
+    grid-template-columns: 1fr;
   }
 }
 
