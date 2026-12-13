@@ -475,8 +475,11 @@ select {
   height: 40px;
 }
 
-/* Icon rail on the far left, Stremio-style. */
+/* Icon rail on the far left, Stremio-style. No panel of its own: transparent,
+   sitting over whatever is behind it (the hero artwork bleeds underneath). */
 .rail {
+  position: relative;
+  z-index: 30;
   flex: 0 0 auto;
   width: 76px;
   display: flex;
@@ -484,8 +487,6 @@ select {
   align-items: center;
   gap: 6px;
   padding: 14px 0 12px;
-  border-right: 1px solid rgba(255, 255, 255, 0.05);
-  background: rgba(255, 255, 255, 0.015);
 }
 
 .rail-btn {
@@ -1617,7 +1618,8 @@ button.pill:hover {
   align-items: flex-end;
   justify-content: flex-start;
   height: clamp(38rem, min(62vh, 56vw), 56rem);
-  margin: 0;
+  /* Artwork runs under the transparent rail; copy compensates in .hero-body. */
+  margin: 0 0 0 -76px;
   border-radius: 0;
   isolation: isolate;
 }
@@ -1648,7 +1650,7 @@ button.pill:hover {
   width: 100%;
   max-width: 40rem;
   margin: 0;
-  padding: 96px var(--pad) 96px;
+  padding: 96px var(--pad) 96px calc(var(--pad) + 76px);
   text-align: left;
 }
 
