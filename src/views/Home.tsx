@@ -5,7 +5,7 @@ import { useApp } from "../lib/store";
 import type { HomeFeed, MetaPreview, ProgressItem } from "../lib/types";
 import { Hero, ContinueCard, PosterCard, Row } from "../components/media";
 import { Button, EmptyState, Icon, Spinner } from "../components/ui";
-import { progressPercent, seasonLabel, cssImage, errorMessage } from "../lib/format";
+import { progressPercent, seasonLabel, errorMessage } from "../lib/format";
 
 const FEED_TTL = 60_000;
 // The signature of the addon set the cached feed was built from.
@@ -109,8 +109,6 @@ export function HomeView() {
     navigate,
     playItem,
     resumeEntry,
-    toggleLibrary,
-    inLibrary,
     progress,
     watched,
     watchedKeys,
@@ -373,6 +371,7 @@ export function HomeView() {
             <PosterCard
               key={`${row.id}-${item.id}-${item.type}`}
               item={item}
+              caption
               entry={resumeProgress.get(item.id)}
               onOpen={() =>
                 navigate({ name: "details", id: item.id, type: item.type, preview: item })
@@ -399,7 +398,6 @@ export function HomeView() {
               name={entry.name}
               poster={entry.poster}
               background={entry.background}
-              meta={metaById.get(entry.metaId)}
               subtitle={
                 entry.type === "series"
                   ? `${seasonLabel(entry.season, entry.episode)}${
@@ -418,22 +416,14 @@ export function HomeView() {
     [continuing, resumeEntry, metaById, navigate],
   );
 
-  const ambient = cssImage(hero?.background);
   return (
     <div className="home">
-      {ambient ? (
-        <div className="ambient" aria-hidden="true" style={{ backgroundImage: ambient }} />
-      ) : null}
-
       {loading && !feed ? <HomeSkeleton /> : null}
 
       {hero ? (
         <Hero
           item={hero}
           onOpen={() => navigate({ name: "details", id: hero.id, type: hero.type, preview: hero })}
-          onPlay={() => void playItem(hero)}
-          onLibrary={() => void toggleLibrary(hero)}
-          inLibrary={inLibrary(hero.id)}
           index={slide}
           count={featured.length}
           onSelect={featured.length > 1 ? setSlide : undefined}
@@ -484,13 +474,6 @@ export function HomeView() {
           <div className="notice">
             <Icon name="info" size={16} />
             <span>Could not refresh your home feed: {error}</span>
-          </div>
-        ) : null}
-
-        {feed?.addonErrors?.length ? (
-          <div className="notice">
-            <Icon name="info" size={16} />
-            <span>{(feed.addonErrors ?? []).join(" · ")}</span>
           </div>
         ) : null}
 

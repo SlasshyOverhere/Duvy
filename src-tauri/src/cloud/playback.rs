@@ -148,14 +148,14 @@ pub(crate) fn drive_sources_for(
     };
     if episode_query {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT m.id, COALESCE(NULLIF(m.episode_title, ''), m.title),
-                        m.file_size_bytes, p.title, p.year
+                        m.file_size_bytes, {kind_expr}, p.title, p.year
                  FROM cloud_media m LEFT JOIN cloud_media p ON p.id = m.parent_id
                  WHERE m.media_type = 'tvepisode'
                    AND m.season_number = ?1 AND m.episode_number = ?2
-                 ORDER BY m.id",
-            )
+                 ORDER BY m.id"
+            ))
             .map_err(|error| error.to_string())?;
         let found = stmt
             .query_map(params![season, episode], |row| {
@@ -164,9 +164,10 @@ pub(crate) fn drive_sources_for(
                         cloud_id: row.get(0)?,
                         label: row.get(1)?,
                         size_bytes: row.get(2)?,
+                        kind: row.get(3)?,
                     },
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
                 ))
             })
             .map_err(|error| error.to_string())?
@@ -183,12 +184,12 @@ pub(crate) fn drive_sources_for(
             .collect());
     }
     let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.title, m.file_size_bytes, m.year
+        .prepare(&format!(
+            "SELECT m.id, m.title, m.file_size_bytes, {kind_expr}, m.year
              FROM cloud_media m
              WHERE m.media_type = 'movie'
-             ORDER BY m.id",
-        )
+             ORDER BY m.id"
+        ))
         .map_err(|error| error.to_string())?;
     let found = stmt
         .query_map([], |row| {
@@ -197,8 +198,9 @@ pub(crate) fn drive_sources_for(
                     cloud_id: row.get(0)?,
                     label: row.get(1)?,
                     size_bytes: row.get(2)?,
+                    kind: row.get(3)?,
                 },
-                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         })
         .map_err(|error| error.to_string())?

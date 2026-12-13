@@ -51,12 +51,12 @@ fn schema_migration_is_idempotent_and_keeps_rows() {
     };
 
     let conn = temp.open();
-    assert_eq!(version(&conn), 7);
+    assert_eq!(version(&conn), 8);
     db::write_kv(&conn, "kept", &json!({ "yes": true })).expect("write");
     drop(conn);
 
     let conn = temp.open();
-    assert_eq!(version(&conn), 7, "reopening must not re-run migrations");
+    assert_eq!(version(&conn), 8, "reopening must not re-run migrations");
     assert_eq!(
         db::read_kv(&conn, "kept").unwrap(),
         Some(json!({ "yes": true })),
@@ -77,6 +77,7 @@ fn schema_migration_is_idempotent_and_keeps_rows() {
         "idx_progress_meta_updated",
         "idx_watched_meta",
         "idx_library_added",
+        "idx_scrapers_repo",
     ] {
         assert!(
             indexes.iter().any(|name| name == expected),
@@ -99,7 +100,7 @@ fn existing_database_upgrades_to_the_new_index() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let found: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
@@ -157,6 +158,110 @@ fn addons_roundtrip() {
 
     db::remove_addon(&conn, "https://example.test").expect("remove");
     assert!(db::list_addons(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn addon_url_variants_stay_one_entry() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let manifest = json!({ "id": "com.example.test", "name": "Test Addon" });
+
+    db::upsert_addon(&conn, "https://example.test", "com.example.test", "Test", &manifest)
+        .expect("install");
+    // http and www spellings of the same addon update the stored row.
+    db::upsert_addon(&conn, "http://example.test", "com.example.test", "Test HTTP", &manifest)
+        .expect("http variant");
+    db::upsert_addon(
+        &conn,
+        "https://www.example.test",
+        "com.example.test",
+        "Test WWW",
+        &manifest,
+    )
+    .expect("www variant");
+    let addons = db::list_addons(&conn).unwrap();
+    assert_eq!(addons.len(), 1);
+    assert_eq!(addons[0].url, "https://example.test");
+    assert_eq!(addons[0].name, "Test WWW");
+
+    // Duplicates already on disk (inserted before dedupe) merge on open:
+    // earliest position wins.
+    conn.execute_batch(
+        "INSERT INTO addons VALUES ('http://dup.test', 'dup', 'Dup', '{}', 1, 10, 1);
+         INSERT INTO addons VALUES ('https://dup.test', 'dup', 'Dup Again', '{}', 1, 11, 2);",
+    )
+    .expect("seed duplicates");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 3);
+    db::dedupe_addons(&conn).expect("dedupe");
+    let addons = db::list_addons(&conn).unwrap();
+    assert_eq!(addons.len(), 2);
+    assert!(addons.iter().any(|a| a.url == "http://dup.test"));
+    assert!(addons.iter().all(|a| a.name != "Dup Again"));
+
+    // Same host + id + version under another path is still the same addon;
+    // a newer version on the same host is not a duplicate.
+    let v2 = json!({ "id": "dup", "version": "2.0.0" });
+    db::upsert_addon(
+        &conn,
+        "https://dup.test/other",
+        "dup",
+        "Dup Other Path",
+        &json!({ "id": "dup" }),
+    )
+    .expect("identity variant");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 2);
+    db::upsert_addon(&conn, "https://dup.test/other", "dup", "Dup v2", &v2).expect("new version");
+    assert_eq!(db::list_addons(&conn).unwrap().len(), 3);
+
+    // The install hand-back resolves variant spellings to the merged row,
+    // instead of missing on the exact URL the user just pasted.
+    let found = db::find_addon_matching(&conn, "http://www.example.test", "com.example.test", &manifest)
+        .expect("variant spelling resolves");
+    assert_eq!(found.url, "https://example.test");
+    let found = db::find_addon_matching(&conn, "https://dup.test/other", "dup", &json!({ "id": "dup" }))
+        .expect("identity variant resolves");
+    assert_eq!(found.addon_id, "dup");
+    assert!(db::find_addon_matching(&conn, "https://absent.test", "nope", &manifest).is_none());
+}
+
+#[test]
+fn scraper_repos_keep_toggles_and_drop_removed_entries() {
+    let temp = TempDb::new();
+    let conn = temp.open();
+    let url = "https://raw.githubusercontent.com/o/r/main/manifest.json";
+    let entry = |id: &str| json!({ "id": id, "name": id, "filename": format!("providers/{id}.js") });
+    let entries = vec![
+        (entry("vixsrc"), "https://raw.githubusercontent.com/o/r/main/providers/vixsrc.js".to_string(), true),
+        (entry("gone"), "https://raw.githubusercontent.com/o/r/main/providers/gone.js".to_string(), true),
+    ];
+    db::upsert_scraper_repo(&conn, url, "Repo", &json!({}), &entries).expect("install");
+    db::set_scraper_enabled(&conn, url, "vixsrc", false).expect("disable");
+    db::set_scraper_script(&conn, url, "vixsrc", "code()", 42).expect("cache script");
+
+    // Refresh: vixsrc stays (same script URL), gone leaves the manifest.
+    let refreshed = vec![entries[0].clone()];
+    db::upsert_scraper_repo(&conn, url, "Repo", &json!({}), &refreshed).expect("refresh");
+
+    let repos = db::list_scraper_repos(&conn).expect("list");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].1.len(), 1);
+    assert_eq!(repos[0].1[0].id, "vixsrc");
+    assert!(!repos[0].1[0].enabled, "the viewer's toggle survives a refresh");
+    assert_eq!(repos[0].1[0].script.as_deref(), Some("code()"));
+
+    // A changed script URL drops the stale cached body.
+    let moved = vec![(
+        entry("vixsrc"),
+        "https://raw.githubusercontent.com/o/r/main/providers/vixsrc2.js".to_string(),
+        true,
+    )];
+    db::upsert_scraper_repo(&conn, url, "Repo", &json!({}), &moved).expect("move");
+    let stored = db::get_scraper(&conn, url, "vixsrc").unwrap().expect("row");
+    assert!(stored.script.is_none() && stored.fetched_at.is_none());
+
+    db::remove_scraper_repo(&conn, url).expect("remove");
+    assert!(db::list_scraper_repos(&conn).unwrap().is_empty());
+    assert!(db::get_scraper(&conn, url, "vixsrc").unwrap().is_none());
 }
 
 #[test]
@@ -1415,7 +1520,7 @@ fn a_legacy_database_keeps_its_rows_through_the_migration() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7, "the migration lands on the current version");
+    assert_eq!(version, 8, "the migration lands on the current version");
 
     let addons = db::list_addons(&conn).expect("addons survive");
     assert_eq!(addons.len(), 1);
@@ -1444,7 +1549,7 @@ fn a_legacy_database_keeps_its_rows_through_the_migration() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(indexes, 9, "every index the migration owns exists once");
+    assert_eq!(indexes, 10, "every index the migration owns exists once");
 }
 
 #[test]

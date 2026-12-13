@@ -75,7 +75,7 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 | Notifications | **Partial** | Desktop notification for new releases, plus in-app Cloud notifications (bell) for background indexing results; no notification service or per-event controls |
 | Diagnostics | **Done** | Local `playback.log` only, shown in Settings, Privacy; there is no telemetry or crash reporting in any build |
 | Discord rich presence | **Planned** | Not built |
-| Plugin runtime | **Planned** | Addon protocol only |
+| Plugin runtime | **Done** | Nuvio-format local scrapers in a worker sandbox (fetch bridged through Rust, cheerio and crypto-js provided). CloudStream `.cs3` support exists in tree (JVM engine in `cs3-host/`) but is currently disabled at install and runtime; see [SCRAPERS.md](SCRAPERS.md) |
 | Auto-updater | **Done** | Signed and verified, single channel, launch and 5-minute checks, installs only when asked |
 
 ## Platform
@@ -97,8 +97,10 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 - **libmpv is linked in, not spawned.** Video decodes in-process and paints into the app window's
   client area while the web layer above it renders transparent. The UI stays responsive on large
   remuxes and video never travels through the WebView.
-- **No scrapers.** Only the open addon protocol and user-configured servers; the user supplies
-  every source.
+- **Local scrapers are opt-in.** Only the open addon protocol runs by default; Nuvio-format
+  scraper repositories are installed by the user and execute locally in a sandbox with no DOM,
+  filesystem or app access, behind the same guarded HTTP client as addons. The user supplies
+  every source either way.
 - **No local torrent engine.** Torrent rows are resolved by a debrid account; the app never joins
   a swarm, so it never exposes the user's IP address.
 - **The player ships with the app.** libmpv is bundled, so installs stay self-contained and there

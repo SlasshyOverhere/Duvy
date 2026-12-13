@@ -5,12 +5,14 @@ import { rememberSource, useApp } from "../lib/store";
 import type { Details, MetaPreview, StreamOption, Video } from "../lib/types";
 import { StreamDrawer } from "../components/StreamDrawer";
 import { PosterCard, Row, menuFromKey, useDragScroll } from "../components/media";
-import { Button, ContextMenu, EmptyState, Icon, IconButton, ImdbMark, Loading, type ContextAction } from "../components/ui";
+import { Button, ContextMenu, EmptyState, Icon, IconButton, Loading, type ContextAction } from "../components/ui";
 import {
   airOrder,
   episodeCode,
   episodesUpTo,
   firstRegularEpisode,
+  formatRuntimeForDisplay,
+  mediaStatusLabel,
   placeholderGradient,
   progressPercent,
   runtimeLabel,
@@ -42,15 +44,6 @@ function firstSeason(details: Details): number | null {
   );
   // Prefer a real season over Specials (season 0).
   return seasons.find((value) => value > 0) ?? seasons[0] ?? null;
-}
-
-/** TMDB sends a language code; the table reads better as its name. */
-function languageName(code: string): string {
-  try {
-    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) ?? code;
-  } catch {
-    return code;
-  }
 }
 
 /** Episode still or trailer frame. Addons ship dead image URLs often enough
@@ -159,6 +152,7 @@ export function DetailsView({
   const [menu, setMenu] = useState<{ x: number; y: number; video: Video } | null>(null);
   const [actionsMenu, setActionsMenu] = useState<{ x: number; y: number } | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const [imageFailed, setImageFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [brokenSeasons, setBrokenSeasons] = useState<ReadonlySet<number>>(new Set());
@@ -229,7 +223,7 @@ export function DetailsView({
     const genre = (details.genres ?? [])[0];
     if (genre) {
       api
-        .similar(details.type, genre, details.id)
+        .similar(details.type, genre, metaId, details.tmdbId ?? undefined)
         .then((items) => {
           if (alive) setSimilar(items);
         })
@@ -344,6 +338,8 @@ export function DetailsView({
         <PosterCard
           key={item.id}
           item={item}
+          wide
+          caption
           onOpen={() =>
             navigate({ name: "details", id: item.id, type: item.type, preview: item })
           }
@@ -377,10 +373,13 @@ export function DetailsView({
       const [bSeason, bEpisode] = airOrder(b);
       return aSeason - bSeason || aEpisode - bEpisode;
     });
-    // A finished episode is behind the viewer, so resume walks forward to the
-    // first one still open instead of replaying it.
+    // Specials never become the play target on their own: resume walks the
+    // real seasons from Season 1, and only falls back to specials when a show
+    // has nothing else. Progress inside a real season still resumes there.
+    const mainQueue = queue.filter((video) => (video.season ?? 1) > 0);
+    const playable = mainQueue.length ? mainQueue : queue;
     const done = (video: Video) => finished(buildSession(details, video).key);
-    const at = queue.findIndex(
+    const at = playable.findIndex(
       (candidate) =>
         candidate.season === seriesProgress?.season &&
         (candidate.episode ?? candidate.number) === seriesProgress?.episode,
@@ -390,13 +389,17 @@ export function DetailsView({
     // Play open S00E01 on shows whose catalogue lists a special first.
     const video =
       at < 0
-        ? (firstEpisode(details) ?? queue[0] ?? null)
-        : (queue.slice(at).find((candidate) => !done(candidate)) ?? firstEpisode(details));
+        ? (firstEpisode(details) ?? playable[0] ?? queue[0] ?? null)
+        : (playable.slice(at).find((candidate) => !done(candidate)) ??
+          playable[0] ??
+          firstEpisode(details));
     const entry = video ? progressFor(buildSession(details, video).key) : undefined;
     return {
       video,
       position: entry?.position ?? 0,
-      label: video ? `${entry ? "Resume" : "Play"} ${episodeCode(video)}` : "Play",
+      label: video
+        ? `${entry ? "Resume" : "Play"} S${video.season ?? 1} E${video.episode ?? video.number ?? 1}`
+        : "Play",
     };
   }, [details, seriesProgress, progressFor, buildSession, finished]);
 
@@ -467,6 +470,9 @@ export function DetailsView({
             }}
             aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}${done ? " (watched)" : entry ? " (in progress)" : ""}`}
           >
+            <span className="episode-code-pill" aria-hidden="true">
+              S{video.season ?? 1} E{video.episode ?? video.number ?? 1}
+            </span>
             <Thumb
               className="episode-thumb"
               src={video.thumbnail}
@@ -485,7 +491,6 @@ export function DetailsView({
             </Thumb>
             <span className="episode-body">
               <span className="episode-top">
-                <span className="episode-num">{code}</span>
                 <span className="episode-title">{video.title ?? "Untitled episode"}</span>
                 {done ? (
                   <span className="episode-seen">
@@ -496,6 +501,21 @@ export function DetailsView({
                 ) : null}
               </span>
               <span className="episode-overview">{video.overview || airs || ""}</span>
+              {video.rating || video.released ? (
+                <span className="episode-foot">
+                  {video.rating ? (
+                    <span className="hero-imdb">
+                      <span className="imdb-chip">IMDb</span>
+                      <span className="hero-imdb-rating">{scoreLabel(video.rating)}</span>
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  {video.released && !Number.isNaN(new Date(video.released).getTime()) ? (
+                    <span>{AIR_DATE.format(new Date(video.released))}</span>
+                  ) : null}
+                </span>
+              ) : null}
               {percent > 0 && percent < 90 ? (
                 <span className="episode-progress">
                   <span style={{ width: `${percent}%` }} />
@@ -542,7 +562,13 @@ export function DetailsView({
         session = { ...session, cloudId: resolved.cloudId };
         if (settings?.autoResume && resolved.startAt != null) resume = resolved.startAt;
       }
-      const opened = await playRequest({ url, title, startAt: resume, session });
+      const opened = await playRequest({
+        url,
+        title,
+        startAt: resume,
+        session,
+        headers: resolved.headers ?? stream.headers ?? undefined,
+      });
       if (!opened) return;
       rememberSource(session.key, stream);
       // Only close once playback is actually opening, so a failed source can be
@@ -561,6 +587,7 @@ export function DetailsView({
           season: drawer.video?.season ?? null,
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
+          tmdbId: details.tmdbId,
           // Title/year let Drive copies match even when this metadata
           // carries no TMDB/IMDb id (an anime addon's `kitsu:` id).
           title: details.name,
@@ -613,17 +640,23 @@ export function DetailsView({
     : details.country ?? [];
   const factRows = (
     [
-      ["Status", details.status ?? ""],
-      ["Release info", details.releaseInfo ?? ""],
-      ["Runtime", runtimeLabel(details.runtime) ?? ""],
+      ["Status", details.status ? mediaStatusLabel(details.status) : ""],
+      ["Release Info", details.year ?? details.releaseInfo ?? ""],
+      ["Runtime", formatRuntimeForDisplay(details.runtime) ?? ""],
       ["Certification", details.certification ?? ""],
-      ["Origin country", origin.join(", ")],
-      ["Original language", details.originalLanguage ? languageName(details.originalLanguage) : ""],
+      ["Origin Country", origin.join(", ")],
+      [
+        "Original Language",
+        details.originalLanguage ? details.originalLanguage.toUpperCase() : "",
+      ],
     ] as Array<[string, string]>
   ).filter(([, value]) => value);
 
   // A show belongs to its network; a film to its studio. Either falls back.
   const isSeries = details.type === "series";
+  const seasonTotal =
+    (details.seasons ?? []).filter((season) => season.number > 0).length ||
+    seasons.filter((value) => value > 0).length;
   const studios = isSeries
     ? (details.networks ?? []).length
       ? details.networks ?? []
@@ -671,23 +704,53 @@ export function DetailsView({
               )}
             </h1>
               <div className="detail-meta">
-                <span className="detail-kind">{details.type === "series" ? "Show" : "Movie"}</span>
-                {details.year ? <span>{details.year}</span> : null}
-                {runtimeLabel(details.runtime) ? <span>{runtimeLabel(details.runtime)}</span> : null}
+                <div className="detail-meta-row">
+                  {details.year ? <span className="detail-meta-strong">{details.year}</span> : null}
+                  {isSeries ? (
+                    seasonTotal > 0 ? (
+                      <span className="detail-meta-strong">
+                        {seasonTotal} Season{seasonTotal === 1 ? "" : "s"}
+                      </span>
+                    ) : null
+                  ) : runtimeLabel(details.runtime) ? (
+                    <span className="detail-meta-strong">
+                      {formatRuntimeForDisplay(details.runtime)}
+                    </span>
+                  ) : null}
+                  {details.certification ? (
+                    <span className="hero-status-pill detail-cert">{details.certification}</span>
+                  ) : null}
+                </div>
                 {rating ? (
-                  <span className="detail-rating">
-                    <span>{rating}</span>
-                    <ImdbMark />
-                  </span>
+                  <div className="detail-meta-row">
+                    <span className="hero-imdb">
+                      <span className="imdb-chip">IMDb</span>
+                      <span className="hero-imdb-rating">{rating}</span>
+                    </span>
+                  </div>
                 ) : null}
-                {details.status ? <span>{details.status}</span> : null}
-                {(details.genres ?? []).slice(0, 3).map((genre) => (
-                  <span key={genre} className="detail-genre">
-                    {genre}
-                  </span>
-                ))}
+                {(details.genres ?? []).length ? (
+                  <div className="detail-genres">
+                    {(details.genres ?? []).join(" • ")}
+                  </div>
+                ) : null}
               </div>
-              <p className="detail-overview">{details.description || "No overview yet."}</p>
+              <div className="detail-overview-wrap">
+                <p className={`detail-overview${overviewOpen ? " is-open" : ""}`}>
+                  {details.description || "No overview yet."}
+                </p>
+                {details.description && details.description.length > 220 ? (
+                  <button
+                    type="button"
+                    className="detail-overview-toggle"
+                    aria-expanded={overviewOpen}
+                    onClick={() => setOverviewOpen((open) => !open)}
+                  >
+                    {overviewOpen ? "Show Less" : "Show More"}
+                    <Icon name="chevron" size={12} />
+                  </button>
+                ) : null}
+              </div>
 
               <div className={`detail-actions${actionsOpen ? " is-open" : ""}`}>
                 <button
@@ -760,7 +823,7 @@ export function DetailsView({
       {details.type === "series" && details.videos.length > 0 ? (
         <section className="detail-shell detail-section episodes">
           <div className="episodes-head">
-            <h2>Episodes</h2>
+            <h2>Seasons</h2>
             {seasonArt.size === 0 ? (
               <div className="season-tabs" role="group" aria-label="Seasons">
                 {seasons.map((value) => (
@@ -823,18 +886,19 @@ export function DetailsView({
           <h2>{isSeries ? "Network" : "Production"}</h2>
           <div className="network-row">
             {studios.slice(0, 6).map((studio) => (
-              <span className="network" key={studio.name}>
+              <span className="network" key={studio.name} title={studio.name}>
                 {studio.logo && !brokenPhotos[studio.name] ? (
                   <img
                     src={studio.logo}
-                    alt=""
+                    alt={studio.name}
                     loading="lazy"
                     onError={() =>
                       setBrokenPhotos((current) => ({ ...current, [studio.name]: true }))
                     }
                   />
-                ) : null}
-                <span className="network-name">{studio.name}</span>
+                ) : (
+                  <span className="network-name">{studio.name}</span>
+                )}
               </span>
             ))}
           </div>
@@ -933,7 +997,7 @@ export function DetailsView({
 
       {factRows.length ? (
         <section className="detail-shell detail-section">
-          <h2>Details</h2>
+          <h2>{isSeries ? "Series Details" : "Movie Details"}</h2>
           <dl className="detail-table">
             {factRows.map(([label, value]) => (
               <div key={label}>
@@ -952,6 +1016,8 @@ export function DetailsView({
               <PosterCard
                 key={item.id}
                 item={item}
+                wide
+                caption
                 onOpen={() =>
                   navigate({ name: "details", id: item.id, type: item.type, preview: item })
                 }

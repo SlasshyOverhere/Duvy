@@ -40,6 +40,19 @@ A build configured with `--enable-lgpl` is LGPL-2.1-or-later and can be bundled,
 its notice and the offer of corresponding source travel with it. Record the exact build
 and its license here before shipping.
 
+CloudStream engine runtime
+--------------------------
+CloudStream (.cs3) plugins run on a JVM sidecar assembled by
+`scripts/fetch-cs3-runtime.ps1` into `src-tauri/cs3-runtime/` (not committed):
+a trimmed Eclipse Temurin JRE 21 (GPLv2 with classpath exception), dex2jar
+and its ASM dependencies (Apache-2.0), and Kotlin, coroutines, kotlinx
+serialization, OkHttp/Okio, Jsoup, Jackson, and org.json jars under their own
+licenses (Apache-2.0, MIT, and public domain respectively). The host in
+`cs3-host/` is an original clean-room implementation of the provider API
+surface plugins are compiled against; it does not contain CloudStream app
+code. Record the exact runtime contents here before shipping a release, the
+same way the libmpv build is recorded above.
+
 Content and services
 --------------------
 Duvy ships no media, no catalogs, no addons and no scrapers. All metadata, catalogs and

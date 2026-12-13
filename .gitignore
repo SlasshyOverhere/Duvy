@@ -47,6 +47,9 @@ reference/
 src-tauri/libmpv/
 src-tauri/resources/
 
+# CloudStream JVM engine runtime (JRE + jars), fetched by scripts/fetch-cs3-runtime.ps1.
+src-tauri/cs3-runtime/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

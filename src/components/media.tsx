@@ -11,13 +11,15 @@ import {
 } from "react";
 import { api } from "../lib/bridge";
 import { useApp } from "../lib/store";
-import type { MetaPreview, ProgressItem } from "../lib/types";
+import type { Details, MetaPreview, ProgressItem } from "../lib/types";
 import {
   airsLabel,
+  formatReleaseDateForDisplay,
+  formatRuntimeForDisplay,
+  mediaStatusLabel,
   placeholderGradient,
   progressPercent,
   remainingLabel,
-  runtimeLabel,
 } from "../lib/format";
 import { ContextMenu, Icon, IconButton, type ContextAction } from "./ui";
 
@@ -150,10 +152,10 @@ export const PosterCard = memo(function PosterCard({
   wide?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
-  const [logoFailed, setLogoFailed] = useState(false);
+  // Wide cards are landscape rows: the backdrop is the art, poster cropped.
+  const artSrc = wide ? item.background ?? item.poster : item.poster;
   // A corrected URL for the same card gets a fresh attempt.
-  useEffect(() => setFailed(false), [item.poster]);
-  useEffect(() => setLogoFailed(false), [item.logo]);
+  useEffect(() => setFailed(false), [artSrc]);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const gradient = placeholderGradient(item.name);
   const percent = entry ? progressPercent(entry.position, entry.duration) : 0;
@@ -170,9 +172,9 @@ export const PosterCard = memo(function PosterCard({
           setMenu({ x: event.clientX, y: event.clientY });
         }}
       >
-        {item.poster && !failed ? (
+        {artSrc && !failed ? (
           <img
-            src={item.poster}
+            src={artSrc}
             alt=""
             loading="lazy"
             decoding="async"
@@ -198,25 +200,6 @@ export const PosterCard = memo(function PosterCard({
             if (at) setMenu(at);
           }}
         />
-        <div className="poster-hover">
-          {item.logo && !logoFailed ? (
-            <img
-              className="poster-hover-logo"
-              src={item.logo}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              onError={() => setLogoFailed(true)}
-            />
-          ) : (
-            <span className="poster-hover-title">{item.name}</span>
-          )}
-          <span className="poster-hover-meta">
-            {[item.releaseInfo, runtimeLabel(item.runtime), item.imdbRating ? `${item.imdbRating} IMDb` : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        </div>
       </div>
       {caption ? (
         <div className="poster-caption">
@@ -391,7 +374,6 @@ export function ContinueCard({
   background,
   name,
   subtitle,
-  meta,
   position,
   duration,
   next = false,
@@ -404,7 +386,6 @@ export function ContinueCard({
   background?: string | null;
   name: string;
   subtitle?: string;
-  meta?: MetaPreview;
   position: number;
   duration: number;
   next?: boolean;
@@ -413,28 +394,16 @@ export function ContinueCard({
   onDetails: () => void;
   onPlay: () => void;
 }) {
-  const [still, setStill] = useState(background ?? poster ?? null);
-  const [logoFailed, setLogoFailed] = useState(false);
+  const [still, setStill] = useState(poster ?? background ?? null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const { playItem, progress: history, markWatched, refreshProgress, notify } = useApp();
   const raw = progressPercent(position, duration);
   const percent = Number.isFinite(raw) ? raw : 0;
   const left = duration - position;
-  // Progress rows carry no art or score, so the feed row for the same title is
-  // reused when there is one, and an IMDb id still has its logo for free.
-  const logo =
-    meta?.logo ??
-    (entry.metaId.startsWith("tt")
-      ? `https://images.metahub.space/logo/medium/${entry.metaId}/img`
-      : null);
   const airs = airAt == null ? null : airsLabel(airAt);
   useEffect(() => {
-    setStill(background ?? poster ?? null);
-  }, [background, poster]);
-  useEffect(() => setLogoFailed(false), [logo]);
-  const details = [meta?.releaseInfo, runtimeLabel(meta?.runtime), meta?.imdbRating ? `${meta.imdbRating} IMDb` : null]
-    .filter(Boolean)
-    .join(" · ");
+    setStill(poster ?? background ?? null);
+  }, [poster, background]);
 
   const drop = (label: string, task: Promise<unknown>) => {
     void task
@@ -502,33 +471,12 @@ export function ContinueCard({
               alt=""
               loading="lazy"
               decoding="async"
-              // A dead still falls back to the poster, then to the gradient.
-              onError={() => setStill(still === poster ? null : (poster ?? null))}
+              // A dead poster falls back to the still, then to the gradient.
+              onError={() => setStill(still === poster ? (background ?? null) : null)}
             />
           ) : null}
-          <span className="continue-veil" />
           {airs ? <span className="continue-air">{airs}</span> : null}
-          <span className="continue-hover">
-            {logo && !logoFailed ? (
-              <img
-                className="continue-hover-logo"
-                src={logo}
-                alt=""
-                loading="lazy"
-                decoding="async"
-                onError={() => setLogoFailed(true)}
-              />
-            ) : (
-              <span className="continue-hover-name">{name}</span>
-            )}
-            {details ? <span className="continue-hover-sub">{details}</span> : null}
-            {subtitle ? <span className="continue-hover-sub">{subtitle}</span> : null}
-            {next ? (
-              <span className="continue-hover-sub">Next up</span>
-            ) : Number.isFinite(left) && left > 0 ? (
-              <span className="continue-hover-sub">{remainingLabel(left)}</span>
-            ) : null}
-          </span>
+          {next ? <span className="continue-next">Next Up</span> : null}
           {next ? null : (
             <span className="continue-progress">
               <span style={{ width: `${percent}%` }} />
@@ -578,12 +526,13 @@ function reducedMotion(): boolean {
 // How long a featured title holds the hero. The dot progress reads from this.
 const SLIDE_MS = 9000;
 
+// Hero details, fetched once per title (Nuvio enriches hero rows the same
+// way): status, certification and language only exist on the detail record.
+const heroDetailCache = new Map<string, Details>();
+
 export function Hero({
   item,
   onOpen,
-  onPlay,
-  onLibrary,
-  inLibrary,
   onNext,
   onSelect,
   index,
@@ -591,9 +540,6 @@ export function Hero({
 }: {
   item: MetaPreview;
   onOpen: () => void;
-  onPlay: () => void;
-  onLibrary: () => void;
-  inLibrary: boolean;
   onNext?: () => void;
   onSelect?: (index: number) => void;
   index?: number;
@@ -605,6 +551,63 @@ export function Hero({
   const [focused, setFocused] = useState(false);
   const [held, setHeld] = useState(false);
   const paused = hovered || focused || held;
+  const [heroDetail, setHeroDetail] = useState<Details | null>(
+    () => heroDetailCache.get(`${item.type}:${item.id}`) ?? null,
+  );
+  useEffect(() => {
+    const key = `${item.type}:${item.id}`;
+    const cached = heroDetailCache.get(key);
+    if (cached) {
+      setHeroDetail(cached);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      api
+        .details(item.id, item.type)
+        .then((details) => {
+          heroDetailCache.set(key, details);
+          if (alive) setHeroDetail(details);
+        })
+        .catch(() => {});
+    }, 400);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [item.id, item.type]);
+  // Nuvio's meta rows, ported: details win over the catalog row when present.
+  const isSeries = item.type === "series" || item.type === "tv";
+  const heroGenre =
+    (heroDetail?.genres?.length ? heroDetail.genres : item.genres)?.[0]?.trim() || null;
+  const heroRuntime = formatRuntimeForDisplay(heroDetail?.runtime || item.runtime);
+  const heroRelease = item.releaseInfo?.trim()
+    ? formatReleaseDateForDisplay(item.releaseInfo)
+    : null;
+  const heroStatusRaw =
+    heroDetail?.status?.trim() || item.status?.trim() || null;
+  const heroBadges = [
+    heroDetail?.certification?.trim() || item.certification?.trim() || null,
+    heroStatusRaw ? mediaStatusLabel(heroStatusRaw) : null,
+  ].filter(Boolean) as string[];
+  const heroLanguage =
+    (heroDetail?.originalLanguage || item.originalLanguage)?.trim()?.toUpperCase() || null;
+  const heroImdbNum = Number(item.imdbRating);
+  const heroImdb =
+    Number.isFinite(heroImdbNum) && heroImdbNum > 0 ? heroImdbNum.toFixed(1) : null;
+  // Movies with no badges carry the rating on line one; series never do.
+  const heroPrimaryImdb = !isSeries && heroBadges.length === 0 ? heroImdb : null;
+  const heroSecondaryImdb = heroPrimaryImdb ? null : heroImdb;
+  const heroTypeLabel = isSeries
+    ? "Series"
+    : item.type === "movie"
+      ? "Movie"
+      : item.type
+        ? item.type[0].toUpperCase() + item.type.slice(1)
+        : null;
+  const heroLineOne = [heroTypeLabel, heroGenre, heroRuntime, heroRelease].filter(
+    Boolean,
+  ) as string[];
   // Bumped whenever the rotation clock restarts, to replay the dot fill.
   const [run, setRun] = useState(0);
   // The outgoing artwork stays under the incoming one so the crossfade never
@@ -701,115 +704,116 @@ export function Hero({
           </h1>
           <div className="hero-copy">
             <div className="hero-meta">
-              {[
-                item.imdbRating ? (
-                  <span key="rating" className="hero-meta-item">
-                    <Icon name="star" size={16} />
-                    {item.imdbRating}
-                  </span>
-                ) : null,
-                item.releaseInfo ? (
-                  <span key="year" className="hero-meta-item">
-                    <Icon name="calendar" size={16} />
-                    {item.releaseInfo}
-                  </span>
-                ) : null,
-                runtimeLabel(item.runtime) ? (
-                  <span key="runtime" className="hero-meta-item">
-                    <Icon name="clock" size={16} />
-                    {runtimeLabel(item.runtime)}
-                  </span>
-                ) : null,
-                ...(item.genres ?? [])
-                  .slice(0, 3)
-                  .map((genre) => (
-                    <span key={genre} className="hero-meta-item">
-                      <Icon name="tag" size={16} />
-                      {genre}
-                    </span>
-                  )),
-              ]
-                .filter(Boolean)
-                .map((node, index) => (
-                  <Fragment key={index}>
-                    {index > 0 ? (
-                      <span className="hero-sep" aria-hidden="true">
-                        •
+              {heroLineOne.length || heroPrimaryImdb ? (
+                <div className="hero-meta-row">
+                  {heroLineOne.map((part, index) => (
+                    <Fragment key={index}>
+                      {index > 0 ? <span className="hero-meta-sep">•</span> : null}
+                      <span>{part}</span>
+                    </Fragment>
+                  ))}
+                  {heroPrimaryImdb ? (
+                    <>
+                      {heroLineOne.length ? <span className="hero-meta-sep">•</span> : null}
+                      <span className="hero-imdb">
+                        <span className="imdb-chip">IMDb</span>
+                        <span className="hero-imdb-rating">{heroPrimaryImdb}</span>
                       </span>
-                    ) : null}
-                    {node}
-                  </Fragment>
-                ))}
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+              {heroBadges.length || heroSecondaryImdb || heroLanguage ? (
+                <div className="hero-meta-row hero-meta-row-2">
+                  {heroBadges.length ? (
+                    <span className="hero-status-pill">
+                      <b>{heroBadges[0]}</b>
+                      {heroBadges[1] ? (
+                        <>
+                          <i>|</i>
+                          <b>{heroBadges[1]}</b>
+                        </>
+                      ) : null}
+                    </span>
+                  ) : null}
+                  {heroSecondaryImdb ? (
+                    <>
+                      {heroBadges.length ? <span className="hero-meta-sep">•</span> : null}
+                      <span className="hero-imdb">
+                        <span className="imdb-chip">IMDb</span>
+                        <span className="hero-imdb-rating">{heroSecondaryImdb}</span>
+                      </span>
+                    </>
+                  ) : null}
+                  {heroLanguage ? (
+                    <>
+                      {heroBadges.length || heroSecondaryImdb ? (
+                        <span className="hero-meta-sep">•</span>
+                      ) : null}
+                      <span className="hero-lang">{heroLanguage}</span>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
             {item.description ? <p className="hero-overview">{item.description}</p> : null}
             <div className="hero-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={onPlay}
-                title="Play"
-                aria-label="Play"
-              >
-                <Icon name="play" size={22} />
+              <button type="button" className="btn btn-primary" onClick={onOpen}>
+                <span>Go to details</span>
               </button>
-              <button
-                type="button"
-                className="hero-icon-btn"
-                onClick={onLibrary}
-                title={inLibrary ? "Remove from library" : "Add to library"}
-                aria-label={inLibrary ? "Remove from library" : "Add to library"}
-              >
-                <Icon name={inLibrary ? "check" : "plus"} size={22} />
-              </button>
-              <button
-                type="button"
-                className="hero-icon-btn"
-                onClick={onOpen}
-                title="More info"
-                aria-label="More info"
-              >
-                <Icon name="info" size={22} />
-              </button>
-              {onNext ? (
-                <button
-                  type="button"
-                  className="hero-icon-btn"
-                  onClick={(event) => {
-                    const next = !held;
-                    setHeld(next);
-                    // Releasing the hold must actually resume rotation: blur so
-                    // the focus pause does not keep it frozen on "Resume".
-                    if (!next) event.currentTarget.blur();
-                  }}
-                  aria-pressed={held}
-                  title={held ? "Resume featured titles" : "Pause featured titles"}
-                  aria-label={held ? "Resume featured titles" : "Pause featured titles"}
-                >
-                  <Icon name={held ? "play" : "pause"} size={22} />
-                </button>
-              ) : null}
             </div>
           </div>
         </div>
       </div>
 
       {onSelect && typeof index === "number" && typeof count === "number" && count > 1 ? (
-        <div
-          key={run}
-          className={`hero-dots${paused ? " is-paused" : ""}`}
-          role="group"
-          aria-label="Featured titles"
-        >
-          {Array.from({ length: count }, (_, dot) => (
+        <div className={`hero-pager${paused ? " is-paused" : ""}`}>
+          <button
+            type="button"
+            className="hero-pager-btn"
+            aria-label="Previous featured title"
+            onClick={() => onSelect((index - 1 + count) % count)}
+          >
+            <Icon name="back" size={15} />
+          </button>
+          <div key={run} className="hero-dots" role="group" aria-label="Featured titles">
+            {Array.from({ length: count }, (_, dot) => (
+              <button
+                key={dot}
+                type="button"
+                className={dot === index ? "hero-dot is-active" : "hero-dot"}
+                aria-current={dot === index}
+                aria-label={`Featured title ${dot + 1} of ${count}`}
+                onClick={() => onSelect(dot)}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            className="hero-pager-btn"
+            aria-label="Next featured title"
+            onClick={() => onSelect((index + 1) % count)}
+          >
+            <Icon name="forward" size={15} />
+          </button>
+          {onNext ? (
             <button
-              key={dot}
               type="button"
-              className={dot === index ? "hero-dot is-active" : "hero-dot"}
-              aria-current={dot === index}
-              aria-label={`Featured title ${dot + 1} of ${count}`}
-              onClick={() => onSelect(dot)}
-            />
-          ))}
+              className="hero-pager-btn"
+              onClick={(event) => {
+                const next = !held;
+                setHeld(next);
+                // Releasing the hold must actually resume rotation: blur so
+                // the focus pause does not keep it frozen on "Resume".
+                if (!next) event.currentTarget.blur();
+              }}
+              aria-pressed={held}
+              title={held ? "Resume featured titles" : "Pause featured titles"}
+              aria-label={held ? "Resume featured titles" : "Pause featured titles"}
+            >
+              <Icon name={held ? "play" : "pause"} size={13} />
+            </button>
+          ) : null}
         </div>
       ) : null}
     </section>

@@ -6,6 +6,7 @@
  * picsum.photos, so the preview does reach the network. The desktop build always
  * talks to Rust.
  */
+import type { ScraperRepoInfo } from "./scrapers/types";
 import type {
   AddonInfo,
   AppInfo,
@@ -105,11 +106,13 @@ let settings: Settings = {
   sourceSort: "size",
   autoResume: true,
   subtitleLanguage: "eng",
+  subtitleLanguage2: "",
   audioLanguage: "eng",
   hardwareDecoding: true,
   seekStep: 10,
   reduceMotion: false,
   homeRowsLimit: 8,
+  interfaceZoom: 100,
   trackProgress: true,
   playerWindow: "mpv",
   nuvioAutoSync: true,
@@ -154,6 +157,52 @@ let addons: AddonInfo[] = [
     types: ["movie", "series"],
     resources: ["stream"],
     catalogs: [],
+  },
+];
+
+const SCRAPER_REPO_URL = "https://raw.githubusercontent.com/Duvy/example-scrapers/main/manifest.json";
+
+let scraperRepos: ScraperRepoInfo[] = [
+  {
+    url: SCRAPER_REPO_URL,
+    name: "Duvy example scrapers",
+    version: "1.0.0",
+    scrapers: [
+      {
+        repoUrl: SCRAPER_REPO_URL,
+        id: "example",
+        name: "Example (preview)",
+        description: "Returns one canned stream so the preview can show the picker.",
+        version: "1.0.0",
+        author: "Duvy",
+        supportedTypes: ["movie", "tv"],
+        filename: "providers/example.js",
+        scriptUrl: "https://raw.githubusercontent.com/Duvy/example-scrapers/main/providers/example.js",
+        logo: null,
+        contentLanguage: ["en"],
+        formats: ["mp4"],
+        enabled: true,
+        hasScript: true,
+        kind: "js",
+      },
+      {
+        repoUrl: SCRAPER_REPO_URL,
+        id: "cloudstream-example",
+        name: "Cloudstream example (preview)",
+        description: "Canned Cloudstream plugin for the browser preview.",
+        version: "1.0.0",
+        author: "Duvy",
+        supportedTypes: ["movie", "tv"],
+        filename: "ExampleProvider.cs3",
+        scriptUrl: "https://example.com/plugins/ExampleProvider.cs3",
+        logo: null,
+        contentLanguage: ["en"],
+        formats: [],
+        enabled: true,
+        hasScript: false,
+        kind: "cloudstream",
+      },
+    ],
   },
 ];
 
@@ -486,6 +535,104 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
           : addon,
       );
       return null;
+
+    case "scrapers_list":
+      return scraperRepos;
+    case "scrapers_install":
+    case "scrapers_refresh":
+      return scraperRepos[0];
+    case "scrapers_remove":
+      scraperRepos = scraperRepos.filter((repo) => repo.url !== String(payload.url ?? ""));
+      return null;
+    case "scrapers_set_enabled":
+      scraperRepos = scraperRepos.map((repo) => ({
+        ...repo,
+        scrapers: repo.scrapers.map((scraper) =>
+          scraper.repoUrl === String(payload.repoUrl ?? "") && scraper.id === String(payload.id ?? "")
+            ? { ...scraper, enabled: Boolean(payload.enabled) }
+            : scraper,
+        ),
+      }));
+      return null;
+    case "scrapers_set_group":
+      scraperRepos = scraperRepos.map((repo) => ({
+        ...repo,
+        scrapers: repo.scrapers.map((scraper) =>
+          scraper.repoUrl === String(payload.repoUrl ?? "") && scraper.id === String(payload.id ?? "")
+            ? { ...scraper, pickerGroup: typeof payload.group === "string" ? payload.group : null }
+            : scraper,
+        ),
+      }));
+      return null;
+    case "scraper_script":
+      return [
+        "function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {",
+        "  return Promise.resolve([{",
+        "    name: 'Example preview',",
+        "    title: 'Preview stream',",
+        "    url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',",
+        "    quality: '1080p',",
+        "    provider: 'example'",
+        "  }]);",
+        "}",
+        "if (typeof module !== 'undefined' && module.exports) module.exports = { getStreams };",
+      ].join("\n");
+    case "scraper_http_fetch":
+      throw new Error("Scraper network calls need the desktop app");
+    case "cloudstream_streams":
+    case "cloudstream_test":
+      return [
+        {
+          addon: "Cloudstream example (preview)",
+          name: "Example 720p",
+          title: "Preview stream",
+          description: null,
+          url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+          infoHash: null,
+          fileIdx: null,
+          externalUrl: null,
+          quality: "720p",
+          size: null,
+          sizeBytes: null,
+          seeders: null,
+          languages: [],
+          badges: [],
+          cached: false,
+          playable: true,
+          score: 30,
+          headers: null,
+        },
+      ] satisfies StreamOption[];
+    case "scraper_normalize": {
+      const label = String(payload.label ?? "Scraper");
+      const raw = Array.isArray(payload.streams) ? payload.streams : [];
+      return raw
+        .map((entry) => entry as Record<string, unknown>)
+        .filter((entry) => typeof entry.url === "string" && entry.url)
+        .map((entry, index) => ({
+          addon: label,
+          name: typeof entry.name === "string" ? entry.name : null,
+          title: typeof entry.title === "string" ? entry.title : null,
+          description: typeof entry.description === "string" ? entry.description : null,
+          url: entry.url as string,
+          infoHash: null,
+          fileIdx: null,
+          externalUrl: null,
+          quality: typeof entry.quality === "string" ? entry.quality : "Auto",
+          size: typeof entry.size === "string" ? entry.size : null,
+          sizeBytes: null,
+          seeders: null,
+          languages: [],
+          badges: [],
+          cached: false,
+          playable: /^https?:\/\//i.test(entry.url as string),
+          score: 40 - index,
+          headers:
+            entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)
+              ? (entry.headers as Record<string, string>)
+              : null,
+        })) satisfies StreamOption[];
+    }
 
     case "home_feed":
       return {

@@ -104,7 +104,7 @@ fn artwork(value: Option<String>) -> Option<String> {
 /// Reject targets the addon layer has no business reaching: non-HTTP schemes
 /// and the cloud metadata endpoints. Names are checked again by the guarded
 /// resolver when the connection is made, and every redirect hop is re-checked.
-fn validate_target(url: &str) -> Result<(), String> {
+pub(crate) fn validate_target(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -533,17 +533,29 @@ fn store_addon(
     db::upsert_addon(&conn, base, &manifest.id, &manifest.name, value)
         .map_err(|e| e.to_string())?;
     let addons = db::list_addons(&conn).map_err(|e| e.to_string())?;
+    // A variant spelling (scheme/www/config path) merges onto the row already
+    // stored, so the exact new URL may not be the stored one.
     let stored = addons
         .iter()
         .find(|a| a.url == base)
+        .cloned()
+        .or_else(|| db::find_addon_matching(&conn, base, &manifest.id, value))
         .ok_or("Addon was not stored")?;
-    Ok(addon_info(stored))
+    Ok(addon_info(&stored))
 }
 
 /// Shared with the Nuvio sync, which installs addons the account carries: the
 /// manifest fetch gets the same target check and body cap either way.
 pub(crate) async fn fetch_manifest(base: &str) -> Result<(Value, Manifest), String> {
     let value = fetch_json(&format!("{base}/manifest.json")).await?;
+    // A Nuvio scraper repository pasted into the addon field is a common
+    // mix-up; say where it belongs instead of calling the manifest invalid.
+    if value.get("scrapers").is_some_and(Value::is_array) {
+        return Err(
+            "That URL is a Nuvio local-scraper repository, not a Stremio addon. Install it under Local scrapers below."
+                .into(),
+        );
+    }
     // Borrowed deserialize: the payload is returned to the caller, so cloning it
     // here would duplicate the whole manifest on every install.
     let manifest: Manifest = Manifest::deserialize(&value)
@@ -1042,8 +1054,19 @@ pub async fn similar(
     media_type: String,
     genre: String,
     exclude: String,
+    tmdb_id: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<MetaPreview>, String> {
+    // Title-based when TMDB knows the title; the genre catalog is the fallback.
+    if let Some(id) = tmdb_id {
+        let settings = load_settings(&state);
+        let key = settings.tmdb_api_key.trim().to_string();
+        let items =
+            tmdb::recommendations_for(&state.http, &key, &media_type, id, &exclude).await;
+        if !items.is_empty() {
+            return Ok(items);
+        }
+    }
     Ok(tmdb::similar(&state.http, &media_type, &genre, &exclude).await)
 }
 
@@ -1697,8 +1720,17 @@ pub async fn player_open(
     // The slot is not held across the spawn: every other player command would
     // block behind it.
     let previous = crate::player_slot(&state).take();
-    // The old core is told to quit before the next one takes the window; its
-    // teardown is asynchronous, so nothing here waits on it.
+    // Capture the warm core BEFORE the previous handle is killed and dropped:
+    // the slot is empty from here on, so looking it up afterwards always
+    // misses and spawns a second mpv onto the same surface, leaving the
+    // first core's last frame painted over the new picture. A stopped
+    // play's core stays parked in the slot for exactly this.
+    let warm = match &previous {
+        Some(player) => Some(player.core_handle()),
+        None => state.player.take_warm(),
+    };
+    // Stop the old play (not the core): its final save lands and mpv clears
+    // the file, ready for the warm core's next loadfile below.
     if let Some(mut previous) = previous {
         previous.kill();
     }
@@ -1710,7 +1742,39 @@ pub async fn player_open(
     if let Some(host) = host {
         crate::refit_webview(host);
     }
-    let player = match Player::spawn(app.clone(), &settings, &request, host) {
+    // Warm core: reuse the captured core when one is live, so a
+    // source/episode switch is a loadfile, not a cold respawn. A failed
+    // warm open retires that core (quitting mpv frees the surface) before
+    // a fresh one is created, so two instances never share the window.
+    let player = match warm {
+        Some(core) => match core.open(&request) {
+            Ok(player) => Ok(player),
+            Err(error) => {
+                core.retire();
+                match crate::player::Core::create(app.clone(), &settings, host) {
+                    Ok(fresh) => match fresh.open(&request) {
+                        Ok(player) => Ok(player),
+                        Err(_) => {
+                            fresh.retire();
+                            Err(error)
+                        }
+                    },
+                    Err(_) => Err(error),
+                }
+            }
+        },
+        None => match crate::player::Core::create(app.clone(), &settings, host) {
+            Ok(core) => match core.open(&request) {
+                Ok(player) => Ok(player),
+                Err(error) => {
+                    core.retire();
+                    Err(error)
+                }
+            },
+            Err(error) => Err(error),
+        },
+    };
+    let player = match player {
         Ok(player) => player,
         Err(error) => {
             // A stream started for this open has no player to feed.
@@ -1727,6 +1791,9 @@ pub async fn player_open(
     // Frames cached for the previous source are meaningless now.
     crate::frame::clear();
     let snapshot = player.snapshot();
+    // Park the core before the handle lands in the slot, so it survives a
+    // later stop (which drops the Player) for the next warm open.
+    state.player.park_warm(player.core_handle());
     *crate::player_slot(&state) = Some(player);
     Ok(snapshot)
 }
@@ -1810,7 +1877,13 @@ pub async fn player_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(
     let stopped = player.is_some();
     let generation = player.as_ref().map(Player::generation).unwrap_or(0);
     if let Some(mut player) = player {
+        let core = player.core_handle();
         player.kill();
+        // Keep the core warm for the next play: dropping the last handle
+        // here used to orphan the mpv instance in its threads, and the next
+        // open spawned a second core onto the same surface, leaving this
+        // play's last frame frozen over the new picture.
+        state.player.park_warm(core);
     }
     // Hand the window and the screen back now, so a playback started meanwhile
     // is not wiped by a late close.

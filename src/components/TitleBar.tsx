@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "../lib/bridge";
 import { useApp } from "../lib/store";
@@ -55,31 +55,24 @@ export function ResizeEdges() {
  * `player` drops fullscreen, which the player already owns.
  */
 export function WindowControls({ variant = "app" }: { variant?: "app" | "player" }) {
-  const { fullscreen, requestFullscreen } = useApp();
-  const [maximized, setMaximized] = useState(false);
+  const { fullscreen, requestFullscreen, setFullscreen } = useApp();
   const shellControls = variant === "app";
 
+  // The window opens fullscreen (config); adopt that state on mount so the
+  // button icon and the store agree with the actual window.
   useEffect(() => {
     if (!isTauri()) return;
-    const win = getCurrentWindow();
     let alive = true;
-    let seq = 0;
-    const sync = () => {
-      const mine = ++seq;
-      run(
-        win.isMaximized().then((value) => {
-          // Resize storms fire many of these; only the latest reply counts.
-          if (alive && mine === seq) setMaximized(value);
-        }),
-      );
-    };
-    sync();
-    const unlisten = win.onResized(sync);
+    void getCurrentWindow()
+      .isFullscreen()
+      .then((on) => {
+        if (alive) setFullscreen(on);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
-      run(unlisten.then((off) => off()));
     };
-  }, []);
+  }, [setFullscreen]);
 
   const toggleFullscreen = useCallback(async () => {
     // The shared controller drops a repeat and reports a refusal, so a failed
@@ -124,17 +117,6 @@ export function WindowControls({ variant = "app" }: { variant?: "app" | "player"
       >
         <svg viewBox="0 0 10 10" aria-hidden="true">
           <path d="M1 5h8" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        className="win-btn win-btn-frame"
-        aria-label={maximized ? "Restore" : "Maximise"}
-        title={maximized ? "Restore" : "Maximise"}
-        onClick={() => run(win.toggleMaximize())}
-      >
-        <svg viewBox="0 0 10 10" aria-hidden="true">
-          {maximized ? <path d="M3 1.5h5.5V7M1.5 3H7v5.5H1.5z" /> : <path d="M1.5 1.5h7v7h-7z" />}
         </svg>
       </button>
       <button

@@ -79,6 +79,16 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-libmpv.ps1
 
+      # The CloudStream JVM runtime is fetched and built the same way.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch CloudStream runtime
+        shell: pwsh
+        run: ./scripts/fetch-cs3-runtime.ps1
+
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml

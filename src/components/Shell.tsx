@@ -1,22 +1,63 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useApp, usePlayer, type Route } from "../lib/store";
 import { WindowControls } from "./TitleBar";
 import { Icon, IconButton, type IconName } from "./ui";
 
-const DOCK: { route: Route; label: string; icon: IconName }[] = [
+const RAIL: { route: Route; label: string; icon: IconName }[] = [
   { route: { name: "home" }, label: "Home", icon: "home" },
-  { route: { name: "search" }, label: "Search", icon: "search" },
   { route: { name: "library" }, label: "Library", icon: "library" },
-  { route: { name: "cloud" }, label: "Cloud", icon: "cloud" },
-  { route: { name: "settings" }, label: "Settings", icon: "settings" },
+  { route: { name: "watched" }, label: "Watched", icon: "calendar" },
+  { route: { name: "addons" }, label: "Addons", icon: "puzzle" },
 ];
 
 // A title page keeps Home lit, and watched history lives inside Library.
 function isActive(route: Route, target: Route) {
   if (target.name === "home")
     return route.name === "home" || route.name === "details" || route.name === "person";
-  if (target.name === "library") return route.name === "library" || route.name === "watched";
+  if (target.name === "library") return route.name === "library";
+  if (target.name === "addons") return route.name === "addons";
   return route.name === target.name;
+}
+
+/** Icon-only left rail: navigation centered, settings pinned to the bottom. */
+export function Rail() {
+  const { navigate, route } = useApp();
+  return (
+    <nav className="rail" aria-label="Primary">
+      <span className="rail-spacer" aria-hidden="true" />
+      {RAIL.map((item) => {
+        const active = isActive(route, item.route);
+        return (
+          <button
+            key={item.label}
+            type="button"
+            className={`rail-btn${active ? " is-active" : ""}`}
+            onClick={() => navigate(item.route)}
+            aria-current={active ? "page" : undefined}
+            aria-label={item.label}
+          >
+            <Icon name={item.icon} size={35} />
+            <span className="rail-btn-label" aria-hidden="true">
+              {item.label}
+            </span>
+          </button>
+        );
+      })}
+      <span className="rail-spacer" aria-hidden="true" />
+      <button
+        type="button"
+        className={`rail-btn${route.name === "settings" ? " is-active" : ""}`}
+        onClick={() => navigate({ name: "settings" })}
+        aria-current={route.name === "settings" ? "page" : undefined}
+        aria-label="Settings"
+      >
+        <Icon name="settings" size={35} />
+        <span className="rail-btn-label" aria-hidden="true">
+          Settings
+        </span>
+      </button>
+    </nav>
+  );
 }
 
 // Isolated so player ticks do not re-render the whole header.
@@ -34,30 +75,19 @@ function NowPlaying() {
 
 export function TopBar() {
   const { navigate, back, route, addons, confirmRequest } = useApp();
-  const dockRef = useRef<HTMLElement | null>(null);
-  const [pill, setPill] = useState<{ left: number; width: number } | null>(null);
-  const activeIndex = DOCK.findIndex((item) => isActive(route, item.route));
+  const [text, setText] = useState("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const liveTimer = useRef<number | undefined>(undefined);
 
-  useLayoutEffect(() => {
-    const measure = () => {
-      const nav = dockRef.current;
-      if (!nav) return;
-      if (activeIndex < 0) {
-        setPill(null);
-        return;
-      }
-      const items = nav.querySelectorAll<HTMLButtonElement>(".dock-item");
-      const btn = items[activeIndex];
-      if (!btn) return;
-      const navRect = nav.getBoundingClientRect();
-      const btnRect = btn.getBoundingClientRect();
-      setPill({ left: btnRect.left - navRect.left, width: btnRect.width });
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    void document.fonts?.ready.then(measure).catch(() => {});
-    return () => window.removeEventListener("resize", measure);
-  }, [route, activeIndex]);
+  // The search page's own box drives the route on submit; while the top box
+  // holds focus it is the source of truth, so syncing would trim mid-word.
+  useEffect(() => {
+    if (route.name === "search" && document.activeElement !== searchRef.current) {
+      setText(route.query ?? "");
+    }
+  }, [route]);
+
+  useEffect(() => () => window.clearTimeout(liveTimer.current), []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -73,15 +103,14 @@ export function TopBar() {
         (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) ||
         (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey))
       ) {
-        // Navigating again from search would stack an entry and drop the query.
-        if (route.name === "search") return;
         event.preventDefault();
-        navigate({ name: "search" });
+        searchRef.current?.focus();
+        searchRef.current?.select();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate, route.name, confirmRequest]);
+  }, [confirmRequest]);
 
   return (
     <header
@@ -100,38 +129,44 @@ export function TopBar() {
       </a>
       <div className="topbar-left" data-tauri-drag-region>
         {route.name !== "home" ? <IconButton icon="back" label="Back" onClick={back} /> : null}
-        <button
-          type="button"
-          className="wordmark"
-          onClick={() => navigate({ name: "home" })}
-          aria-label="Duvy home"
-        >
-          Duvy
-        </button>
       </div>
 
-      <nav ref={dockRef} className="dock" aria-label="Primary">
-        <span
-          className={`dock-pill${pill ? "" : " is-hidden"}`}
-          aria-hidden="true"
-          style={pill ? { left: pill.left, width: pill.width } : { left: 0, width: 0 }}
+      <form
+        className="topbar-search"
+        role="search"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const query = text.trim();
+          navigate({ name: "search", query: query || undefined });
+        }}
+      >
+        <input
+          ref={searchRef}
+          value={text}
+          // Clicking alone opens nothing. Typing (or pasting a link) opens
+          // the search page; continued typing updates it live, debounced.
+          onChange={(event) => {
+            const next = event.target.value;
+            setText(next);
+            window.clearTimeout(liveTimer.current);
+            const query = next.trim();
+            if (query.includes("://")) {
+              navigate({ name: "search", query });
+              return;
+            }
+            if (route.name !== "search" && query) navigate({ name: "search" });
+            if (route.name === "search" || query) {
+              liveTimer.current = window.setTimeout(() => {
+                navigate({ name: "search", query: query || undefined });
+              }, 250);
+            }
+          }}
+          placeholder="Search or paste link"
+          aria-label="Search or paste link"
+          spellCheck={false}
         />
-        {DOCK.map((item) => {
-          const active = isActive(route, item.route);
-          return (
-            <button
-              key={item.label}
-              type="button"
-              className={`dock-item${active ? " is-active" : ""}`}
-              onClick={() => navigate(item.route)}
-              aria-current={active ? "page" : undefined}
-              title={item.label}
-            >
-              <span className="dock-label">{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+        <Icon name="search" size={18} />
+      </form>
 
       <div className="topbar-right" data-tauri-drag-region>
         {addons.length === 0 ? (
@@ -144,7 +179,6 @@ export function TopBar() {
           </button>
         ) : null}
         <NowPlaying />
-
         <WindowControls />
       </div>
     </header>

@@ -5,6 +5,8 @@
 
 use crate::addons::Stream;
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +28,9 @@ pub struct StreamOption {
     pub cached: bool,
     pub playable: bool,
     pub score: i64,
+    /// Playback headers a local scraper attached (Referer, User-Agent, ...).
+    /// Addon rows carry none.
+    pub headers: Option<BTreeMap<String, String>>,
 }
 
 const LANG_TOKENS: &[(&str, &str)] = &[
@@ -278,19 +283,81 @@ fn magnet_hash(url: &str) -> Option<String> {
     (!hash.is_empty()).then_some(hash)
 }
 
+/// Headers mpv must never be handed: they steer the request itself.
+const FORBIDDEN_HEADERS: &[&str] = &["host", "content-length", "connection", "transfer-encoding"];
+
+fn header_pair_ok(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.chars().any(|c| c.is_control() || c == ':' || c == ' ')
+        && !FORBIDDEN_HEADERS.contains(&key.to_ascii_lowercase().as_str())
+}
+
+fn sanitize_pairs<'a>(pairs: impl Iterator<Item = (&'a str, String)>) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in pairs {
+        if out.len() >= 20 {
+            break;
+        }
+        if !header_pair_ok(key) || value.len() > 2048 || value.contains(['\r', '\n']) {
+            continue;
+        }
+        out.insert(key.to_string(), value);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Scraper playback headers from untrusted JSON: string values only.
+pub fn sanitize_headers(value: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let object = value?.as_object()?;
+    sanitize_pairs(object.iter().filter_map(|(key, entry)| {
+        entry.as_str().map(|text| (key.as_str(), text.to_string()))
+    }))
+}
+
+/// The same caps applied to a header map the UI sends back for playback.
+pub fn sanitize_header_map(
+    value: Option<&BTreeMap<String, String>>,
+) -> Option<BTreeMap<String, String>> {
+    sanitize_pairs(value?.iter().map(|(key, entry)| (key.as_str(), entry.clone())))
+}
+
+/// mpv's `http-header-fields` value: comma-joined `Key: Value` pairs. A value
+/// holding a comma cannot be told apart from the separator, so it is dropped.
+pub fn http_header_fields(headers: &BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .filter(|(_, value)| !value.contains(','))
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 pub fn normalize(addon: &str, stream: Stream) -> StreamOption {
+    normalize_inner(addon, stream, "", None, None)
+}
+
+fn normalize_inner(
+    addon: &str,
+    stream: Stream,
+    extra_text: &str,
+    size_bytes_override: Option<u64>,
+    size_text_override: Option<String>,
+) -> StreamOption {
     let combined = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         stream.name.as_deref().unwrap_or_default(),
         stream.title.as_deref().unwrap_or_default(),
-        stream.description.as_deref().unwrap_or_default()
+        stream.description.as_deref().unwrap_or_default(),
+        extra_text
     );
 
     let (quality, mut score) = detect_quality(&combined);
-    let size_bytes = video_size(&stream);
+    let size_bytes = size_bytes_override.or_else(|| video_size(&stream));
     let size = size_bytes
         .map(format_bytes)
-        .or_else(|| find_size(&combined));
+        .or_else(|| find_size(&combined))
+        .or(size_text_override);
     let seeders = find_seeders(&combined);
     let languages = detect_languages(&combined);
     let badges = detect_badges(&combined);
@@ -353,7 +420,65 @@ pub fn normalize(addon: &str, stream: Stream) -> StreamOption {
         cached,
         playable,
         score,
+        headers: sanitize_headers(stream.headers.as_ref()),
     }
+}
+
+fn raw_text(raw: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| raw.get(*key))
+        .and_then(|value| match value {
+            Value::String(text) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+}
+
+/// One Nuvio scraper result (`{name, title, url, quality, size, headers}`),
+/// mapped onto the same row an addon stream becomes. `None` when the record
+/// carries nothing playable.
+pub fn normalize_scraper(label: &str, raw: &Value) -> Option<StreamOption> {
+    let mut url = raw_text(raw, &["url"])?;
+    // Some providers glue their site URL in front of a magnet link; the magnet
+    // itself is the playable part.
+    if let Some(at) = url.find("magnet:")
+        && at > 0
+    {
+        url = url[at..].to_string();
+    }
+    if url.len() > 8192 {
+        return None;
+    }
+    let quality = raw_text(raw, &["quality"]).unwrap_or_default();
+    let (size_bytes, size_text) = match raw.get("size") {
+        Some(Value::Number(number)) => (
+            number.as_u64().filter(|value| *value > 0),
+            None,
+        ),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            let keep = !text.is_empty()
+                && !text.eq_ignore_ascii_case("unknown")
+                && text.len() <= 24;
+            (None, keep.then(|| text.to_string()))
+        }
+        _ => (None, None),
+    };
+    let stream = Stream {
+        name: raw_text(raw, &["name", "provider"]),
+        title: raw_text(raw, &["title"]),
+        description: raw_text(raw, &["description"]),
+        url: Some(url),
+        info_hash: raw_text(raw, &["infoHash", "info_hash"]),
+        file_idx: raw.get("fileIdx").and_then(Value::as_i64),
+        external_url: raw_text(raw, &["externalUrl", "external_url"]),
+        headers: raw.get("headers").cloned(),
+        ..Default::default()
+    };
+    Some(normalize_inner(label, stream, &quality, size_bytes, size_text))
 }
 
 #[cfg(test)]
@@ -456,6 +581,42 @@ mod tests {
             option.title.as_deref(),
             Some("Movie 1080p\n\u{1F464} 12 \u{1F4BE} 1.2 GB")
         );
+    }
+
+    #[test]
+    fn scraper_rows_keep_headers_and_quality() {
+        let raw = serde_json::json!({
+            "name": "HDHub4u HubCloud",
+            "title": "Fight Club (1999)",
+            "url": "https://cdn.example/fight.mkv",
+            "quality": "1080p",
+            "size": "1.4 GB",
+            "headers": { "Referer": "https://hdhub4u.example/", "User-Agent": "UA/1.0", "Host": "evil.example" },
+            "provider": "hdhub4u"
+        });
+        let option = normalize_scraper("HDHub4u", &raw).expect("row");
+        assert_eq!(option.addon, "HDHub4u");
+        assert_eq!(option.quality, "1080p");
+        assert_eq!(option.size.as_deref(), Some("1.4 GB"));
+        assert!(option.playable);
+        let headers = option.headers.expect("headers");
+        assert_eq!(headers.get("Referer").map(String::as_str), Some("https://hdhub4u.example/"));
+        // Host steering never reaches playback.
+        assert!(!headers.contains_key("Host"));
+        assert_eq!(http_header_fields(&headers), "Referer: https://hdhub4u.example/,User-Agent: UA/1.0");
+
+        let numeric = normalize_scraper(
+            "X",
+            &serde_json::json!({ "url": "https://x/y.mp4", "quality": "4K", "size": 2_147_483_648u64 }),
+        )
+        .expect("row");
+        assert_eq!(numeric.size_bytes, Some(2_147_483_648));
+        assert_eq!(numeric.quality, "4K");
+
+        assert!(normalize_scraper("X", &serde_json::json!({ "name": "no url" })).is_none());
+        assert!(normalize_scraper("X", &serde_json::json!({ "url": "file:///etc/passwd" })).is_some());
+        let local = normalize_scraper("X", &serde_json::json!({ "url": "file:///etc/passwd" })).unwrap();
+        assert!(!local.playable);
     }
 
     // Titles from addons are arbitrary Unicode; parsing one must never slice a

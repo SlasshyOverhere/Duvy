@@ -904,7 +904,10 @@ const SubtitlesPanel = memo(function SubtitlesPanel({
                   >
                     <span className="pv-rail-row-text">
                       <span className="pv-source-tag">{variant.source}</span>
-                      <span className="pv-rail-row-title">{variant.label}</span>
+                      <span className="pv-rail-row-title">
+                        {variant.label}
+                        {variant.forced ? " · Forced" : ""}
+                      </span>
                     </span>
                     {on ? <Icon name="check" size={20} /> : null}
                   </button>
@@ -1143,6 +1146,13 @@ export function PlayerView() {
   const actAt = useRef(Date.now());
   // The pointer sits on the timeline, so the preview is worth keeping.
   const overTrack = useRef(false);
+  // A single click waits 220ms: a second click inside the window is the
+  // universal fullscreen gesture, not a pause flicker (Stremio/Nuvio pattern).
+  const clickTimer = useRef<number | null>(null);
+  // Pointer-hold boost: holding the picture down past 400ms runs at 2x until
+  // release. The base speed is kept here, not in speedRef.
+  const holdTimer = useRef<number | null>(null);
+  const holdBoosted = useRef(false);
   // When the seek bar was last moved, so a lost echo cannot hold the thumb.
   const scrubAt = useRef(0);
   const scrubTimer = useRef<number | null>(null);
@@ -1856,8 +1866,8 @@ export function PlayerView() {
   );
 
   const loadSources = useCallback(
-    async (force = false) => {
-      if (!session || cloudSession || (sources && !force)) return;
+    async (force = false): Promise<StreamOption[] | null> => {
+      if (!session || cloudSession || (sources && !force)) return sources ?? null;
       const seq = ++sourceSeq.current;
       setSourceBusy(true);
       try {
@@ -1868,11 +1878,16 @@ export function PlayerView() {
           episode: session.episode,
           imdbId: details?.imdbId,
         });
-        if (seq === sourceSeq.current) setSources(result);
+        if (seq === sourceSeq.current) {
+          setSources(result);
+          return result;
+        }
+        return null;
       } catch (e) {
         if (seq === sourceSeq.current) {
           notify(e instanceof Error ? e.message : String(e), "error");
         }
+        return null;
       } finally {
         if (seq === sourceSeq.current) setSourceBusy(false);
       }
@@ -2115,12 +2130,13 @@ export function PlayerView() {
     retrying.current = true;
     void resumeDropped().then((ok) => {
       retrying.current = false;
-      if (!ok) {
-        retryGen.current = local?.generation ?? -1;
-        setRetryError("The stream ended early and could not be resumed. Choose another source.");
-      }
+      if (ok) return;
+      // The same source is really dead. Surface that and let the viewer
+      // choose another source themselves: never switch sources on its own.
+      retryGen.current = local?.generation ?? -1;
+      setRetryError("The stream ended early and could not be resumed. Choose another source.");
     });
-  }, [cloudSession, dead, dropped, resumeDropped]);
+  }, [cloudSession, dead, dropped, playingSource, resumeDropped]);
 
   // A retry failure stays until a newer player reports a healthy picture.
   useEffect(() => {
@@ -2153,11 +2169,12 @@ export function PlayerView() {
     setChrome(true);
   }, [locked]);
 
-  // Keep the close controls on screen while a source is opening or has failed.
-  // Paused is not in here: a paused frame is still a frame, and the chrome has
-  // to be able to leave the picture alone until the pointer asks for it again.
+  // Keep the close controls on screen while a source is opening or has failed,
+  // and while paused: a paused frame with vanished controls reads as frozen.
   // The guide is part of the opening moment, so the chrome stays up with it.
-  const holdChrome = Boolean(loading || failed || local?.ended || surface || guideOn);
+  const holdChrome = Boolean(
+    loading || failed || local?.ended || surface || guideOn || paused,
+  );
 
   // The HUD only needs a countdown while it is on screen, and the poll only
   // runs then: a hidden HUD asking every 100ms is a wakeup for nothing.
@@ -2165,7 +2182,7 @@ export function PlayerView() {
     if (holdChrome || locked || !chrome) return;
     actAt.current = Date.now();
     const tick = window.setInterval(() => {
-      if (Date.now() - actAt.current < 500) return;
+      if (Date.now() - actAt.current < 3000) return;
       if (dragging.current || overTrack.current) return;
       // :focus-visible is the keyboard signal; a mouse-clicked slider does not
       // match it, or it would hold the controls forever.
@@ -3037,6 +3054,30 @@ export function PlayerView() {
         actAt.current = Date.now();
         setChrome(true);
       }}
+      onPointerDown={(event) => {
+        // Holding the picture down past 400ms boosts to 2x until release.
+        if (locked || surface || paused) return;
+        const target = event.target as Element;
+        if (target.closest("button, input, [role='slider'], a, .pv-upnext")) return;
+        if (holdTimer.current !== null) return;
+        holdTimer.current = window.setTimeout(() => {
+          holdTimer.current = null;
+          if (holdBoosted.current) return;
+          holdBoosted.current = true;
+          send("speed", 2);
+          showHud("Speed", "2×");
+        }, 400);
+      }}
+      onPointerUp={() => {
+        if (holdTimer.current !== null) {
+          window.clearTimeout(holdTimer.current);
+          holdTimer.current = null;
+        }
+        if (holdBoosted.current) {
+          holdBoosted.current = false;
+          send("speed", speedRef.current);
+        }
+      }}
       onClick={(event) => {
         if (locked) return;
         const target = event.target as Element;
@@ -3045,13 +3086,29 @@ export function PlayerView() {
         // The card is a surface of its own, not a hole onto the picture.
         if (target.closest(".pv-upnext")) return;
         if (surface) return;
+        if (holdBoosted.current) return;
         // The click wakes the chrome directly: bump()'s throttle could swallow
         // it and leave a paused frame with nothing to resume from.
         actAt.current = Date.now();
         setChrome(true);
-        // While playing, a bare click only brings the controls back.
-        if (!paused && !chrome) return;
-        togglePause();
+        // Defer the toggle 220ms so a double-click reads as fullscreen, not
+        // pause->resume flicker. Single click always pauses/plays, whatever
+        // the chrome state (Stremio/Nuvio pattern).
+        if (clickTimer.current !== null) window.clearTimeout(clickTimer.current);
+        clickTimer.current = window.setTimeout(() => {
+          clickTimer.current = null;
+          togglePause();
+        }, 220);
+      }}
+      onDoubleClick={(event) => {
+        if (locked) return;
+        const target = event.target as Element;
+        if (target.closest("button, input, [role='slider'], a, .pv-upnext")) return;
+        if (clickTimer.current !== null) {
+          window.clearTimeout(clickTimer.current);
+          clickTimer.current = null;
+        }
+        void toggleFullscreen();
       }}
     >
       <div className="pv-shade" aria-hidden="true" />

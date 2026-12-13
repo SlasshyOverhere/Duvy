@@ -203,13 +203,14 @@ run("sentinel: failed open closes the screen", () => {
 });
 
 run("sentinel: closed player frees the player slot", () => {
-  const teardown = rustFn(player, "close");
-  if (!teardown) return ["player.rs: close() not found"];
-  if (!teardown.includes("ptr_eq")) {
-    return ["close keeps a dead player in the state slot"];
+  // The slot lives in commands.rs now: player_stop takes it and tells the UI.
+  const stop = rustFn(commands, "player_stop");
+  if (!stop) return ["commands.rs: player_stop() not found"];
+  if (!stop.includes("guard.take()")) {
+    return ["player_stop keeps a dead player in the state slot"];
   }
-  if (!teardown.includes("player:closed")) {
-    return ["close never emits player:closed, so the UI stays on a dead player"];
+  if (!stop.includes("player:closed")) {
+    return ["player_stop never emits player:closed, so the UI stays on a dead player"];
   }
   return [];
 });
@@ -217,18 +218,14 @@ run("sentinel: closed player frees the player slot", () => {
 run("sentinel: end of stream keeps the player open", () => {
   const end = rustFn(player, "end_stream");
   if (!end) return ["player.rs: end_stream() not found"];
-  const closeAt = end.indexOf("close(app");
-  if (closeAt < 0) return ["end_stream never frees the slot"];
   // Reaching the end is not a reason to close: the epilogue and the viewer's
-  // choice have to happen on screen. Any eof guard that returns before the
-  // close satisfies this, whatever shape it takes.
-  const guardAt = end.lastIndexOf('"eof"', closeAt);
-  if (guardAt < 0) {
-    return ["end_stream closes the player on end of file, killing the Up next card"];
+  // choice have to happen on screen. With the persistent core, end_stream
+  // marks the snapshot ended and must never quit the shared core.
+  if (!/snap\.ended\s*=/.test(end)) {
+    return ["end_stream never marks the snapshot ended, so the UI cannot show the epilogue"];
   }
-  const returns = end.indexOf("return", guardAt);
-  if (returns < 0 || returns > closeAt) {
-    return ["the eof guard does not return before closing the player"];
+  if (end.includes('"quit"')) {
+    return ["end_stream quits the shared core on end of file, killing the next play"];
   }
   return [];
 });
@@ -409,9 +406,14 @@ run("sentinel: continue watching compares exact episode keys", () => {
 run("sentinel: leaving at the credits counts the episode as watched", () => {
   const out: string[] = [];
   // The ticker's own final save used to land after kill's, putting the sub-92%
-  // playhead back and dropping the mark the advance had just written.
-  if (!/final_saved\.swap\(true/.test(rustFn(player, "spawn_ticker"))) {
-    out.push("player.rs saves again after the final save, undoing a watched mark");
+  // playhead back and dropping the mark the advance had just written. Now the
+  // final save lives in save_final behind the swap guard, and the ticker
+  // (periodic saves only) must never claim it.
+  if (!/final_saved\.swap\(true/.test(rustFn(player, "save_final"))) {
+    out.push("player.rs final save lost its once-only swap guard");
+  }
+  if (/final_saved\.swap\(true/.test(rustFn(player, "spawn_ticker"))) {
+    out.push("player.rs ticker final-saves again after kill, undoing a watched mark");
   }
   if (
     !/episodeCode\(video\) === episodeCode\(nextEpisode\)/.test(playerView) ||

@@ -4,7 +4,7 @@
    --------------------------------------------------------------------------- */
 
 .cloud {
-  padding: calc(var(--nav-h) + 16px) var(--pad) 56px;
+  padding: calc(var(--nav-h) + 16px) var(--pad) 56px calc(var(--pad) + 96px);
 }
 
 .cloud-frame {

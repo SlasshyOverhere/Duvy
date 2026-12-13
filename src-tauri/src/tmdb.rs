@@ -128,6 +128,13 @@ fn preview_from_item(item: &Value) -> Option<MetaPreview> {
             .and_then(|v| v.as_array())
             .map(|_| vec![]),
         runtime: None,
+        certification: None,
+        status: None,
+        original_language: item
+            .get("original_language")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -216,6 +223,21 @@ fn preview_from_cinemeta(item: &Value) -> Option<MetaPreview> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        certification: item
+            .get("certification")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        status: item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        original_language: item
+            .get("originalLanguage")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -272,7 +294,10 @@ async fn enrich(client: &reqwest::Client, key: &str, items: Vec<MetaPreview>) ->
                 &key,
                 &format!("/{kind}/{tmdb_id}"),
                 &[
-                    ("append_to_response", "images,external_ids"),
+                    (
+                        "append_to_response",
+                        "images,external_ids,release_dates,content_ratings",
+                    ),
                     ("language", "en-US"),
                 ],
             )
@@ -318,6 +343,17 @@ fn with_detail(mut item: MetaPreview, detail: &Value) -> MetaPreview {
     if let Some(genres) = genres_of(detail) {
         item.genres = Some(genres);
     }
+    item.original_language = detail
+        .get("original_language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    item.status = detail
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    item.certification = certification(detail);
     item
 }
 
@@ -519,6 +555,37 @@ async fn get(
         }
     }
     fetch(client, url.as_str()).await
+}
+
+/// Title-based recommendations from TMDB itself, enriched like list rows so
+/// the ids are streamable IMDb ids. Empty when TMDB is off or the call fails.
+pub async fn recommendations_for(
+    client: &reqwest::Client,
+    key: &str,
+    media_type: &str,
+    tmdb_id: i64,
+    exclude: &str,
+) -> Vec<MetaPreview> {
+    if !available(key) || tmdb_id <= 0 {
+        return Vec::new();
+    }
+    let kind = tmdb_kind(media_type);
+    let Ok(value) = get(
+        client,
+        key,
+        &format!("/{kind}/{tmdb_id}/recommendations"),
+        &[("language", "en-US")],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    enrich(client, key, items_of(&value))
+        .await
+        .into_iter()
+        .filter(|item| item.id != exclude)
+        .take(18)
+        .collect()
 }
 
 /// More like this: Cinemeta's genre catalog, minus the title being viewed.

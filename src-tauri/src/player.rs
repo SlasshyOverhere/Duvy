@@ -142,24 +142,41 @@ pub struct PlayRequest {
     pub start_at: Option<f64>,
     #[serde(default)]
     pub session: Option<PlaybackSession>,
+    /// Per-source playback headers from a local scraper (Referer, cookie...).
+    #[serde(default)]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
-pub struct Player {
-    /// Shared with every command and with the event thread; the core lives
-    /// while a handle does.
-    mpv: Arc<Mpv>,
+/// Everything one open needs that the long-lived loops must see fresh:
+/// the snapshot, the session it saves under, the reopen budget, the URL and
+/// the viewer's track choices. Replaced wholesale on every open.
+struct PlayState {
+    generation: u64,
+    url: String,
     snapshot: Arc<Mutex<Snapshot>>,
-    stop: Arc<AtomicBool>,
-    app: AppHandle,
     session: Arc<Mutex<Option<PlaybackSession>>>,
+    recovery: Arc<Mutex<Recovery>>,
+    chosen: Arc<Mutex<ChosenTracks>>,
+    final_saved: Arc<AtomicBool>,
+}
+
+/// The mpv core plus its event and ticker loops, created once and reused
+/// across plays: source/episode switches become `loadfile` on a warm core
+/// instead of a cold spawn with a fresh shader compile every time.
+pub struct Core {
+    mpv: Arc<Mpv>,
+    state: Arc<Mutex<Option<Arc<PlayState>>>>,
+    app: AppHandle,
+}
+
+/// One open's handle into the core. Cheap: clones share the same core and
+/// the same current play state until the next open replaces it.
+pub struct Player {
+    core: Arc<Core>,
+    play: Arc<PlayState>,
     /// The final save must run once, whichever of kill and drop comes first.
     final_saved: Arc<AtomicBool>,
-    /// Exactly what mpv was handed, so frame previews decode the same stream.
-    source: String,
-    /// The viewer's track choices, reapplied when a dropped stream reopens.
-    chosen: Arc<Mutex<ChosenTracks>>,
-    /// Stamped on every snapshot and event, so the UI can drop a dead player's.
-    generation: u64,
+    app: AppHandle,
 }
 
 /// One id per player, so stale events can never be mistaken for the new one.
@@ -310,12 +327,12 @@ fn remove_sub_tracks(mpv: &Mpv, ids: &[i64]) {
     }
 }
 
-/// The embedded subtitle in one of the preferred languages, so it can be turned
-/// on at load instead of leaving the viewer to hunt for the track.
+/// The embedded subtitle to turn on at load: the first preferred language
+/// that has a real (non-forced, non-external) track, SDH last among equals.
+// "eng", "en-GB" and "en" all mean the same track, but truncation to two
+// letters would conflate "est" (Estonian) with "es" (Spanish). Compare
+// full primary subtags and their canonical names instead.
 fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
-    // "eng", "en-GB" and "en" all mean the same track, but truncation to two
-    // letters would conflate "est" (Estonian) with "es" (Spanish). Compare
-    // full primary subtags and their canonical names instead.
     let primary = |code: &str| -> String {
         code.split(['-', '_'])
             .next()
@@ -328,22 +345,54 @@ fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
         .map(primary)
         .filter(|code| !code.is_empty())
         .collect();
-    let names: Vec<String> = wanted
-        .iter()
-        .filter_map(|code| language_name(code))
-        .map(str::to_lowercase)
-        .collect();
+    let matches_lang = |track: &Track, code: &str| -> bool {
+        let lang = track.lang.as_deref().map(primary).unwrap_or_default();
+        if lang == code {
+            return true;
+        }
+        let name = language_name(code).map(str::to_lowercase);
+        track.label.to_lowercase().contains(name.as_deref().unwrap_or("\0"))
+            || language_name(&lang).map(str::to_lowercase) == name
+    };
+    let is_sdh = |track: &Track| {
+        let label = track.label.to_lowercase();
+        label.contains("sdh") || label.contains("cc") || label.contains("closed caption")
+    };
+    for code in &wanted {
+        let mut plain = None;
+        let mut sdh = None;
+        for track in subs {
+            if track.external || track.forced || !matches_lang(track, code) {
+                continue;
+            }
+            if is_sdh(track) {
+                sdh.get_or_insert(track.id);
+            } else {
+                plain.get_or_insert(track.id);
+            }
+        }
+        if let Some(id) = plain.or(sdh) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A forced track in the audio's own language, for when the viewer wants
+/// subtitles in a different language than the audio: signs-only beats none.
+fn forced_sub_for_audio(subs: &[Track], audio_lang: Option<&str>) -> Option<i64> {
+    let audio = audio_lang?.split(['-', '_']).next()?.trim().to_lowercase();
+    if audio.is_empty() {
+        return None;
+    }
     subs.iter()
         .find(|track| {
-            if track.external || track.forced {
-                return false;
-            }
-            let lang = track.lang.as_deref().map(primary).unwrap_or_default();
-            let lang_name = language_name(&lang).map(str::to_lowercase);
-            let label = track.label.to_lowercase();
-            wanted.contains(&lang)
-                || lang_name.is_some_and(|name| names.contains(&name))
-                || names.iter().any(|name| label.contains(name))
+            track.forced
+                && !track.external
+                && track
+                    .lang
+                    .as_deref()
+                    .is_some_and(|lang| lang.split(['-', '_']).next().unwrap_or("").eq_ignore_ascii_case(&audio))
         })
         .map(|track| track.id)
 }
@@ -696,6 +745,27 @@ fn language_arg(configured: &str) -> &str {
     }
 }
 
+/// Primary + secondary subtitle languages as one ordered `slang` value. An
+/// empty primary means subtitles start off: the list then holds a code that
+/// matches nothing, so mpv's own auto-selection cannot resurrect them.
+fn subtitle_lang_arg(settings: &Settings) -> String {
+    let primary = settings.subtitle_language.trim();
+    let secondary = settings.subtitle_language_2.trim();
+    if primary.is_empty() && secondary.is_empty() {
+        return "xx".into();
+    }
+    let mut parts = Vec::new();
+    if primary.is_empty() {
+        parts.push("xx".to_string());
+    } else {
+        parts.push(language_arg(primary).to_string());
+    }
+    if !secondary.is_empty() {
+        parts.push(secondary.to_string());
+    }
+    parts.join(",")
+}
+
 /// The forward cache as (megabytes, seconds). A time setting wins: `--cache-secs`
 /// is the real limit, and the byte cap is a generous 8 MB/s ceiling so 4K fits.
 fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
@@ -726,14 +796,15 @@ fn cap_mb(megabytes: u64) -> u64 {
     megabytes.clamp(1, 65_536)
 }
 
-impl Player {
-    pub fn spawn(
+impl Core {
+    /// Create the core once: mpv init, property observers, event and ticker
+    /// loops. The loops read the current play state fresh, so every later
+    /// open is just a `loadfile` on the warm core.
+    pub fn create(
         app: AppHandle,
         settings: &Settings,
-        request: &PlayRequest,
         host: Option<isize>,
-    ) -> Result<Self, String> {
-        validate_media_url(&request.url)?;
+    ) -> Result<Arc<Self>, String> {
 
         let (forward_mb, forward_secs) =
             forward_cache(settings.buffer_forward_value, &settings.buffer_forward_unit);
@@ -741,7 +812,7 @@ impl Player {
             settings.buffer_backward_value,
             &settings.buffer_backward_unit,
         );
-        let start = request.start_at.unwrap_or(0.0);
+        let start = 0.0;
 
         // Keep a log next to the database: when a stream refuses to play on a
         // user's machine this is the only window into mpv's decision making.
@@ -749,12 +820,22 @@ impl Player {
             let _ = std::fs::create_dir_all(&dir);
             dir.join("mpv.log").to_string_lossy().to_string()
         });
+        // Compiled gpu-next shaders persist between plays: without this every
+        // open pays libplacebo's compile cost again (Nuvio/Stremio both cache).
+        let shader_dir = app.path().app_data_dir().ok().map(|dir| {
+            let shaders = dir.join("mpv-shaders");
+            let _ = std::fs::create_dir_all(&shaders);
+            shaders.to_string_lossy().to_string()
+        });
 
         let mpv = Mpv::with_initializer(|init| {
             // Only `wid` and `vo` can fail the open. Everything else is
             // cosmetic, and one unknown option must not cost a playback.
             if let Some(log) = log_file.as_deref() {
                 let _ = init.set_option("log-file", log);
+            }
+            if let Some(shaders) = shader_dir.as_deref() {
+                let _ = init.set_option("gpu-shader-cache-dir", shaders);
             }
             let _ = init.set_option("config", "no");
             let _ = init.set_option("keep-open", "no");
@@ -779,7 +860,7 @@ impl Player {
             }
             // A socket that stops sending must not wait forever: ffmpeg only
             // notices a stall when nothing arrives for this long.
-            let _ = init.set_option("network-timeout", "15");
+            let _ = init.set_option("network-timeout", "10");
             // mpv's curl client does not retry HTTP errors yet, and a debrid CDN
             // answers 5xx while a new connection comes up.
             let _ = init.set_option("curl-enabled", "no");
@@ -791,10 +872,14 @@ impl Player {
                 "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_on_network_error=1,reconnect_on_http_error=#@408,429,500,502,503,504,reconnect_delay_max=15",
             );
             // Refill the cache before resuming, so an underrun does not become
-            // a play-pause loop at the edge of the buffer.
-            let _ = init.set_option("cache-pause-wait", "5");
+            // a play-pause loop at the edge of the buffer. 2s, not 5: at high
+            // bitrates 5s of media is tens of megabytes of dead air per seek.
+            let _ = init.set_option("cache-pause-wait", "2");
+            // Backward seeks replay from the demuxer cache instead of a fresh
+            // ranged fetch when the range is still resident.
+            let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("alang", language_arg(&settings.audio_language));
-            let _ = init.set_option("slang", language_arg(&settings.subtitle_language));
+            let _ = init.set_option("slang", subtitle_lang_arg(settings).as_str());
             // A forced or foreign track is worse than none: only subtitles that
             // match the audio being played, and never a fallback.
             let _ = init.set_option("subs-with-matching-audio", "yes");
@@ -811,19 +896,23 @@ impl Player {
             // Pin the picture pipeline instead of relying on whatever the mpv
             // build picks as defaults: libplacebo renders, maps HDR and Dolby
             // Vision to the panel's real range (SDR included) and dithers the
-            // result, and every codec the GPU can decode is offloaded.
-            init.set_option("vo", "gpu-next")?;
+            // result, and every codec the GPU can decode is offloaded. The
+            // trailing-comma chain falls back to vo=gpu when gpu-next cannot
+            // initialise (some AMD drivers) instead of failing the whole open.
+            init.set_option("vo", "gpu-next,gpu,")?;
+            #[cfg(windows)]
+            let _ = init.set_option("gpu-context", "d3d11");
             let _ = init.set_option("hwdec-codecs", "all");
             let _ = init.set_option("tone-mapping", "bt.2390");
             let _ = init.set_option("hdr-compute-peak", "yes");
             let _ = init.set_option("dither-depth", "auto");
-            let _ = init.set_option("force-media-title", request.title.as_str());
+            // Spline36 chroma/luma scaling and debanding: mpv defaults soften
+            // chroma (bicubic_fast) and band visibly in dark gradients.
+            let _ = init.set_option("scale", "spline36");
+            let _ = init.set_option("cscale", "spline36");
+            let _ = init.set_option("deband", "yes");
+            let _ = init.set_option("correct-downscaling", "yes");
             let _ = init.set_option("user-agent", "Mozilla/5.0 Duvy/0.1");
-            // Resume is an open option, not a loadfile one: mpv answers
-            // `loadfile url replace "start=..."` with "invalid parameter".
-            if let Some(start) = request.start_at.filter(|value| *value > 5.0) {
-                let _ = init.set_option("start", format!("{start:.3}"));
-            }
             match host {
                 Some(wid) => {
                     // Set before initialization, so the picture has a surface
@@ -881,88 +970,136 @@ impl Player {
             }
         }
 
+        let state: Arc<Mutex<Option<Arc<PlayState>>>> = Arc::new(Mutex::new(None));
+        let core = Arc::new(Self {
+            mpv: Arc::clone(&mpv),
+            state: Arc::clone(&state),
+            app: app.clone(),
+        });
+        spawn_events(
+            app.clone(),
+            events,
+            Arc::clone(&mpv),
+            Arc::clone(&state),
+        );
+        spawn_ticker(TickerArgs {
+            app,
+            state,
+            host,
+            mpv,
+        });
+        let _ = start;
+        Ok(core)
+    }
+
+    /// Open one play on this core: publish fresh play state first, so a late
+    /// event from the previous play lands on the new snapshot only through
+    /// the generation guard, then hand mpv the URL with its open options
+    /// applied as runtime properties (they are read at load time).
+    pub fn open(self: &Arc<Self>, request: &PlayRequest) -> Result<Player, String> {
+        validate_media_url(&request.url)?;
+        let start = request.start_at.unwrap_or(0.0);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            playing: true,
+            title: request.title.clone(),
+            session: request.session.clone(),
+            generation,
+            ..Default::default()
+        }));
+        let play = Arc::new(PlayState {
+            generation,
+            url: request.url.clone(),
+            snapshot: Arc::clone(&snapshot),
+            session: Arc::new(Mutex::new(request.session.clone())),
+            recovery: Arc::new(Mutex::new(Recovery::default())),
+            chosen: Arc::new(Mutex::new(ChosenTracks::default())),
+            final_saved: Arc::new(AtomicBool::new(false)),
+        });
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = Some(Arc::clone(&play));
+        }
+        let mpv = &self.mpv;
+        let _ = mpv.set_property("force-media-title", request.title.as_str());
+        let _ = mpv.set_property("user-agent", "Mozilla/5.0 Duvy/0.1");
+        // A scraper's own headers ride along as mpv open options, so they
+        // apply to the first load and every reconnect of this source.
+        // Every open re-decides these: a warm core would otherwise leak the
+        // previous play's headers and resume offset into the next source.
+        let headers = crate::streams::sanitize_header_map(request.headers.as_ref());
+        if let Some(headers) = &headers {
+            if let Some((_, agent)) = headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+            {
+                let _ = mpv.set_property("user-agent", agent.as_str());
+            }
+        }
+        let fields = headers
+            .as_ref()
+            .map(|headers| crate::streams::http_header_fields(headers))
+            .unwrap_or_default();
+        let _ = mpv.set_property("http-header-fields", fields.as_str());
+        let _ = mpv.set_property("start", if start > 5.0 { start } else { 0.0 });
         crate::playback_log::mark(format!("handing the URL to mpv (start at {start:.1}s)"));
         mpv.command("loadfile", &[request.url.as_str(), "replace"])
             .map_err(|error| format!("mpv refused the source: {error}"))?;
         mpv.set_property("pause", false)
             .map_err(|error| format!("mpv would not start playback: {error}"))?;
         crate::playback_log::mark("waiting for the first frame");
-
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let snapshot = Snapshot {
-            playing: true,
-            title: request.title.clone(),
-            session: request.session.clone(),
-            generation,
-            ..Default::default()
-        };
-
-        let snapshot = Arc::new(Mutex::new(snapshot));
-        let stop = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(Mutex::new(request.session.clone()));
-        let final_saved = Arc::new(AtomicBool::new(false));
-        // One budget for every reopen, whichever thread asks for it.
-        let recovery = Arc::new(Mutex::new(Recovery::default()));
-        let chosen = Arc::new(Mutex::new(ChosenTracks::default()));
-
-        spawn_events(
-            app.clone(),
-            events,
-            Arc::clone(&snapshot),
-            Arc::clone(&stop),
-            Arc::clone(&mpv),
-            request.url.clone(),
-            Arc::clone(&recovery),
-            Arc::clone(&chosen),
-        );
-        spawn_ticker(TickerArgs {
-            app: app.clone(),
-            snapshot: Arc::clone(&snapshot),
-            stop: Arc::clone(&stop),
-            session: Arc::clone(&session),
-            host,
-            final_saved: Arc::clone(&final_saved),
-            mpv: Arc::clone(&mpv),
-            url: request.url.clone(),
-            recovery,
-        });
-
-        Ok(Self {
-            mpv,
-            snapshot,
-            stop,
-            app,
-            session,
-            final_saved,
-            source: request.url.clone(),
-            chosen,
-            generation,
+        Ok(Player {
+            core: Arc::clone(self),
+            play: Arc::clone(&play),
+            final_saved: Arc::clone(&play.final_saved),
+            app: self.app.clone(),
         })
     }
 
+    /// End this core for good: clear the current play and quit mpv so its
+    /// surface is freed before any replacement core is created. Without the
+    /// quit, the instance outlives its handles in the event/ticker threads
+    /// and keeps its last frame painted over the new core's picture.
+    pub fn retire(self: &Arc<Self>) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+        let _ = self.mpv.command("quit", &[]);
+    }
+}
+
+impl Player {
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
+        self.play
+            .snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.play.generation
     }
 
     pub fn source(&self) -> &str {
-        &self.source
+        &self.play.url
     }
 
     pub fn handle(&self) -> Arc<Mpv> {
-        Arc::clone(&self.mpv)
+        Arc::clone(&self.core.mpv)
+    }
+
+    pub fn core_handle(&self) -> Arc<Core> {
+        Arc::clone(&self.core)
     }
 
     pub fn chosen(&self) -> Arc<Mutex<ChosenTracks>> {
-        Arc::clone(&self.chosen)
+        Arc::clone(&self.play.chosen)
     }
 
     /// mpv reported a dead source, so further actions have nothing to drive.
     pub fn failed(&self) -> bool {
-        self.snapshot
+        self.play
+            .snapshot
             .lock()
             .map(|snap| snap.error.is_some())
             .unwrap_or(true)
@@ -974,15 +1111,20 @@ impl Player {
             return;
         }
         let snap = self.snapshot();
-        let session = self.session.lock().ok().and_then(|guard| guard.clone());
+        let session = self
+            .play
+            .session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         persist(&self.app, &snap, session.as_ref());
     }
 
-    /// Stop mpv now; the core itself goes when its last handle drops.
+    /// Stop the current play without ending the core: the next open reuses
+    /// it. The core itself ends when its last handle drops.
     pub fn kill(&mut self) {
         self.save_final();
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.mpv.command("quit", &[]);
+        let _ = self.core.mpv.command("stop", &[]);
     }
 
     /// Commands are thread-safe on the handle, so no lock stands between the UI
@@ -1192,33 +1334,39 @@ impl Drop for Player {
         // A Cloud stream belongs to the player that opened it; a newer open may
         // already own the registry, so only this player's URL is stopped.
         if let Some(state) = self.app.try_state::<AppState>() {
-            state.cloud.stream.stop_for(&self.source);
+            state.cloud.stream.stop_for(&self.play.url);
         }
-        // `quit` only queues the request, so dropping a player can never freeze
-        // the UI. The core ends once the last handle is gone.
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.mpv.command("quit", &[]);
+        // Only the last handle ends the core: when the slot drops the final
+        // Player, the core's loops end with it. A reused core survives a
+        // replaced handle untouched.
+        if Arc::strong_count(&self.core) == 1 {
+            let _ = self.core.mpv.command("quit", &[]);
+        }
     }
 }
 
 /// The event thread owns the handle it waits on, while commands and property
-/// reads use the shared one.
-#[allow(clippy::too_many_arguments)]
+/// reads use the shared one. It runs for the core's whole life: each event is
+/// applied to whichever play is current, so a warm core needs no respawn.
 fn spawn_events(
     app: AppHandle,
     events: Mpv,
-    snapshot: Arc<Mutex<Snapshot>>,
-    stop: Arc<AtomicBool>,
     mpv: Arc<Mpv>,
-    url: String,
-    recovery: Arc<Mutex<Recovery>>,
-    chosen: Arc<Mutex<ChosenTracks>>,
+    state: Arc<Mutex<Option<Arc<PlayState>>>>,
 ) {
     thread::spawn(move || {
-        let mut ended = false;
         // Read once: the language the app prefers for subtitles.
         let slang = mpv.get_property::<String>("slang").unwrap_or_default();
-        while !stop.load(Ordering::Relaxed) {
+        loop {
+            let play = match state.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => break,
+            };
+            let Some(play) = play else {
+                // No play yet (core created, nothing opened): wait briefly.
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
             let event = match events.wait_event(0.2) {
                 None => continue,
                 Some(Ok(event)) => event,
@@ -1231,18 +1379,24 @@ fn spawn_events(
                             if *code == libmpv2::mpv_error::LoadingFailed
                     );
                     if dead {
-                        if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
+                        if reopen(&play.recovery, &mpv, &play.snapshot, &play.url)
+                            == Reopen::Reloading
+                        {
                             continue;
                         }
-                        end_stream(&app, &snapshot, &stop, &mpv, "error");
-                        ended = true;
-                        break;
+                        end_stream(&app, &play, &mpv, "error");
+                        // Keep looping: the core is warm for the next play.
+                        continue;
                     }
                     // A failed property or command reply must not cost a playback.
                     crate::playback_log::mark(format!("mpv event error: {error}"));
                     continue;
                 }
             };
+            let snapshot = &play.snapshot;
+            let recovery = &play.recovery;
+            let chosen = &play.chosen;
+            let url = &play.url;
             match event {
                 Event::PropertyChange { name, change, .. } => {
                     // mpv is read before the lock: a wedged source must not pin it.
@@ -1318,7 +1472,7 @@ fn spawn_events(
                 }
                 Event::FileLoaded => {
                     let media = read_media(&mpv);
-                    let (audio, subs, _, active_sub) = read_track_state(&mpv);
+                    let (audio, subs, active_audio, active_sub) = read_track_state(&mpv);
                     // A reopened stream should come back the way the viewer
                     // left it, not with mpv's defaults.
                     let was_reload = recovery
@@ -1375,11 +1529,43 @@ fn spawn_events(
                     let borrowed = active_sub
                         .and_then(|id| subs.iter().find(|track| track.id == id))
                         .is_some_and(|track| track.external);
-                    if !reapplied
-                        && (active_sub.is_none() || borrowed)
-                        && let Some(id) = preferred_sub(&subs, &slang)
-                    {
-                        let _ = mpv.set_property("sid", id);
+                    if !reapplied && (active_sub.is_none() || borrowed) {
+                        // No preferred track in the file? A forced track in
+                        // the audio's own language beats nothing — but only
+                        // when the viewer actually wants a different language
+                        // than the audio, or they would never see signs-only
+                        // subs they did not ask for.
+                        let picked = preferred_sub(&subs, &slang).or_else(|| {
+                            let audio_lang = audio
+                                .iter()
+                                .find(|track| Some(track.id) == active_audio)
+                                .or_else(|| audio.first())
+                                .and_then(|track| track.lang.as_deref());
+                            let want_different = slang
+                                .split(',')
+                                .map(|code| code.trim().to_lowercase())
+                                .filter(|code| !code.is_empty())
+                                .next()
+                                .is_some_and(|want| {
+                                    audio_lang.is_none_or(|audio| {
+                                        !want.starts_with(
+                                            audio.split(['-', '_']).next().unwrap_or(""),
+                                        ) && !audio
+                                            .split(['-', '_'])
+                                            .next()
+                                            .unwrap_or("")
+                                            .starts_with(&want)
+                                    })
+                                });
+                            if want_different {
+                                forced_sub_for_audio(&subs, audio_lang)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(id) = picked {
+                            let _ = mpv.set_property("sid", id);
+                        }
                     }
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.playing = true;
@@ -1414,24 +1600,24 @@ fn spawn_events(
                     if awaiting && reason != "error" {
                         continue;
                     }
+                    if reason == "stop" {
+                        // Deliberate stop (kill / next open): the core stays
+                        // warm for the next play, so just keep looping.
+                        snap_idle(&play.snapshot);
+                        continue;
+                    }
                     if reason == "error"
                         && reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading
                     {
                         continue;
                     }
-                    end_stream(&app, &snapshot, &stop, &mpv, reason);
-                    ended = true;
-                    break;
+                    end_stream(&app, &play, &mpv, reason);
+                    // Keep looping: the core is warm for the next play.
+                    continue;
                 }
                 Event::Shutdown => break,
                 _ => {}
             }
-        }
-        if !ended {
-            if let Ok(mut snap) = snapshot.lock() {
-                snap.playing = false;
-            }
-            close(&app, &snapshot, &stop);
         }
     });
 }
@@ -1491,6 +1677,8 @@ const RECOVER_GAP: Duration = Duration::from_secs(20);
 const RECOVER_LIMIT: u32 = 3;
 /// How long a frozen picture may sit before it counts as a stall.
 const STALL: Duration = Duration::from_secs(20);
+/// A play that has produced no frame in this long is dead, whatever mpv says.
+const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(20);
 
 impl Recovery {
     fn allow(&mut self) -> bool {
@@ -1596,22 +1784,22 @@ fn reopen_stream(mpv: &Mpv, snapshot: &Arc<Mutex<Snapshot>>, url: &str) -> bool 
     }
 }
 
-/// One end for every way a stream dies: record why, tell the UI, and let go of
-/// the core only when the stream itself is not what ended.
-fn end_stream(
-    app: &AppHandle,
-    snapshot: &Arc<Mutex<Snapshot>>,
-    stop: &Arc<AtomicBool>,
-    mpv: &Mpv,
-    reason: &str,
-) {
-    // A player we stopped on purpose already answered the UI. An EndFile on the
-    // way down is not the end of a stream, so it must not emit one.
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-    let failed = reason == "error";
+/// Mark the current play idle after a deliberate stop: the picture rests,
+/// the core stays warm, and no end-of-stream is reported.
+fn snap_idle(snapshot: &Arc<Mutex<Snapshot>>) {
     if let Ok(mut snap) = snapshot.lock() {
+        snap.playing = false;
+        snap.buffering = false;
+        snap.paused = true;
+    }
+}
+
+/// One end for every way a stream dies: record why and tell the UI. The core
+/// and its loops keep running; the next open (or an explicit stop) decides
+/// what happens next, so an ended play never takes the core down with it.
+fn end_stream(app: &AppHandle, play: &PlayState, _mpv: &Mpv, reason: &str) {
+    let failed = reason == "error";
+    if let Ok(mut snap) = play.snapshot.lock() {
         snap.playing = false;
         snap.buffering = false;
         // An eof well short of the duration is a dropped stream, not the
@@ -1625,48 +1813,6 @@ fn end_stream(
     }
     crate::playback_log::mark(format!("stream ended ({reason})"));
     let _ = app.emit("player:ended", reason.to_string());
-    // An episode or a dead source keeps its player: the epilogue on screen is
-    // the viewer's to act on, and closing is never our call. Only the ticker
-    // stops, so the snapshot behind the end card survives.
-    if reason == "eof" || reason == "error" {
-        stop.store(true, Ordering::Relaxed);
-        return;
-    }
-    // Whichever handle goes last ends the core, so the picture and the audio go
-    // with the stream.
-    let _ = mpv.command("quit", &[]);
-    close(app, snapshot, stop);
-}
-
-/// The tail every exit path shares: silence the ticker and give the slot back.
-fn close(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, stop: &Arc<AtomicBool>) {
-    // The stream is gone, so the ticker has nothing left to report. Without
-    // this it keeps emitting ticks for a player that no longer exists.
-    let replaced = stop.swap(true, Ordering::Relaxed);
-    let generation = snapshot.lock().map(|snap| snap.generation).unwrap_or(0);
-    crate::playback_log::mark("player closed");
-    // Drop this player from the slot so the next open starts clean and
-    // controls stop writing into a dead core. A newer player may already own
-    // the slot, so only our own is cleared.
-    if let Some(state) = app.try_state::<AppState>() {
-        let doomed = match state.player.core.lock() {
-            Ok(mut guard)
-                if guard
-                    .as_ref()
-                    .is_some_and(|player| Arc::ptr_eq(&player.snapshot, snapshot)) =>
-            {
-                guard.take()
-            }
-            _ => None,
-        };
-        // Dropping ends the core, which must not happen under the lock.
-        drop(doomed);
-    }
-    // A player we killed on purpose (stop, or a new source taking over) is
-    // not news: closing it would blank the snapshot of the new playback.
-    if !replaced {
-        let _ = app.emit("player:closed", generation);
-    }
 }
 
 fn as_double(data: &PropertyData) -> Option<f64> {
@@ -1784,27 +1930,17 @@ impl Tick {
 
 struct TickerArgs {
     app: AppHandle,
-    snapshot: Arc<Mutex<Snapshot>>,
-    stop: Arc<AtomicBool>,
-    session: Arc<Mutex<Option<PlaybackSession>>>,
+    state: Arc<Mutex<Option<Arc<PlayState>>>>,
     host: Option<isize>,
-    final_saved: Arc<AtomicBool>,
     mpv: Arc<Mpv>,
-    url: String,
-    recovery: Arc<Mutex<Recovery>>,
 }
 
 fn spawn_ticker(args: TickerArgs) {
     let TickerArgs {
         app,
-        snapshot,
-        stop,
-        session,
+        state,
         host,
-        final_saved,
         mpv,
-        url,
-        recovery,
     } = args;
     thread::spawn(move || {
         let mut ticks: u64 = 0;
@@ -1815,11 +1951,34 @@ fn spawn_ticker(args: TickerArgs) {
         // error and no end, so the ticker is the only place that can notice.
         let mut frozen: Option<(f64, Instant)> = None;
         let mut waiting_since: Option<Instant> = None;
-        while !stop.load(Ordering::Relaxed) {
+        // When this play started (ticker-local), for the first-frame deadline:
+        // a source that never produces a frame must fail, not spin loading.
+        let mut opened_at: Option<Instant> = None;
+        let mut tracked_generation: u64 = 0;
+        loop {
             thread::sleep(Duration::from_millis(500));
-            if stop.load(Ordering::Relaxed) {
-                break;
+            let play = match state.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => break,
+            };
+            let Some(play) = play else {
+                continue;
+            };
+            // A new play resets the per-play tracking, like a fresh spawn did.
+            if play.generation != tracked_generation {
+                tracked_generation = play.generation;
+                started = false;
+                last_emit = None;
+                last_saved = None;
+                frozen = None;
+                waiting_since = None;
+                opened_at = Some(Instant::now());
             }
+            let snapshot = &play.snapshot;
+            let session = &play.session;
+            let recovery = &play.recovery;
+            let url = &play.url;
+            let final_saved = &play.final_saved;
             ticks += 1;
             // mpv adds its render window a moment after start-up; keep the web
             // layer above it until the window tree settles.
@@ -1873,6 +2032,20 @@ fn spawn_ticker(args: TickerArgs) {
             if let Some(at) = first_frame {
                 crate::playback_log::mark(format!("first frame at {at:.2}s"));
             }
+            // No frame within the deadline: fail the play with a source
+            // error instead of an endless loading screen. Applies even when
+            // the reopen budget refuses (position still near zero).
+            if !started
+                && opened_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_DEADLINE)
+                && let Ok(mut snap) = snapshot.lock()
+                && snap.error.is_none()
+                && snap.playing
+            {
+                snap.buffering = false;
+                snap.error = Some("The stream stopped responding.".into());
+                crate::playback_log::mark("first frame deadline passed, source declared dead");
+                let _ = mpv.command("stop", &[]);
+            }
             if stalled {
                 if reopen(&recovery, &mpv, &snapshot, &url) == Reopen::Reloading {
                     crate::playback_log::mark("picture frozen, reopened the stream");
@@ -1911,23 +2084,15 @@ fn spawn_ticker(args: TickerArgs) {
                         Some(snap) => snap,
                         None => match snapshot.lock() {
                             Ok(snap) => snap.clone(),
-                            Err(_) => break,
+                            Err(_) => continue,
                         },
                     };
                     persist(&app, &snap, session.as_ref());
                 }
             }
         }
-        // Final save when the window closes, unless kill or drop already saved:
-        // a second write puts the playhead back and drops the watched mark.
-        if final_saved.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let last = snapshot.lock().map(|snap| snap.clone());
-        if let Ok(snap) = last {
-            let session = session.lock().ok().and_then(|guard| guard.clone());
-            persist(&app, &snap, session.as_ref());
-        }
+        // Runs for the core's whole life; the final save for a play happens
+        // in kill/Drop, as before, so nothing is lost at the boundary.
     });
 }
 
@@ -2041,6 +2206,15 @@ mod tests {
         assert_eq!(preferred_sub(&untagged, "eng"), Some(5));
         // Nothing to pick when the file carries no such track.
         assert_eq!(preferred_sub(&subs, "hin"), None);
+        // A plain track beats an SDH one in the same language.
+        let mixed = parse_tracks(&json!([
+            { "type": "sub", "id": 6, "lang": "eng", "title": "English SDH", "external": false },
+            { "type": "sub", "id": 7, "lang": "eng", "external": false },
+        ]))
+        .1;
+        assert_eq!(preferred_sub(&mixed, "eng"), Some(7));
+        // Language order wins over track order.
+        assert_eq!(preferred_sub(&subs, "fre,eng"), Some(3));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, cloudStreamOption, isTauri, openExternal } from "../lib/bridge";
 import { byFileSize, errorMessage } from "../lib/format";
+import { nuvioMediaType, runScraper, scraperTmdbId } from "../lib/scrapers/runtime";
 import { useApp } from "../lib/store";
 import type { StreamOption } from "../lib/types";
 import { Button, ContextMenu, EmptyState, Icon } from "./ui";
@@ -80,13 +81,14 @@ export function StreamDrawer({
     season?: number | null;
     episode?: number | null;
     imdbId?: string | null;
+    tmdbId?: number | null;
     title?: string | null;
     year?: number | null;
   } | null;
   onClose: () => void;
   onPlay: (stream: StreamOption) => void;
 }) {
-  const { addons: installed, notify, settings } = useApp();
+  const { addons: installed, scrapers, notify, settings } = useApp();
   const [groups, setGroups] = useState<Group[]>([]);
   const [filter, setFilter] = useState<string>("all");
   const [picker, setPicker] = useState(false);
@@ -103,15 +105,59 @@ export function StreamDrawer({
   const activeKey = useRef<string | null>(null);
   const targetKeys = useRef<string[]>([]);
 
+  type Target = {
+    key: string;
+    name: string;
+    repoUrl?: string;
+    /** Scrapers of the repository that belong to this section. */
+    scraperIds?: string[];
+  };
   const targets = useMemo(() => {
-    const addonTargets = installed
+    const addonTargets: Target[] = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
+    // One picker section per scraper repository by default, named after the
+    // repository. A scraper the viewer pulled out gets its own section
+    // ("own") or joins a named custom section instead, so a fast source is
+    // not held behind the slowest one in the repository.
+    const wanted = request ? nuvioMediaType(request.mediaType) : null;
+    const isEligible = (scraper: (typeof scrapers)[number]["scrapers"][number]) =>
+      scraper.enabled &&
+      scraper.kind !== "cloudstream" &&
+      (wanted === null ||
+        scraper.supportedTypes.length === 0 ||
+        scraper.supportedTypes.includes(wanted));
+    const scraperTargets: Target[] = scrapers.flatMap((repo) => {
+      const buckets = new Map<string, Target>();
+      for (const scraper of repo.scrapers) {
+        if (!isEligible(scraper)) continue;
+        const group = scraper.pickerGroup?.trim() ?? "";
+        const target: Target =
+          group === "own"
+            ? {
+                key: `scraper:${repo.url}#${scraper.id}`,
+                name: scraper.name,
+                repoUrl: repo.url,
+                scraperIds: [scraper.id],
+              }
+            : group && group !== "all"
+              ? {
+                  key: `repoGroup:${repo.url}#${group}`,
+                  name: group,
+                  repoUrl: repo.url,
+                  scraperIds: [scraper.id],
+                }
+              : { key: `repo:${repo.url}`, name: repo.name, repoUrl: repo.url, scraperIds: [] };
+        const existing = buckets.get(target.key);
+        if (existing?.scraperIds) existing.scraperIds.push(scraper.id);
+        else buckets.set(target.key, target);
+      }
+      return [...buckets.values()];
+    });
     // The viewer's own copies (Drive and local folders) lead the picker.
-    return isTauri()
-      ? [{ key: "__drive", name: "Your copies" }, ...addonTargets]
-      : addonTargets;
-  }, [installed]);
+    const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Your copies" }] : [];
+    return [...drive, ...addonTargets, ...scraperTargets];
+  }, [installed, scrapers, request?.mediaType]);
   const signature = targets.map((target) => target.key).join("|");
   const requestKey = request
     ? [
@@ -136,11 +182,100 @@ export function StreamDrawer({
   };
 
   // Every addon is asked on its own, so the first answer can be shown while
-  // the rest are still scraping. One dead addon only costs its own section.
+  // the rest are still scraping. Scrapers of one section run side by side
+  // too: each answer merges into the section as it lands, failures are
+  // named in the section when it settles.
   const load = useCallback(
     (key: string) => {
       if (!request) return;
       const run = runId.current;
+      // One repository section: its scrapers run side by side and each
+      // answer lands in the section the moment it arrives (onRows), so a
+      // fast source is never held behind the slowest one in the repo.
+      const loadRepoScrapers = async (
+        repoUrl: string,
+        scraperIds: string[] | undefined,
+        onRows: (rows: StreamOption[]) => void,
+      ): Promise<{
+        rows: StreamOption[];
+        error: string | null;
+      }> => {
+        const wanted = nuvioMediaType(request.mediaType);
+        const repo = scrapers.find((entry) => entry.url === repoUrl);
+        const eligible = (repo?.scrapers ?? [])
+          .filter(
+            (scraper) =>
+              scraper.enabled &&
+              scraper.kind !== "cloudstream" &&
+              (!scraperIds || scraperIds.includes(scraper.id)) &&
+              (scraper.supportedTypes.length === 0 ||
+                scraper.supportedTypes.includes(wanted)),
+          )
+          .map((scraper) => ({ scraper }));
+        const runOne = async (scraper: (typeof eligible)[number]["scraper"]) => {
+          if (scraper.kind === "cloudstream") {
+            return api.cloudstream.streams({
+              repoUrl: scraper.repoUrl,
+              id: scraper.id,
+              title: request.title ?? title,
+              year: request.year ?? null,
+              mediaType: request.mediaType,
+              season: request.season,
+              episode: request.episode,
+            });
+          }
+          const tmdbId = scraperTmdbId(request.id, request.tmdbId);
+          if (!tmdbId) {
+            throw new Error("This title has no TMDB id, so JS scrapers cannot run for it");
+          }
+          const source = await api.scrapers.script(scraper.repoUrl, scraper.id);
+          const result = await runScraper(
+            source,
+            {
+              tmdbId,
+              mediaType: request.mediaType,
+              season: request.season,
+              episode: request.episode,
+            },
+            { providerId: scraper.providerId ?? null },
+          );
+          return result.streams.length
+            ? api.scrapers.normalize(scraper.name, result.streams)
+            : [];
+        };
+        const rows: StreamOption[] = [];
+        const seen = new Set<string>();
+        const errors: string[] = [];
+        const merge = (incoming: StreamOption[]) => {
+          for (const row of incoming) {
+            const dedupeKey = row.infoHash
+              ? `hash:${row.infoHash.toLowerCase()}:${row.fileIdx ?? -1}`
+              : (row.url ?? row.title ?? row.name ?? "");
+            if (dedupeKey && !seen.has(dedupeKey)) {
+              seen.add(dedupeKey);
+              rows.push(row);
+            } else if (!dedupeKey) {
+              rows.push(row);
+            }
+          }
+        };
+        await Promise.all(
+          eligible.map(async ({ scraper }) => {
+            try {
+              merge(await runOne(scraper));
+              onRows([...rows]);
+            } catch (error) {
+              errors.push(`${scraper.name}: ${errorMessage(error)}`);
+            }
+          }),
+        );
+        const joined = errors.join(" · ");
+        return {
+          rows,
+          error: joined ? (joined.length > 240 ? `${joined.slice(0, 240)}…` : joined) : null,
+        };
+      };
+      const target = targets.find((entry) => entry.key === key);
       setGroups((current) =>
         current.map((group) =>
           group.key === key ? { ...group, state: "loading", error: null } : group,
@@ -156,14 +291,25 @@ export function StreamDrawer({
               request.title,
               request.year,
             )
-            .then((rows) => rows.map(cloudStreamOption))
-        : api.streams({ ...request, addon: key })
+            .then((rows) => ({ rows: rows.map(cloudStreamOption), error: null }))
+        : target?.repoUrl
+          ? loadRepoScrapers(target.repoUrl, target.scraperIds, (rows) => {
+              if (run !== runId.current) return;
+              setGroups((current) =>
+                current.map((group) =>
+                  group.key === key ? { ...group, streams: rows } : group,
+                ),
+              );
+            })
+          : api
+              .streams({ ...request, addon: key })
+              .then((rows) => ({ rows, error: null }))
       )
-        .then((rows) => {
+        .then(({ rows, error }) => {
           if (run !== runId.current) return;
           setGroups((current) =>
             current.map((group) =>
-              group.key === key ? { ...group, streams: rows, state: "done" } : group,
+              group.key === key ? { ...group, streams: rows, state: "done", error } : group,
             ),
           );
         })
@@ -178,7 +324,7 @@ export function StreamDrawer({
           );
         });
     },
-    [request],
+    [request, targets, scrapers],
   );
 
   // A new title opens on All. Answers from each addon stay in their own
@@ -350,10 +496,10 @@ export function StreamDrawer({
   );
   const emptyBody =
     groups.length > 0
-      ? "No stream addon returned a source for this title. Refresh to ask them again."
+      ? "No stream addon or local scraper returned a source for this title. Refresh to ask them again."
       : hasDisabledStreams
         ? "Every stream addon is disabled. Enable one in Addons, then refresh the sources."
-        : "Install a stream addon in Addons. Torrent sources need a debrid account in Settings → Integrations.";
+        : "Install a stream addon or a local-scraper repository in Addons. Torrent sources need a debrid account in Settings → Integrations.";
   const sortBySize = settings?.sourceSort !== "addon";
   const byInstallOrder = targets
     .map((target) => groups.find((group) => group.key === target.key))
@@ -729,7 +875,7 @@ export function StreamDrawer({
               {groups.length === 1 ? "addon" : "addons"}
             </span>
           ) : (
-            <span>Streams are provided by your own addons. Duvy ships no content.</span>
+            <span>Streams are provided by your own addons and local scrapers. Duvy ships no content.</span>
           )}
         </footer>
       </aside>

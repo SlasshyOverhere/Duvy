@@ -11,6 +11,9 @@ export interface MetaPreview {
   genres?: string[] | null;
   runtime?: string | null;
   posterShape?: string | null;
+  certification?: string | null;
+  status?: string | null;
+  originalLanguage?: string | null;
 }
 
 export interface Video {
@@ -128,6 +131,8 @@ export interface StreamOption {
   cached: boolean;
   playable: boolean;
   score: number;
+  /** Playback headers a local scraper attached; null for addon rows. */
+  headers?: Record<string, string> | null;
 }
 
 export interface SubtitleTrack {
@@ -221,11 +226,13 @@ export interface Settings {
   sourceSort: string;
   autoResume: boolean;
   subtitleLanguage: string;
+  subtitleLanguage2: string;
   audioLanguage: string;
   hardwareDecoding: boolean;
   seekStep: number;
   reduceMotion: boolean;
   homeRowsLimit: number;
+  interfaceZoom: number;
   trackProgress: boolean;
   playerWindow: string;
   nuvioAutoSync: boolean;
@@ -398,4 +405,6 @@ export interface PlayRequest {
   title: string;
   startAt?: number;
   session?: PlaybackSession | null;
+  /** Per-source playback headers (local scrapers); applied by the player. */
+  headers?: Record<string, string> | null;
 }

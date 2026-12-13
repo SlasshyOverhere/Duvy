@@ -24,12 +24,16 @@ pub struct Settings {
     pub source_sort: String,
     pub auto_resume: bool,
     pub subtitle_language: String,
+    /// Second subtitle language, tried after the first. Empty = none.
+    pub subtitle_language_2: String,
     pub audio_language: String,
     pub hardware_decoding: bool,
     pub seek_step: i64,
     pub reduce_motion: bool,
     /// How many addon catalogs to place on the home screen.
     pub home_rows_limit: i64,
+    /// Interface zoom percentage (75-175).
+    pub interface_zoom: i64,
     /// Remember playback position and surface a Continue Watching row.
     pub track_progress: bool,
     /// Open playback in a dedicated mpv window (the only renderer in v0.1).
@@ -69,11 +73,13 @@ impl Default for Settings {
             source_sort: "size".into(),
             auto_resume: true,
             subtitle_language: "eng".into(),
+            subtitle_language_2: String::new(),
             audio_language: "eng".into(),
             hardware_decoding: true,
             seek_step: 10,
             reduce_motion: false,
             home_rows_limit: 8,
+            interface_zoom: 100,
             track_progress: true,
             player_window: "mpv".into(),
             nuvio_auto_sync: true,
@@ -145,6 +151,7 @@ impl Settings {
         }
         self.seek_step = self.seek_step.clamp(1, 600);
         self.home_rows_limit = self.home_rows_limit.clamp(1, 24);
+        self.interface_zoom = self.interface_zoom.clamp(75, 175);
         // Megabyte maths in the player multiplies these by up to 1024.
         self.buffer_forward_value = self.buffer_forward_value.clamp(1, 65_536);
         self.buffer_backward_value = self.buffer_backward_value.clamp(1, 65_536);
@@ -154,6 +161,7 @@ impl Settings {
         cap(&mut self.nuvio_base_url, 2048);
         cap(&mut self.ignored_update_version, 128);
         cap(&mut self.subtitle_language, 64);
+        cap(&mut self.subtitle_language_2, 64);
         cap(&mut self.audio_language, 64);
         cap(&mut self.accent, 64);
         cap(&mut self.player_window, 64);

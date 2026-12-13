@@ -223,6 +223,7 @@ export interface SubVariant {
   lang: string;
   trackId?: number;
   url?: string;
+  forced?: boolean;
 }
 
 export interface SubGroup {
@@ -259,6 +260,7 @@ export function groupSubtitles(tracks: Track[], addons: SubtitleTrack[] | null):
       source: track.external ? "Loaded file" : "Built in",
       lang: langLabel(track.lang, track.label),
       trackId: track.id,
+      forced: track.forced,
     });
   }
   for (const sub of addons ?? []) {

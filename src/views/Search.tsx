@@ -87,18 +87,14 @@ export function SearchView({ query }: { query?: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [value, setValue] = useState(query ?? "");
-  // Typing searches on its own; the route only changes on submit.
+  // The top search box is the only input; it drives this page via the route.
   const [activeQuery, setActiveQuery] = useState(query ?? "");
   const [waiting, setWaiting] = useState(false);
-  // An IME composition is mid-word; searching it would fire on partial input.
-  const [ime, setIme] = useState(false);
   const activeRef = useRef(activeQuery);
   activeRef.current = activeQuery;
   const [recos, setRecos] = useState<HomeRow[]>(cachedRecos);
   const [recoState, setRecoState] = useState<"loading" | "ready" | "error">("loading");
   const [recoAttempt, setRecoAttempt] = useState(0);
-  const input = useRef<HTMLInputElement>(null);
   // Each search run gets an id, so a chunk from an older run cannot answer it.
   const runId = useRef(0);
   const [recent, setRecent] = useState<string[]>(readRecent);
@@ -109,10 +105,8 @@ export function SearchView({ query }: { query?: string }) {
     const list = withRecent(recent, next);
     setRecent(list);
     storeRecent(list);
-    setValue(next);
-    // Submitting the query already on screen reruns it instead of doing nothing.
+    // Picking the query already on screen reruns it instead of doing nothing.
     if (next === activeQuery) setAttempt((count) => count + 1);
-    else setActiveQuery(next);
     navigate({ name: "search", query: next });
   };
 
@@ -123,22 +117,8 @@ export function SearchView({ query }: { query?: string }) {
   };
 
   useEffect(() => {
-    setValue(query ?? "");
     setActiveQuery(query ?? "");
   }, [query]);
-
-  // Stremio searches as you type; the debounce keeps it to one request.
-  useEffect(() => {
-    if (ime) return;
-    const next = value.trim();
-    if (next === activeQuery) return;
-    const timer = window.setTimeout(() => setActiveQuery(next), 250);
-    return () => window.clearTimeout(timer);
-  }, [value, activeQuery, ime]);
-
-  useEffect(() => {
-    input.current?.focus();
-  }, []);
 
   useEffect(() => {
     if (!activeQuery) {
@@ -313,47 +293,6 @@ export function SearchView({ query }: { query?: string }) {
     <div className="page search-page">
       <h1 className="search-title">Search</h1>
 
-      <form
-        className="search-page-form"
-        role="search"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (ime) return;
-          remember(value);
-        }}
-      >
-        <Icon name="search" size={20} />
-        <input
-          ref={input}
-          value={value}
-          onChange={(event) => setValue(event.target.value)}
-          onCompositionStart={() => setIme(true)}
-          onCompositionEnd={() => setIme(false)}
-          onBlur={() => setIme(false)}
-          placeholder="Search titles"
-          aria-label="Search movies and shows"
-          spellCheck={false}
-        />
-        {value ? (
-          <button
-            type="button"
-            className="search-clear"
-            aria-label="Clear search"
-            onClick={() => {
-              setValue("");
-              navigate({ name: "search" });
-              input.current?.focus();
-            }}
-          >
-            <Icon name="x" size={15} />
-          </button>
-        ) : (
-          <kbd className="search-key" aria-hidden="true">
-            /
-          </kbd>
-        )}
-      </form>
-
       <p style={srOnly} role="status" aria-live="polite">
         {!activeQuery
           ? ""
@@ -366,7 +305,7 @@ export function SearchView({ query }: { query?: string }) {
               : `${results.length} ${results.length === 1 ? "result" : "results"} for ${activeQuery}`}
       </p>
 
-      {!activeQuery && !value && recent.length > 0 ? (
+      {!activeQuery && recent.length > 0 ? (
         <div
           className="season-tabs"
           style={{ marginTop: 16 }}

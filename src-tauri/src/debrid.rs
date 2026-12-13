@@ -224,14 +224,30 @@ pub async fn resolve(url: String, state: State<'_, AppState>) -> Result<String, 
         ordered = ranked.into_iter().map(|(_, _, account)| account).collect();
     }
 
-    let mut last = String::new();
+    // Race the ranked providers: first success wins, losers are cancelled.
+    // Sequential polls could stack 30s per account into minutes of dead air.
     let hint = file_index(&magnet);
+    let mut set = tokio::task::JoinSet::new();
     for (id, key) in &ordered {
-        match resolve_torrent(&http, id, key, &magnet, hint).await {
-            Ok(link) => return Ok(link),
-            Err(message) => last = message,
+        let http = http.clone();
+        let magnet = magnet.clone();
+        let id = id.clone();
+        let key = key.clone();
+        set.spawn(async move { resolve_torrent(&http, &id, &key, &magnet, hint).await });
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let mut last = String::new();
+    while let Some(joined) = set.join_next().await {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        match joined {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(message)) => last = message,
+            Err(_) => {}
         }
     }
+    set.abort_all();
     Err(if last.is_empty() {
         STILL_DOWNLOADING.into()
     } else {
