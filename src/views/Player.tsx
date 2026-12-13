@@ -904,7 +904,10 @@ const SubtitlesPanel = memo(function SubtitlesPanel({
                   >
                     <span className="pv-rail-row-text">
                       <span className="pv-source-tag">{variant.source}</span>
-                      <span className="pv-rail-row-title">{variant.label}</span>
+                      <span className="pv-rail-row-title">
+                        {variant.label}
+                        {variant.forced ? " · Forced" : ""}
+                      </span>
                     </span>
                     {on ? <Icon name="check" size={20} /> : null}
                   </button>

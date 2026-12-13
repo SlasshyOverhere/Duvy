@@ -24,6 +24,8 @@ pub struct Settings {
     pub source_sort: String,
     pub auto_resume: bool,
     pub subtitle_language: String,
+    /// Second subtitle language, tried after the first. Empty = none.
+    pub subtitle_language_2: String,
     pub audio_language: String,
     pub hardware_decoding: bool,
     pub seek_step: i64,
@@ -71,6 +73,7 @@ impl Default for Settings {
             source_sort: "size".into(),
             auto_resume: true,
             subtitle_language: "eng".into(),
+            subtitle_language_2: String::new(),
             audio_language: "eng".into(),
             hardware_decoding: true,
             seek_step: 10,
@@ -158,6 +161,7 @@ impl Settings {
         cap(&mut self.nuvio_base_url, 2048);
         cap(&mut self.ignored_update_version, 128);
         cap(&mut self.subtitle_language, 64);
+        cap(&mut self.subtitle_language_2, 64);
         cap(&mut self.audio_language, 64);
         cap(&mut self.accent, 64);
         cap(&mut self.player_window, 64);

@@ -327,12 +327,12 @@ fn remove_sub_tracks(mpv: &Mpv, ids: &[i64]) {
     }
 }
 
-/// The embedded subtitle in one of the preferred languages, so it can be turned
-/// on at load instead of leaving the viewer to hunt for the track.
+/// The embedded subtitle to turn on at load: the first preferred language
+/// that has a real (non-forced, non-external) track, SDH last among equals.
+// "eng", "en-GB" and "en" all mean the same track, but truncation to two
+// letters would conflate "est" (Estonian) with "es" (Spanish). Compare
+// full primary subtags and their canonical names instead.
 fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
-    // "eng", "en-GB" and "en" all mean the same track, but truncation to two
-    // letters would conflate "est" (Estonian) with "es" (Spanish). Compare
-    // full primary subtags and their canonical names instead.
     let primary = |code: &str| -> String {
         code.split(['-', '_'])
             .next()
@@ -345,22 +345,54 @@ fn preferred_sub(subs: &[Track], slang: &str) -> Option<i64> {
         .map(primary)
         .filter(|code| !code.is_empty())
         .collect();
-    let names: Vec<String> = wanted
-        .iter()
-        .filter_map(|code| language_name(code))
-        .map(str::to_lowercase)
-        .collect();
+    let matches_lang = |track: &Track, code: &str| -> bool {
+        let lang = track.lang.as_deref().map(primary).unwrap_or_default();
+        if lang == code {
+            return true;
+        }
+        let name = language_name(code).map(str::to_lowercase);
+        track.label.to_lowercase().contains(name.as_deref().unwrap_or("\0"))
+            || language_name(&lang).map(str::to_lowercase) == name
+    };
+    let is_sdh = |track: &Track| {
+        let label = track.label.to_lowercase();
+        label.contains("sdh") || label.contains("cc") || label.contains("closed caption")
+    };
+    for code in &wanted {
+        let mut plain = None;
+        let mut sdh = None;
+        for track in subs {
+            if track.external || track.forced || !matches_lang(track, code) {
+                continue;
+            }
+            if is_sdh(track) {
+                sdh.get_or_insert(track.id);
+            } else {
+                plain.get_or_insert(track.id);
+            }
+        }
+        if let Some(id) = plain.or(sdh) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A forced track in the audio's own language, for when the viewer wants
+/// subtitles in a different language than the audio: signs-only beats none.
+fn forced_sub_for_audio(subs: &[Track], audio_lang: Option<&str>) -> Option<i64> {
+    let audio = audio_lang?.split(['-', '_']).next()?.trim().to_lowercase();
+    if audio.is_empty() {
+        return None;
+    }
     subs.iter()
         .find(|track| {
-            if track.external || track.forced {
-                return false;
-            }
-            let lang = track.lang.as_deref().map(primary).unwrap_or_default();
-            let lang_name = language_name(&lang).map(str::to_lowercase);
-            let label = track.label.to_lowercase();
-            wanted.contains(&lang)
-                || lang_name.is_some_and(|name| names.contains(&name))
-                || names.iter().any(|name| label.contains(name))
+            track.forced
+                && !track.external
+                && track
+                    .lang
+                    .as_deref()
+                    .is_some_and(|lang| lang.split(['-', '_']).next().unwrap_or("").eq_ignore_ascii_case(&audio))
         })
         .map(|track| track.id)
 }
@@ -713,6 +745,27 @@ fn language_arg(configured: &str) -> &str {
     }
 }
 
+/// Primary + secondary subtitle languages as one ordered `slang` value. An
+/// empty primary means subtitles start off: the list then holds a code that
+/// matches nothing, so mpv's own auto-selection cannot resurrect them.
+fn subtitle_lang_arg(settings: &Settings) -> String {
+    let primary = settings.subtitle_language.trim();
+    let secondary = settings.subtitle_language_2.trim();
+    if primary.is_empty() && secondary.is_empty() {
+        return "xx".into();
+    }
+    let mut parts = Vec::new();
+    if primary.is_empty() {
+        parts.push("xx".to_string());
+    } else {
+        parts.push(language_arg(primary).to_string());
+    }
+    if !secondary.is_empty() {
+        parts.push(secondary.to_string());
+    }
+    parts.join(",")
+}
+
 /// The forward cache as (megabytes, seconds). A time setting wins: `--cache-secs`
 /// is the real limit, and the byte cap is a generous 8 MB/s ceiling so 4K fits.
 fn forward_cache(value: i64, unit: &str) -> (u64, Option<u64>) {
@@ -826,7 +879,7 @@ impl Core {
             // ranged fetch when the range is still resident.
             let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("alang", language_arg(&settings.audio_language));
-            let _ = init.set_option("slang", language_arg(&settings.subtitle_language));
+            let _ = init.set_option("slang", subtitle_lang_arg(settings).as_str());
             // A forced or foreign track is worse than none: only subtitles that
             // match the audio being played, and never a fallback.
             let _ = init.set_option("subs-with-matching-audio", "yes");
@@ -1407,7 +1460,7 @@ fn spawn_events(
                 }
                 Event::FileLoaded => {
                     let media = read_media(&mpv);
-                    let (audio, subs, _, active_sub) = read_track_state(&mpv);
+                    let (audio, subs, active_audio, active_sub) = read_track_state(&mpv);
                     // A reopened stream should come back the way the viewer
                     // left it, not with mpv's defaults.
                     let was_reload = recovery
@@ -1464,11 +1517,43 @@ fn spawn_events(
                     let borrowed = active_sub
                         .and_then(|id| subs.iter().find(|track| track.id == id))
                         .is_some_and(|track| track.external);
-                    if !reapplied
-                        && (active_sub.is_none() || borrowed)
-                        && let Some(id) = preferred_sub(&subs, &slang)
-                    {
-                        let _ = mpv.set_property("sid", id);
+                    if !reapplied && (active_sub.is_none() || borrowed) {
+                        // No preferred track in the file? A forced track in
+                        // the audio's own language beats nothing — but only
+                        // when the viewer actually wants a different language
+                        // than the audio, or they would never see signs-only
+                        // subs they did not ask for.
+                        let picked = preferred_sub(&subs, &slang).or_else(|| {
+                            let audio_lang = audio
+                                .iter()
+                                .find(|track| Some(track.id) == active_audio)
+                                .or_else(|| audio.first())
+                                .and_then(|track| track.lang.as_deref());
+                            let want_different = slang
+                                .split(',')
+                                .map(|code| code.trim().to_lowercase())
+                                .filter(|code| !code.is_empty())
+                                .next()
+                                .is_some_and(|want| {
+                                    audio_lang.is_none_or(|audio| {
+                                        !want.starts_with(
+                                            audio.split(['-', '_']).next().unwrap_or(""),
+                                        ) && !audio
+                                            .split(['-', '_'])
+                                            .next()
+                                            .unwrap_or("")
+                                            .starts_with(&want)
+                                    })
+                                });
+                            if want_different {
+                                forced_sub_for_audio(&subs, audio_lang)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(id) = picked {
+                            let _ = mpv.set_property("sid", id);
+                        }
                     }
                     if let Ok(mut snap) = snapshot.lock() {
                         snap.playing = true;
@@ -2125,6 +2210,15 @@ mod tests {
         assert_eq!(preferred_sub(&untagged, "eng"), Some(5));
         // Nothing to pick when the file carries no such track.
         assert_eq!(preferred_sub(&subs, "hin"), None);
+        // A plain track beats an SDH one in the same language.
+        let mixed = parse_tracks(&json!([
+            { "type": "sub", "id": 6, "lang": "eng", "title": "English SDH", "external": false },
+            { "type": "sub", "id": 7, "lang": "eng", "external": false },
+        ]))
+        .1;
+        assert_eq!(preferred_sub(&mixed, "eng"), Some(7));
+        // Language order wins over track order.
+        assert_eq!(preferred_sub(&subs, "fre,eng"), Some(3));
     }
 
     #[test]

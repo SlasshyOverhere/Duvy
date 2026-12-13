@@ -232,6 +232,26 @@ function PrivacyPanel() {
 }
 
 const LANGUAGES: Array<[code: string, name: string]> = [
+  ["tam", "Tamil"],
+  ["tel", "Telugu"],
+  ["mal", "Malayalam"],
+  ["kan", "Kannada"],
+  ["ben", "Bengali"],
+  ["mar", "Marathi"],
+  ["urd", "Urdu"],
+  ["guj", "Gujarati"],
+  ["pan", "Punjabi"],
+  ["bul", "Bulgarian"],
+  ["hrv", "Croatian"],
+  ["srp", "Serbian"],
+  ["slk", "Slovak"],
+  ["slv", "Slovenian"],
+  ["est", "Estonian"],
+  ["lav", "Latvian"],
+  ["lit", "Lithuanian"],
+  ["cat", "Catalan"],
+  ["eus", "Basque"],
+  ["glg", "Galician"],
   ["eng", "English"],
   ["spa", "Spanish"],
   ["fra", "French"],
@@ -268,17 +288,20 @@ function LanguageSelect({
   label,
   value,
   onChange,
+  allowNone = false,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
+  allowNone?: boolean;
 }) {
   const known = LANGUAGES.some(([code]) => code === value);
   return (
     <label className="field">
       <span>{label}</span>
       <select value={value} onChange={(event) => onChange(event.target.value)} aria-label={label}>
-        {known ? null : <option value={value}>{value ? `${value} (custom)` : "Not set"}</option>}
+        {allowNone ? <option value="">None (off by default)</option> : null}
+        {known || !value ? null : <option value={value}>{value} (custom)</option>}
         {LANGUAGES.map(([code, name]) => (
           <option key={code} value={code}>
             {name}
@@ -807,7 +830,7 @@ export function SettingsView({ section }: { section?: string }) {
             <>
               <Card
                 title="Subtitles"
-                description="The preferred track when a title offers more than one."
+                description="Preferred languages, in order. Set subtitles to None to start with them off."
               >
                 <div className="field-grid settings-fields">
                   <LanguageSelect
@@ -818,7 +841,14 @@ export function SettingsView({ section }: { section?: string }) {
                   <LanguageSelect
                     label="Subtitle language"
                     value={settings.subtitleLanguage}
+                    allowNone
                     onChange={(value) => update({ subtitleLanguage: value })}
+                  />
+                  <LanguageSelect
+                    label="Second subtitle language"
+                    value={settings.subtitleLanguage2}
+                    allowNone
+                    onChange={(value) => update({ subtitleLanguage2: value })}
                   />
                 </div>
               </Card>

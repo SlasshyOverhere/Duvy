@@ -106,6 +106,7 @@ let settings: Settings = {
   sourceSort: "size",
   autoResume: true,
   subtitleLanguage: "eng",
+  subtitleLanguage2: "",
   audioLanguage: "eng",
   hardwareDecoding: true,
   seekStep: 10,

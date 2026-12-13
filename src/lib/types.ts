@@ -226,6 +226,7 @@ export interface Settings {
   sourceSort: string;
   autoResume: boolean;
   subtitleLanguage: string;
+  subtitleLanguage2: string;
   audioLanguage: string;
   hardwareDecoding: boolean;
   seekStep: number;
