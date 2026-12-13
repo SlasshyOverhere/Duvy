@@ -60,6 +60,10 @@ pub struct ScraperEntry {
     /// "cloudstream" for JVM-engine plugins; absent for JS scrapers.
     #[serde(default)]
     pub kind: Option<String>,
+    /// For imported combined files: which provider inside the shared script
+    /// this entry runs. Absent for one-provider files and manifest repos.
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -92,6 +96,7 @@ pub struct ScraperInfo {
     pub has_script: bool,
     /// "js" for Nuvio scrapers, "cloudstream" for JVM-engine plugins.
     pub kind: String,
+    pub provider_id: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -131,6 +136,7 @@ pub(crate) fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
         enabled: stored.enabled,
         has_script: stored.script.is_some(),
         kind: entry.kind.unwrap_or_else(|| "js".into()),
+        provider_id: entry.provider_id,
     }
 }
 
@@ -582,6 +588,7 @@ pub async fn scrapers_install(
 pub async fn scraper_import_file(
     name: String,
     source: String,
+    providers: Option<Vec<ImportProvider>>,
     state: State<'_, AppState>,
 ) -> Result<ScraperRepoInfo, String> {
     let source = source.trim();
@@ -595,31 +602,78 @@ pub async fn scraper_import_file(
         return Err("That file does not look like a scraper: no getStreams export found".into());
     }
     let display = import_display_name(&name);
-    let id = crate::scrapers::import_slug(&display);
-    let repo_url = format!("local://scrapers/{id}");
-    let script_url = format!("local://scrapers/{id}/{id}.js");
-    let entry = serde_json::json!({
-        "id": id,
-        "name": display,
-        "filename": format!("{id}.js"),
-        "supportedTypes": ["movie", "tv"],
-        "enabled": true,
-    });
-    let manifest = serde_json::json!({ "name": display, "scrapers": [entry.clone()] });
+    let repo_slug = import_slug(&display);
+    let repo_url = format!("local://scrapers/{repo_slug}");
+    let script_url = format!("local://scrapers/{repo_slug}/{repo_slug}.js");
+
+    // One entry per declared provider; a plain file is a single entry whose
+    // own id doubles as the repository slug (no providerId needed).
+    let mut wanted: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(list) = providers.filter(|list| !list.is_empty()) {
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for provider in &list {
+            let label = provider.name.trim().to_string();
+            let base = import_slug(if provider.id.trim().is_empty() {
+                &label
+            } else {
+                provider.id.trim()
+            });
+            let mut id = base.clone();
+            let mut suffix = 2;
+            while !used.insert(id.clone()) {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            wanted.push((
+                id.clone(),
+                if label.is_empty() { id } else { label },
+                Some(provider.id.trim().to_string()),
+            ));
+        }
+    }
+    if wanted.is_empty() {
+        wanted.push((repo_slug.clone(), display.clone(), None));
+    }
+
+    let entries: Vec<Value> = wanted
+        .iter()
+        .map(|(id, label, provider_id)| {
+            let mut entry = serde_json::json!({
+                "id": id,
+                "name": label,
+                "filename": format!("{repo_slug}.js"),
+                "supportedTypes": ["movie", "tv"],
+                "enabled": true,
+            });
+            if let Some(provider_id) = provider_id {
+                entry["providerId"] = Value::String(provider_id.clone());
+            }
+            entry
+        })
+        .collect();
+    let manifest = serde_json::json!({ "name": display, "scrapers": entries.clone() });
+    let rows: Vec<(Value, String, bool)> = entries
+        .into_iter()
+        .map(|entry| (entry, script_url.clone(), true))
+        .collect();
     {
         let conn = state.db.conn();
-        db::upsert_scraper_repo(
-            &conn,
-            &repo_url,
-            &display,
-            &manifest,
-            &[(entry, script_url, true)],
-        )
-        .map_err(|e| e.to_string())?;
-        db::set_scraper_script(&conn, &repo_url, &id, source, db::now())
+        db::upsert_scraper_repo(&conn, &repo_url, &display, &manifest, &rows)
             .map_err(|e| e.to_string())?;
+        for (id, _, _) in &wanted {
+            db::set_scraper_script(&conn, &repo_url, id, source, db::now())
+                .map_err(|e| e.to_string())?;
+        }
     }
     repo_info(&state, &repo_url)
+}
+
+/// One provider a combined file declares (`scrapers: [{ id, name, … }]`).
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProvider {
+    pub id: String,
+    pub name: String,
 }
 
 /// Display name for an imported file: extension off, original case kept.

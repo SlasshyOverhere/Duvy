@@ -115,7 +115,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 export function runScraper(
   source: string,
   args: ScraperRunArgs,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; providerId?: string | null },
 ): Promise<ScraperRunResult> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (typeof Worker === "undefined") {
@@ -185,6 +185,7 @@ export function runScraper(
     worker.postMessage({
       type: "run",
       source,
+      providerId: options?.providerId ?? null,
       args: [
         args.tmdbId,
         nuvioMediaType(args.mediaType),
@@ -192,5 +193,62 @@ export function runScraper(
         args.episode ?? null,
       ],
     });
+  });
+}
+
+export interface ProbedProvider {
+  id: string;
+  name: string;
+}
+
+/**
+ * Load a file in the sandbox without running it and list the providers it
+ * declares (`scrapers: [{ id, name, getStreams }, …]`). Empty for a plain
+ * single-`getStreams` file. Network is disabled during the probe.
+ */
+export function probeScraperProviders(source: string): Promise<ProbedProvider[]> {
+  if (typeof Worker === "undefined") return Promise.resolve([]);
+  const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      worker.terminate();
+      settle();
+    };
+    const timer = window.setTimeout(() => {
+      finish(() => rejectPromise(new Error("Inspecting that file timed out")));
+    }, 10_000);
+    worker.onmessage = (event: MessageEvent) => {
+      const data = (event.data ?? {}) as WorkerReply & { providers?: unknown };
+      if (data.type === "probe-result") {
+        const providers = Array.isArray(data.providers)
+          ? data.providers
+              .filter(
+                (entry): entry is ProbedProvider =>
+                  !!entry &&
+                  typeof entry === "object" &&
+                  typeof (entry as ProbedProvider).name === "string",
+              )
+              .map((entry) => ({
+                id: typeof entry.id === "string" ? entry.id : "",
+                name: entry.name,
+              }))
+          : [];
+        finish(() => resolvePromise(providers));
+      } else if (data.type === "error") {
+        finish(() =>
+          rejectPromise(
+            new Error(typeof data.message === "string" ? data.message : "That file could not be read"),
+          ),
+        );
+      }
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      finish(() => rejectPromise(new Error(event.message || "That file could not be read")));
+    };
+    worker.postMessage({ type: "probe", source });
   });
 }

@@ -18,6 +18,8 @@ export interface ScraperInfo {
   hasScript: boolean;
   /** "js" for Nuvio scrapers, "cloudstream" for JVM-engine plugins. */
   kind: string;
+  /** Provider inside a combined imported file; null for single-provider files. */
+  providerId?: string | null;
 }
 
 export interface ScraperRepoInfo {

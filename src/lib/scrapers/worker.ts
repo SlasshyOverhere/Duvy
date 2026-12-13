@@ -123,8 +123,12 @@ async function bodyToText(body: unknown): Promise<string | undefined> {
   return String(body);
 }
 
+let probing = false;
+
 /** fetch() backed by the parent page: every request round-trips to Rust. */
 const bridgedFetch: typeof fetch = async (input, init) => {
+  // Probing only reads exports; a top-level fetch there would hang the import.
+  if (probing) throw new Error("Network is disabled while inspecting a scraper file");
   let url: string;
   let method = init?.method ?? "GET";
   let headers = headersToRecord(
@@ -214,7 +218,12 @@ scope.__duvyRequire = scope.require;
   scope.module.exports[name] = value;
 };
 
-async function run(source: string, args: unknown[]): Promise<void> {
+interface Holders {
+  moduleExports: Dict;
+  namespace: Dict;
+}
+
+async function loadHolders(source: string): Promise<Holders> {
   scope.module = { exports: {} };
   scope.exports = scope.module.exports;
   const blob = new Blob([transformImports(source)], { type: "text/javascript" });
@@ -225,16 +234,62 @@ async function run(source: string, args: unknown[]): Promise<void> {
   } finally {
     URL.revokeObjectURL(scriptUrl);
   }
-  const exported = scope.module.exports.getStreams;
-  const fromModule =
-    typeof exported === "function"
-      ? exported
-      : typeof namespace.getStreams === "function"
-        ? namespace.getStreams
-        : typeof (namespace.default as Dict | undefined)?.getStreams === "function"
-          ? (namespace.default as Dict).getStreams
-          : undefined;
-  const fn = typeof fromModule === "function" ? fromModule : scope.getStreams;
+  return { moduleExports: scope.module.exports, namespace };
+}
+
+/** The providers a combined file declares, when it declares them that way. */
+function scrapersArray(holders: Holders): Dict[] | null {
+  const candidates: unknown[] = [
+    holders.moduleExports.scrapers,
+    holders.namespace.scrapers,
+    (holders.namespace.default as Dict | undefined)?.scrapers,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate.filter(
+        (entry): entry is Dict =>
+          !!entry &&
+          typeof entry === "object" &&
+          typeof (entry as Dict).getStreams === "function",
+      );
+    }
+  }
+  return null;
+}
+
+/** Import inspection: report the providers a file declares, run nothing. */
+async function probe(source: string): Promise<void> {
+  probing = true;
+  try {
+    const holders = await loadHolders(source);
+    const providers = (scrapersArray(holders) ?? []).map((entry) => ({
+      id: typeof entry.id === "string" ? entry.id : "",
+      name: typeof entry.name === "string" ? entry.name : "",
+    }));
+    scope.postMessage({ type: "probe-result", providers });
+  } finally {
+    probing = false;
+  }
+}
+
+async function run(source: string, args: unknown[], providerId?: unknown): Promise<void> {
+  const holders = await loadHolders(source);
+  const { namespace } = holders;
+  let fn: unknown;
+  if (typeof providerId === "string" && providerId) {
+    fn = scrapersArray(holders)?.find((entry) => entry.id === providerId)?.getStreams;
+  }
+  if (typeof fn !== "function") {
+    const exported = holders.moduleExports.getStreams;
+    fn =
+      typeof exported === "function"
+        ? exported
+        : typeof namespace.getStreams === "function"
+          ? namespace.getStreams
+          : typeof (namespace.default as Dict | undefined)?.getStreams === "function"
+            ? (namespace.default as Dict).getStreams
+            : scope.getStreams;
+  }
   if (typeof fn !== "function") {
     throw new Error(
       "This script does not export getStreams(tmdbId, mediaType, season, episode)",
@@ -261,9 +316,18 @@ scope.onmessage = (event: MessageEvent) => {
     pending.delete(id);
     return;
   }
+  if (data.type === "probe") {
+    logLines = 0;
+    probe(String(data.source ?? ""))
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        scope.postMessage({ type: "error", message: errorMessage(error) });
+      });
+    return;
+  }
   if (data.type === "run") {
     logLines = 0;
-    run(String(data.source ?? ""), Array.isArray(data.args) ? data.args : [])
+    run(String(data.source ?? ""), Array.isArray(data.args) ? data.args : [], data.providerId)
       .then(() => undefined)
       .catch((error: unknown) => {
         scope.postMessage({ type: "error", message: errorMessage(error) });

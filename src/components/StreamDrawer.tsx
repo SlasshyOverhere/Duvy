@@ -195,12 +195,16 @@ export function StreamDrawer({
             throw new Error("This title has no TMDB id, so JS scrapers cannot run for it");
           }
           const source = await api.scrapers.script(scraper.repoUrl, scraper.id);
-          const result = await runScraper(source, {
-            tmdbId,
-            mediaType: request.mediaType,
-            season: request.season,
-            episode: request.episode,
-          });
+          const result = await runScraper(
+            source,
+            {
+              tmdbId,
+              mediaType: request.mediaType,
+              season: request.season,
+              episode: request.episode,
+            },
+            { providerId: scraper.providerId ?? null },
+          );
           return result.streams.length
             ? api.scrapers.normalize(scraper.name, result.streams)
             : [];

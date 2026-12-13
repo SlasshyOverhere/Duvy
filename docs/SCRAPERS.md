@@ -140,6 +140,36 @@ only bare specifiers the runtime provides resolve (next section). Relative
 imports (`./helper.js`) do **not** resolve — ship one self-contained file
 per scraper, or bundle first (esbuild's usual Nuvio output works as-is).
 
+### Combined files: many providers, one file
+
+One file can also carry several independent providers — four websites in
+one file, each listed separately (own toggle, own picker rows), exactly as
+if they were four manifest entries:
+
+```js
+async function siteA(tmdbId, mediaType, season, episode) { /* … */ }
+async function siteB(tmdbId, mediaType, season, episode) { /* … */ }
+
+module.exports = {
+  scrapers: [
+    { id: "site-a", name: "Site A", getStreams: siteA },
+    { id: "site-b", name: "Site B", getStreams: siteB },
+  ],
+};
+```
+
+(ESM works too: `export const scrapers = [ { id, name, getStreams }, … ].`)
+
+- `id` and `name` are optional per entry; missing ids are derived from the
+  name, missing names from the id.
+- Importing a combined file through **Import file…** registers one entry
+  per provider. Through a manifest, give each entry of the same `filename`
+  a `providerId` naming its provider inside the file — entries without one
+  use the file's single `getStreams`.
+- At runtime Duvy selects the provider by `providerId` and calls only its
+  `getStreams`. A `scrapers` array with a single entry behaves like the
+  plain form.
+
 ### Arguments
 
 | Argument | Type | Notes |

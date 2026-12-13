@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, openExternal } from "../lib/bridge";
-import { runScraper } from "../lib/scrapers/runtime";
+import { probeScraperProviders, runScraper } from "../lib/scrapers/runtime";
 import type { ScraperInfo } from "../lib/scrapers/types";
 import { useApp } from "../lib/store";
 import type { AddonInfo } from "../lib/types";
@@ -186,8 +186,19 @@ export function LocalScrapersPanel() {
       try {
         const source = await file.text();
         const base = file.name.replace(/\.(js|mjs|cjs)$/i, "");
-        const repo = await api.scrapers.importFile(base, source);
-        notify(`${repo.name} imported`);
+        // A combined file declares its providers; a plain file probes empty
+        // and imports as the single scraper it is.
+        const providers = await probeScraperProviders(source).catch(() => []);
+        const repo = await api.scrapers.importFile(
+          base,
+          source,
+          providers.length ? providers : undefined,
+        );
+        notify(
+          providers.length > 1
+            ? `${repo.name} imported (${providers.length} scrapers)`
+            : `${repo.name} imported`,
+        );
       } catch (e) {
         notify(errorMessage(e), "error");
       }
@@ -280,7 +291,7 @@ export function LocalScrapersPanel() {
       const result = await runScraper(
         source,
         { tmdbId, mediaType: state.mediaType, season, episode },
-        { timeoutMs: 60_000 },
+        { timeoutMs: 60_000, providerId: scraper.providerId ?? null },
       );
       const lines = result.streams.slice(0, 5).map((stream) => {
         const name = typeof stream.name === "string" ? stream.name : "Source";
