@@ -100,6 +100,26 @@ export function airOrder(video: {
   return [video.season ?? 1, video.episode ?? video.number ?? 0];
 }
 
+/**
+ * The episode Play should open: the first regular-season episode in air
+ * order. Season-0 specials sort first in air order, so taking the head of
+ * the list opened some shows at S00E01 (Takopi's Original Sin lists its
+ * compilation special first) and their Drive copies, filed under S01,
+ * never matched. Specials are the fallback only when no regular season
+ * exists. Covered by scripts/cloud-sources.check.ts.
+ */
+export function firstRegularEpisode<
+  T extends { season?: number | null; episode?: number | null; number?: number | null },
+>(videos: readonly T[]): T | undefined {
+  const regular = videos.filter((video) => (video.season ?? 1) > 0);
+  const pool = regular.length > 0 ? regular : videos;
+  return [...pool].sort((a, b) => {
+    const [aSeason, aEpisode] = airOrder(a);
+    const [bSeason, bEpisode] = airOrder(b);
+    return aSeason - bSeason || aEpisode - bEpisode;
+  })[0];
+}
+
 /** Everything from the first episode through `target`, for catch-up marking.
  *  Specials are only marked when the target itself is one. */
 export function episodesUpTo<

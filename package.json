@@ -10,7 +10,7 @@
     "tauri": "tauri",
     "app": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-libmpv.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-cs3-runtime.ps1 && tauri dev --config src-tauri/tauri.dev.conf.json",
     "check": "tsc --noEmit",
-    "test": "bun scripts/player.check.ts && bun scripts/regression.check.ts && bun scripts/cloud.check.ts && bun scripts/scrapers.check.ts"
+    "test": "bun scripts/player.check.ts && bun scripts/regression.check.ts && bun scripts/cloud.check.ts && bun scripts/cloud-sources.check.ts && bun scripts/scrapers.check.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

@@ -248,6 +248,11 @@ CREATE TABLE IF NOT EXISTS cloud_notifications (
 );
 "#;
 
+// Both branches shipped a different V7 (scrapers here; main's cloud_local_
+// folders, same cloud_media rows sourced from disk, archives remembering
+// their path), so databases in the wild sit at version 7 with either schema.
+// V7 is the union and V8 repeats it idempotently: a version-7 database of
+// either flavour gains whichever tables it is missing, fresh ones no-op.
 // Local scrapers: Nuvio-format plugin repositories. The manifest entry JSON
 // rides along whole (descriptions, logos, formats); the script body is cached
 // beside it so a title lookup never waits on the repository host twice.
@@ -271,9 +276,18 @@ CREATE TABLE IF NOT EXISTS scrapers (
   PRIMARY KEY (repo_url, id)
 );
 CREATE INDEX IF NOT EXISTS idx_scrapers_repo ON scrapers(repo_url, position);
+CREATE TABLE IF NOT EXISTS cloud_local_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  last_scanned INTEGER,
+  created_at INTEGER NOT NULL
+);
 "#;
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+const V8: &str = V7;
+
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::owner_only(path);
@@ -346,6 +360,23 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)?;
+        if index == MIGRATIONS.len() - 1 {
+            // V7 adds a column to the V4 table; a rewound or dev database may
+            // already carry it, and ADD COLUMN is not idempotent.
+            let has_column = {
+                let mut stmt = tx.prepare("PRAGMA table_info(cloud_zip_archives)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.collect::<rusqlite::Result<Vec<_>>>()?
+                    .iter()
+                    .any(|col| col == "local_path")
+            };
+            if !has_column {
+                tx.execute(
+                    "ALTER TABLE cloud_zip_archives ADD COLUMN local_path TEXT",
+                    [],
+                )?;
+            }
+        }
         tx.pragma_update(None, "user_version", index as i64 + 1)?;
         tx.commit()?;
     }

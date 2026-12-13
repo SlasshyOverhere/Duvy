@@ -65,9 +65,10 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         for table in [
             "cloud_folders",
+            "cloud_local_folders",
             "cloud_kv",
             "cloud_index_failures",
             "cloud_media",
@@ -93,7 +94,7 @@ fn cloud_schema_migrates_once_and_keeps_its_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -571,6 +572,7 @@ fn archive_analysis_rows_upsert_in_place() {
     let conn = temp.open();
     let mut record = archive::ZipArchiveRecord {
         zip_file_id: "archive-1".into(),
+        local_path: None,
         filename: "Show.zip".into(),
         archive_format: "zip".into(),
         file_size_bytes: Some(1000),
@@ -645,6 +647,8 @@ fn suspicious_top_level_finds_untagged_and_unmatched_rows() {
     let mut bad = zip_row("file-bad", "", None);
     bad.media_type = "movie".into();
     bad.title = "Ghost Mansion WEB-DL 0-Korean H 264".into();
+    bad.season_number = None;
+    bad.episode_number = None;
     bad.cloud_file_id = Some("file-bad".into());
     library::upsert_media(&conn, &bad).unwrap();
 
@@ -653,19 +657,36 @@ fn suspicious_top_level_finds_untagged_and_unmatched_rows() {
     good.title = "Dhindora".into();
     good.poster_path = Some("https://img.example/p.jpg".into());
     good.tmdb_id = Some(42);
+    good.season_number = None;
+    good.episode_number = None;
     good.cloud_file_id = Some("file-good".into());
     library::upsert_media(&conn, &good).unwrap();
 
     let mut unmatched = zip_row("file-unmatched", "", None);
     unmatched.media_type = "movie".into();
     unmatched.title = "Some Obscure Film".into();
+    unmatched.season_number = None;
+    unmatched.episode_number = None;
     unmatched.cloud_file_id = Some("file-unmatched".into());
     library::upsert_media(&conn, &unmatched).unwrap();
+
+    // Fully matched, but a movie still carrying episode numbers from an
+    // old misparse: repair must re-parse it so the numbers clear.
+    let mut mismatched = zip_row("file-mismatched", "", None);
+    mismatched.media_type = "movie".into();
+    mismatched.title = "A Call to Spy".into();
+    mismatched.poster_path = Some("https://img.example/p.jpg".into());
+    mismatched.tmdb_id = Some(589612);
+    mismatched.season_number = Some(1);
+    mismatched.episode_number = Some(265);
+    mismatched.cloud_file_id = Some("file-mismatched".into());
+    library::upsert_media(&conn, &mismatched).unwrap();
 
     let found = library::suspicious_top_level(&conn, true).unwrap();
     let titles: Vec<&str> = found.iter().map(|row| row.file_id.as_deref().unwrap_or("")).collect();
     assert!(titles.contains(&"file-bad"), "tagged title must be suspicious");
     assert!(titles.contains(&"file-unmatched"), "unmatched must be suspicious");
+    assert!(titles.contains(&"file-mismatched"), "movie with episode numbers must be repaired");
     assert!(!titles.contains(&"file-good"), "complete row must be left alone");
 }
 

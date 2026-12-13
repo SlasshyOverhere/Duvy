@@ -133,12 +133,22 @@ fn similarity(a: &str, b: &str) -> f64 {
 /// Every candidate above the reasonable-match gate, best first, with a
 /// year bonus. A candidate whose year is nowhere near the wanted one must
 /// match the title exactly to be considered at all.
+///
+/// One exception: when the search returns exactly one year-compatible
+/// candidate of the wanted type, it is accepted even if its wording scores
+/// nothing against the query. A romanized anime title ("Takopii no
+/// Genzai") shares no token with its English release title ("Takopi's
+/// Original Sin"), yet TMDB and Cinemeta each return that one series for
+/// the romanized query. Rejecting it left the Cloud row with no TMDB/IMDb
+/// id, so the main source picker (which matches by id) never offered the
+/// Drive copy.
 fn ranked<'a>(
     items: &[&'a MetaPreview],
     title: &str,
     year: Option<i64>,
 ) -> Vec<&'a MetaPreview> {
     let mut scored: Vec<(f64, &MetaPreview)> = Vec::new();
+    let mut eligible: Vec<&MetaPreview> = Vec::new();
     for item in items {
         if item.name.trim().is_empty() {
             continue;
@@ -151,6 +161,7 @@ fn ranked<'a>(
         {
             continue;
         }
+        eligible.push(item);
         let mut score = sim * 10.0;
         match (year, item_year) {
             (Some(want), Some(got)) if want == got => score += 3.0,
@@ -161,6 +172,9 @@ fn ranked<'a>(
         if score >= 5.5 {
             scored.push((score, item));
         }
+    }
+    if scored.is_empty() && eligible.len() == 1 {
+        return eligible;
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.into_iter().map(|(_, item)| item).collect()
@@ -373,6 +387,30 @@ mod tests {
         let unrelated = [preview("Cooking Show", Some("2020"), "movie")];
         let refs: Vec<&MetaPreview> = unrelated.iter().collect();
         assert!(ranked(&refs, "The Matrix", Some(1999)).is_empty());
+    }
+
+    #[test]
+    fn a_lone_candidate_matches_despite_a_translated_title() {
+        // TMDB/Cinemeta return only this series for the romanized query;
+        // the titles share no token, so similarity alone scores it zero.
+        let items = [preview("Takopi's Original Sin", Some("2025"), "series")];
+        let refs: Vec<&MetaPreview> = items.iter().collect();
+        let best = ranked(&refs, "Takopii no Genzai", Some(2025))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(best.name, "Takopi's Original Sin");
+
+        // The same wording against a far-off year is still refused.
+        assert!(ranked(&refs, "Takopii no Genzai", Some(1999)).is_empty());
+
+        // Two dissimilar candidates stay ambiguous: neither is trusted.
+        let pair = [
+            preview("Takopi's Original Sin", Some("2025"), "series"),
+            preview("Cooking Show", Some("2025"), "series"),
+        ];
+        let refs: Vec<&MetaPreview> = pair.iter().collect();
+        assert!(ranked(&refs, "Takopii no Genzai", Some(2025)).is_empty());
     }
 
     #[test]

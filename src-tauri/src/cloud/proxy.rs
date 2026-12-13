@@ -32,10 +32,13 @@ const OPEN_END: u64 = u64::MAX;
 /// Drive. `len` is `None` when the Drive size is unknown (plain streaming).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpstreamSpec {
-    /// The Drive file id, or the URL when `url` is set.
+    /// The Drive file id, or the URL when `url` is set, or the file path
+    /// when `local` is set.
     pub(crate) source: String,
     /// A direct-link upstream: ranges are fetched from this URL instead of Drive.
     pub(crate) url: Option<String>,
+    /// A local-folder upstream: ranges are read from this file on disk.
+    pub(crate) local: Option<String>,
     /// Absolute first byte of the entry inside that file.
     pub(crate) start: u64,
     /// Entry length; `None` when the Drive size is unknown.
@@ -51,9 +54,22 @@ impl UpstreamSpec {
         Self {
             source: source.to_string(),
             url: None,
+            local: None,
             start: 0,
             len: size,
             content_type: String::new(),
+        }
+    }
+
+    /// A byte range of a file on this disk (a stored entry in a local zip).
+    pub(crate) fn local(path: &str, start: u64, len: Option<u64>, content_type: String) -> Self {
+        Self {
+            source: path.to_string(),
+            url: None,
+            local: Some(path.to_string()),
+            start,
+            len,
+            content_type,
         }
     }
 
@@ -68,6 +84,7 @@ impl UpstreamSpec {
         Self {
             source: url.to_string(),
             url: Some(url.to_string()),
+            local: None,
             start,
             len,
             content_type,
@@ -164,7 +181,11 @@ pub(crate) async fn start(
     state: &AppState,
     upstream: UpstreamSpec,
 ) -> Result<String, String> {
-    if let Some(url) = &upstream.url {
+    if let Some(path) = &upstream.local {
+        if !std::path::Path::new(path).is_file() {
+            return Err("That local archive file no longer exists.".into());
+        }
+    } else if let Some(url) = &upstream.url {
         super::ddl::parse_https_url(url)?;
     } else if !drive::valid_drive_id(&upstream.source) {
         return Err("That Cloud item has no usable Drive file id.".into());
@@ -466,6 +487,10 @@ async fn serve(
     if stopped.load(Ordering::Relaxed) {
         return;
     }
+    if upstream.local.is_some() {
+        serve_local(stream, upstream, range, head, stopped).await;
+        return;
+    }
     let size = upstream.len;
     let resolved = resolve_range(range, size);
     let requested = matches!(resolved, Resolved::Span(_));
@@ -634,6 +659,84 @@ async fn serve(
                 }
             }
             Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+/// Serves one entry-relative span straight from a local file. The size is
+/// always known (the indexed entry length), so framing matches `serve`.
+async fn serve_local(
+    stream: &mut TcpStream,
+    upstream: &UpstreamSpec,
+    range: Option<&str>,
+    head: bool,
+    stopped: &AtomicBool,
+) {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let size = upstream.len;
+    let requested = range.is_some();
+    let span = match resolve_range(range, size) {
+        Resolved::Invalid => {
+            let _ = write_unsatisfiable(stream, size).await;
+            return;
+        }
+        Resolved::Full => ByteRange {
+            start: 0,
+            end: size.map(|size| size.saturating_sub(1)).unwrap_or(0),
+        },
+        Resolved::Span(span) => span,
+    };
+    let Some(upstream_span) = upstream.map_span(span) else {
+        let _ = write_unsatisfiable(stream, size).await;
+        return;
+    };
+    let mime = content_type(upstream, None);
+    let mut headers = vec![
+        ("Content-Type".into(), mime),
+        ("Accept-Ranges".into(), "bytes".into()),
+        ("Content-Length".into(), span.len().to_string()),
+    ];
+    if requested {
+        let total = size.map(|size| size.to_string()).unwrap_or_else(|| "*".into());
+        headers.push((
+            "Content-Range".into(),
+            format!("bytes {}-{}/{total}", span.start, span.end),
+        ));
+    }
+    let status = if requested { 206 } else { 200 };
+    let reason = if requested { "Partial Content" } else { "OK" };
+    if head {
+        let _ = write_response(stream, status, reason, &headers, b"").await;
+        return;
+    }
+    if write_head(stream, status, reason, &headers).await.is_err() {
+        return;
+    }
+    let path = upstream.local.as_deref().unwrap_or_default();
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    if file.seek(std::io::SeekFrom::Start(upstream_span.start)).await.is_err() {
+        return;
+    }
+    let mut remaining = span.len();
+    let mut buffer = vec![0u8; 256 * 1024];
+    while remaining > 0 && !stopped.load(Ordering::Relaxed) {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        match file.read(&mut buffer[..want]).await {
+            Ok(0) => break,
+            Ok(read) => {
+                remaining -= read as u64;
+                let written =
+                    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(&buffer[..read])).await;
+                if !matches!(written, Ok(Ok(()))) {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }
@@ -954,6 +1057,7 @@ mod tests {
         UpstreamSpec {
             source: "file-1".into(),
             url: None,
+            local: None,
             start,
             len: Some(len),
             content_type: "video/x-matroska".into(),
@@ -1023,5 +1127,67 @@ mod tests {
         let plain = UpstreamSpec::whole("file-1", Some(10));
         assert_eq!(content_type(&plain, Some("video/mp4".into())), "video/mp4");
         assert_eq!(content_type(&plain, None), "application/octet-stream");
+    }
+
+    /// Serves one ranged request over a real loopback socket pair and reads
+    /// the whole response back.
+    async fn local_round_trip(
+        upstream: &UpstreamSpec,
+        range: Option<&str>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let spec = upstream.clone();
+        let range_owned = range.map(str::to_string);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let stopped = AtomicBool::new(false);
+            serve_local(&mut stream, &spec, range_owned.as_deref(), false, &stopped).await;
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        // The server closes when served; read to EOF.
+        loop {
+            match client.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+                Err(_) => break,
+            }
+        }
+        let _ = client.shutdown().await;
+        server.await.expect("server task");
+        String::from_utf8_lossy(&received).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_local_entry_range_streams_from_the_file() {
+        // Bytes 4..9 of the file are the "entry" (offset 4, length 5).
+        let path = std::env::temp_dir().join(format!(
+            "duvy-proxy-local-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"0123456789").expect("fixture");
+        let upstream = UpstreamSpec::local(
+            &path.to_string_lossy(),
+            4,
+            Some(5),
+            "video/x-matroska".into(),
+        );
+
+        let full = local_round_trip(&upstream, None).await;
+        assert!(full.starts_with("HTTP/1.1 200 OK"), "{full}");
+        assert!(full.ends_with("45678"), "{full}");
+
+        let ranged = local_round_trip(&upstream, Some("bytes=1-2")).await;
+        assert!(ranged.starts_with("HTTP/1.1 206"), "{ranged}");
+        assert!(ranged.contains("Content-Range: bytes 1-2/5"), "{ranged}");
+        assert!(ranged.ends_with("56"), "{ranged}");
+
+        let past_end = local_round_trip(&upstream, Some("bytes=9-")).await;
+        assert!(past_end.starts_with("HTTP/1.1 416"), "{past_end}");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

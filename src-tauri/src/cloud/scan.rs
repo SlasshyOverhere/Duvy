@@ -108,7 +108,7 @@ impl ScanState {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
 
@@ -120,11 +120,11 @@ impl ScanState {
         self.background.load(Ordering::SeqCst)
     }
 
-    fn set(&self, status: CloudScanStatus) {
+    pub(crate) fn set(&self, status: CloudScanStatus) {
         *super::lock(&self.status) = status;
     }
 
-    fn begin(&self, message: &str, background: bool) -> Result<ScanGuard<'_>, String> {
+    pub(crate) fn begin(&self, message: &str, background: bool) -> Result<ScanGuard<'_>, String> {
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -150,7 +150,7 @@ impl Default for ScanState {
     }
 }
 
-struct ScanGuard<'a> {
+pub(crate) struct ScanGuard<'a> {
     state: &'a ScanState,
 }
 
@@ -174,7 +174,7 @@ pub(crate) const VIDEO_EXT: &[&str] = &[
     "mkv", "mp4", "webm", "avi", "mov", "m4v", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "flv",
     "ogv", "3gp", "vob",
 ];
-const ARCHIVE_EXT: &[&str] = &["zip", "rar", "tar", "gz", "tgz", "7z", "bz2", "xz", "iso"];
+pub(crate) const ARCHIVE_EXT: &[&str] = &["zip", "rar", "tar", "gz", "tgz", "7z", "bz2", "xz", "iso"];
 const ARCHIVE_MIME: &[&str] = &[
     "application/zip",
     "application/x-zip-compressed",
@@ -195,7 +195,7 @@ pub(crate) enum FileKind {
     Other,
 }
 
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default()
@@ -307,7 +307,7 @@ fn summary(report: &CloudScanReport) -> String {
     )
 }
 
-fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message: &str) {
+pub(crate) fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message: &str) {
     let status = CloudScanStatus {
         running: true,
         background: scan.is_background(),
@@ -321,7 +321,7 @@ fn publish(app: &AppHandle, scan: &ScanState, report: &CloudScanReport, message:
     let _ = app.emit(EVENT, status);
 }
 
-fn emit_library(app: &AppHandle) {
+pub(crate) fn emit_library(app: &AppHandle) {
     let _ = app.emit(LIBRARY_EVENT, ());
 }
 
@@ -395,7 +395,7 @@ fn notify_detected(app: &AppHandle, detected: &[(String, bool)]) {
         .show();
 }
 
-fn publish_done(app: &AppHandle, scan: &ScanState, report: &CloudScanReport) {
+pub(crate) fn publish_done(app: &AppHandle, scan: &ScanState, report: &CloudScanReport) {
     let status = CloudScanStatus {
         running: false,
         background: scan.is_background(),

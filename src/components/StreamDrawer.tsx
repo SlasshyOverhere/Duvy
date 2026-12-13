@@ -82,7 +82,7 @@ export function StreamDrawer({
     episode?: number | null;
     imdbId?: string | null;
     tmdbId?: number | null;
-    title?: string;
+    title?: string | null;
     year?: number | null;
   } | null;
   onClose: () => void;
@@ -129,8 +129,8 @@ export function StreamDrawer({
         ? [{ key: `repo:${repo.url}`, name: repo.name, repoUrl: repo.url }]
         : [];
     });
-    // The viewer's own Drive copies lead the picker when they exist.
-    const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Google Drive" }] : [];
+    // The viewer's own copies (Drive and local folders) lead the picker.
+    const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Your copies" }] : [];
     return [...drive, ...addonTargets, ...scraperTargets];
   }, [installed, scrapers, request?.mediaType]);
   const signature = targets.map((target) => target.key).join("|");
@@ -141,6 +141,8 @@ export function StreamDrawer({
         request.season ?? "",
         request.episode ?? "",
         request.imdbId ?? "",
+        request.title ?? "",
+        request.year ?? "",
       ].join("|")
     : "";
 
@@ -238,7 +240,14 @@ export function StreamDrawer({
       );
       (key === "__drive"
         ? api.cloud
-            .streamsFor(request.id, request.imdbId, request.season, request.episode)
+            .streamsFor(
+              request.id,
+              request.imdbId,
+              request.season,
+              request.episode,
+              request.title,
+              request.year,
+            )
             .then((rows) => ({ rows: rows.map(cloudStreamOption), error: null }))
         : key.startsWith("repo:")
           ? loadRepoScrapers(key.slice("repo:".length))

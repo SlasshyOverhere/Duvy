@@ -54,22 +54,35 @@ pub(crate) async fn analyze(
     analyze_path(&source.path, &file.id, &file.name, password)
 }
 
-/// Re-downloads the archive and extracts one named entry into `out`.
-pub(crate) async fn extract_entry(
-    reader: &DriveReader<'_>,
+/// The same analysis over any range source (a local file for local folders).
+pub(crate) async fn analyze_from<R: RangeReader>(
+    reader: &R,
+    file_id: &str,
+    filename: &str,
+    file_size: u64,
+    password: Option<&str>,
+) -> Result<ArchiveAnalysis, String> {
+    if later_volume_hint(filename) {
+        return Err(MULTI_VOLUME_MESSAGE.into());
+    }
+    let source = download_archive(reader, file_size, &|| false).await?;
+    analyze_path(&source.path, file_id, filename, password)
+}
+
+/// The same extraction over any range source; the caller knows size and name.
+pub(crate) async fn extract_from<R: RangeReader>(
+    reader: &R,
+    archive_size: u64,
+    archive_name: &str,
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
-    let file = drive::file_meta(reader.state, reader.file_id).await?;
-    let file_size = file
-        .size
-        .ok_or_else(|| "Google Drive did not report the archive size.".to_string())?;
-    if later_volume_hint(&file.name) {
+    if later_volume_hint(archive_name) {
         return Err(MULTI_VOLUME_MESSAGE.into());
     }
-    let source = download_archive(reader, file_size, cancel).await?;
+    let source = download_archive(reader, archive_size, cancel).await?;
     extract_path(&source.path, entry, password, out)
 }
 
@@ -386,6 +399,7 @@ fn analyze_path(
 
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
+        local_path: None,
         filename: filename.to_string(),
         archive_format: "rar".into(),
         file_size_bytes: Some(file_size.min(i64::MAX as u64) as i64),

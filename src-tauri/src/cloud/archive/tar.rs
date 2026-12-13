@@ -42,9 +42,19 @@ pub(crate) async fn analyze(
     analyze_with(reader, &file.id, &file.name, size).await
 }
 
-/// Extracts one indexed entry into `out`.
-pub(crate) async fn extract_entry(
-    reader: &DriveReader<'_>,
+/// The same analysis over any range source (a local file for local folders).
+pub(crate) async fn analyze_from<R: RangeReader>(
+    reader: &R,
+    file_id: &str,
+    filename: &str,
+    file_size: u64,
+) -> Result<ArchiveAnalysis, String> {
+    analyze_with(reader, file_id, filename, file_size).await
+}
+
+/// The same extraction over any range source.
+pub(crate) async fn extract_from<R: RangeReader>(
+    reader: &R,
     entry: &IndexedEntry,
     out: &mut (dyn std::io::Write + Send),
 ) -> Result<(), String> {
@@ -150,6 +160,7 @@ async fn analyze_with<R: RangeReader>(
 
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
+        local_path: None,
         filename: filename.to_string(),
         archive_format: archive_format.into(),
         file_size_bytes: Some(file_size.min(i64::MAX as u64) as i64),

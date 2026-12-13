@@ -10,6 +10,7 @@ import {
   airOrder,
   episodeCode,
   episodesUpTo,
+  firstRegularEpisode,
   formatRuntimeForDisplay,
   mediaStatusLabel,
   placeholderGradient,
@@ -77,14 +78,9 @@ function Thumb({
   );
 }
 
-/** The first episode of the default season, so Specials never lead. */
+/** The first regular episode, so Specials never lead. */
 function firstEpisode(details: Details): Video | null {
-  const season = firstSeason(details);
-  return (
-    details.videos
-      .filter((video) => (video.season ?? 1) === season)
-      .sort((a, b) => (a.episode ?? a.number ?? 0) - (b.episode ?? b.number ?? 0))[0] ?? null
-  );
+  return firstRegularEpisode(details.videos) ?? null;
 }
 
 /** The row that opened this page holds the hero: name, art, year, rating, blurb. */
@@ -388,11 +384,15 @@ export function DetailsView({
         candidate.season === seriesProgress?.season &&
         (candidate.episode ?? candidate.number) === seriesProgress?.episode,
     );
-    const start = at < 0 ? 0 : at;
+    // With no progress to resume, Play means the first regular episode:
+    // the queue sorts specials (season 0) first, so taking its head made
+    // Play open S00E01 on shows whose catalogue lists a special first.
     const video =
-      playable.slice(start).find((candidate) => !done(candidate)) ??
-      playable[0] ??
-      firstEpisode(details);
+      at < 0
+        ? (firstEpisode(details) ?? playable[0] ?? queue[0] ?? null)
+        : (playable.slice(at).find((candidate) => !done(candidate)) ??
+          playable[0] ??
+          firstEpisode(details));
     const entry = video ? progressFor(buildSession(details, video).key) : undefined;
     return {
       video,
@@ -588,12 +588,13 @@ export function DetailsView({
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
           tmdbId: details.tmdbId,
+          // Title/year let Drive copies match even when this metadata
+          // carries no TMDB/IMDb id (an anime addon's `kitsu:` id).
           title: details.name,
-          year: (() => {
-            const raw = details.year ?? details.releaseInfo?.slice(0, 4) ?? "";
-            const parsed = Number.parseInt(raw, 10);
-            return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-          })(),
+          year:
+            details.year && /^\d{4}/.test(details.year)
+              ? Number(details.year.slice(0, 4))
+              : null,
         }
       : null;
 

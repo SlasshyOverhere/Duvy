@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod drive;
 pub mod enrich;
 pub mod library;
+pub mod local;
 pub mod oauth;
 pub mod parse;
 pub mod playback;

@@ -57,6 +57,14 @@ export interface CloudFolder {
   lastScanned?: number | null;
 }
 
+/** A tracked folder on this computer, indexed like a Drive folder. */
+export interface LocalFolder {
+  id: number;
+  path: string;
+  name: string;
+  lastScanned?: number | null;
+}
+
 /** One background event (scan finished, failures) kept for later review. */
 export interface CloudNotification {
   id: number;
@@ -180,11 +188,13 @@ export interface CloudStream {
   title: string;
 }
 
-/** One Drive copy of a title, offered in the main Duvy source picker. */
+/** One Cloud copy of a title (Drive or local folder), offered in the source picker. */
 export interface CloudDriveSource {
   cloudId: number;
   label: string;
   sizeBytes?: number | null;
+  /** "drive" or "local": where this copy lives. */
+  kind?: string;
 }
 
 /** The stages a deflated archive entry goes through before playback. */
@@ -246,10 +256,13 @@ export function isCloudMediaWatched(
   );
 }
 
-/** "S01E02" for an episode, empty for anything without both numbers. */
+/** "S01E02" for an episode, empty for anything else. A movie row left
+ * with stray season/episode numbers by an old misparse must not wear
+ * them as a subtitle ("2020 · S01E265"). */
 export function cloudEpisodeCode(
-  media: Pick<CloudMedia, "seasonNumber" | "episodeNumber">,
+  media: Pick<CloudMedia, "mediaType" | "seasonNumber" | "episodeNumber">,
 ): string {
+  if (media.mediaType !== "tvepisode") return "";
   const season = media.seasonNumber;
   const episode = media.episodeNumber;
   if (season == null || episode == null) return "";

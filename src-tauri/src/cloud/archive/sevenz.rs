@@ -34,19 +34,27 @@ pub(crate) async fn analyze(
     analyze_with(reader, &file.id, &file.name, file_size, password).await
 }
 
-/// Extracts one indexed 7z entry into `out`, decoding the archive sequentially.
-pub(crate) async fn extract_entry(
-    reader: &DriveReader<'_>,
+/// The same analysis over any range source (a local file for local folders).
+pub(crate) async fn analyze_from<R: RangeReader>(
+    reader: &R,
+    file_id: &str,
+    filename: &str,
+    file_size: u64,
+    password: Option<&str>,
+) -> Result<ArchiveAnalysis, String> {
+    analyze_with(reader, file_id, filename, file_size, password).await
+}
+
+/// The same extraction over any range source; the caller knows the size.
+pub(crate) async fn extract_from<R: RangeReader>(
+    reader: &R,
+    archive_size: u64,
     entry: &IndexedEntry,
     password: Option<&str>,
     out: &mut (dyn Write + Send),
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
-    let file = drive::file_meta(reader.state, reader.file_id).await?;
-    let file_size = file
-        .size
-        .ok_or_else(|| "Google Drive did not report the archive size.".to_string())?;
-    extract_entry_with(reader, file_size, entry, password, out, cancel).await
+    extract_entry_with(reader, archive_size, entry, password, out, cancel).await
 }
 
 async fn analyze_with<R: RangeReader>(
@@ -64,6 +72,7 @@ async fn analyze_with<R: RangeReader>(
     let (indexed, skipped) = plan_entries(&archive.files)?;
     let record = ZipArchiveRecord {
         zip_file_id: file_id.to_string(),
+        local_path: None,
         filename: filename.to_string(),
         archive_format: "7z".into(),
         file_size_bytes: Some(file_size.min(i64::MAX as u64) as i64),

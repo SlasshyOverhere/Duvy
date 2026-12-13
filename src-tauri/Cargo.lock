@@ -1083,6 +1083,7 @@ name = "duvy"
 version = "0.1.18"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "keyring",
  "libmpv2",
  "rand",

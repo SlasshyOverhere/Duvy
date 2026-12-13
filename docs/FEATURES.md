@@ -57,7 +57,7 @@ Legend: **Done** works in the beta · **Partial** works but is narrower · **Pla
 | P2P / torrent streaming | **Removed** | No local engine. Torrent rows play through a debrid account only |
 | Debrid | **Done** | Real-Debrid, AllDebrid, Premiumize and TorBox keys; link unrestricting; torrent packs play the requested file; no debrid cloud browser (the Drive Cloud section is separate) or rule engine |
 | Media servers (Jellyfin, Emby) | **Done** | Sign-in, library browse, artwork and direct playback; progress stays local |
-| Cloud (Google Drive) | **Done** | Optional section: Drive connect (direct loopback sign-in, broker opt-in), tracked folders, plain videos and ZIP/RAR/TAR/TGZ/7z archives, direct-link libraries, downloads, smart collections and delete-from-Drive; resume at 93% |
+| Cloud (Google Drive) | **Done** | Optional section: Drive connect (direct loopback sign-in, broker opt-in), tracked folders, plain videos and ZIP/RAR/TAR/TGZ/7z archives, direct-link libraries, downloads, smart collections and delete-from-Drive; resume at 93%. Tracked local folders (Cloud settings) index plain videos and archives on disk the same way; matched copies appear in the main source picker beside Drive copies |
 | Downloads (Cloud) | **Done** | Drive and direct-link files download to a local folder with progress, cancel and per-job cleanup |
 | Downloads / offline (main-app streams) | **Planned** | Nothing is stored on disk for offline playback of addon streams yet (see ROADMAP DL-01) |
 
