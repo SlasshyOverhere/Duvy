@@ -1716,8 +1716,17 @@ pub async fn player_open(
     // The slot is not held across the spawn: every other player command would
     // block behind it.
     let previous = crate::player_slot(&state).take();
-    // The old core is told to quit before the next one takes the window; its
-    // teardown is asynchronous, so nothing here waits on it.
+    // Capture the warm core BEFORE the previous handle is killed and dropped:
+    // the slot is empty from here on, so looking it up afterwards always
+    // misses and spawns a second mpv onto the same surface, leaving the
+    // first core's last frame painted over the new picture. A stopped
+    // play's core stays parked in the slot for exactly this.
+    let warm = match &previous {
+        Some(player) => Some(player.core_handle()),
+        None => state.player.take_warm(),
+    };
+    // Stop the old play (not the core): its final save lands and mpv clears
+    // the file, ready for the warm core's next loadfile below.
     if let Some(mut previous) = previous {
         previous.kill();
     }
@@ -1729,16 +1738,35 @@ pub async fn player_open(
     if let Some(host) = host {
         crate::refit_webview(host);
     }
-    // Warm core: reuse the previous player core when one is live, so a
-    // source/episode switch is a loadfile, not a cold respawn.
-    let core = {
-        let guard = crate::player_slot(&state);
-        guard.as_ref().map(|player| player.core_handle())
-    };
-    let player = match (core.and_then(|core| core.open(&request).ok()), host) {
-        (Some(player), _) => Ok(player),
-        (None, host) => match crate::player::Core::create(app.clone(), &settings, host) {
-            Ok(core) => core.open(&request),
+    // Warm core: reuse the captured core when one is live, so a
+    // source/episode switch is a loadfile, not a cold respawn. A failed
+    // warm open retires that core (quitting mpv frees the surface) before
+    // a fresh one is created, so two instances never share the window.
+    let player = match warm {
+        Some(core) => match core.open(&request) {
+            Ok(player) => Ok(player),
+            Err(error) => {
+                core.retire();
+                match crate::player::Core::create(app.clone(), &settings, host) {
+                    Ok(fresh) => match fresh.open(&request) {
+                        Ok(player) => Ok(player),
+                        Err(_) => {
+                            fresh.retire();
+                            Err(error)
+                        }
+                    },
+                    Err(_) => Err(error),
+                }
+            }
+        },
+        None => match crate::player::Core::create(app.clone(), &settings, host) {
+            Ok(core) => match core.open(&request) {
+                Ok(player) => Ok(player),
+                Err(error) => {
+                    core.retire();
+                    Err(error)
+                }
+            },
             Err(error) => Err(error),
         },
     };
@@ -1759,6 +1787,9 @@ pub async fn player_open(
     // Frames cached for the previous source are meaningless now.
     crate::frame::clear();
     let snapshot = player.snapshot();
+    // Park the core before the handle lands in the slot, so it survives a
+    // later stop (which drops the Player) for the next warm open.
+    state.player.park_warm(player.core_handle());
     *crate::player_slot(&state) = Some(player);
     Ok(snapshot)
 }
@@ -1842,7 +1873,13 @@ pub async fn player_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(
     let stopped = player.is_some();
     let generation = player.as_ref().map(Player::generation).unwrap_or(0);
     if let Some(mut player) = player {
+        let core = player.core_handle();
         player.kill();
+        // Keep the core warm for the next play: dropping the last handle
+        // here used to orphan the mpv instance in its threads, and the next
+        // open spawned a second core onto the same surface, leaving this
+        // play's last frame frozen over the new picture.
+        state.player.park_warm(core);
     }
     // Hand the window and the screen back now, so a playback started meanwhile
     // is not wiped by a late close.

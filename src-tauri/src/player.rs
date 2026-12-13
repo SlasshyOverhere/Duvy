@@ -1054,6 +1054,17 @@ impl Core {
             app: self.app.clone(),
         })
     }
+
+    /// End this core for good: clear the current play and quit mpv so its
+    /// surface is freed before any replacement core is created. Without the
+    /// quit, the instance outlives its handles in the event/ticker threads
+    /// and keeps its last frame painted over the new core's picture.
+    pub fn retire(self: &Arc<Self>) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+        let _ = self.mpv.command("quit", &[]);
+    }
 }
 
 impl Player {

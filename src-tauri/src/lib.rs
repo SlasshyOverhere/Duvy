@@ -30,7 +30,7 @@ mod trakt;
 mod updates;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 use tauri::Emitter;
 use tauri::Manager;
@@ -513,6 +513,10 @@ pub(crate) fn player_is_live(app: &tauri::AppHandle) -> bool {
 /// once, and from then on the slot hands out its guard like any other.
 pub struct PlayerSlot {
     core: Mutex<Option<player::Player>>,
+    /// The live mpv core, kept after its Player handle stops so the next
+    /// open reuses the same instance instead of spawning a second one onto
+    /// the same surface (which leaves the first core's last frame painted).
+    warm: Mutex<Option<Arc<player::Core>>>,
     healed: AtomicBool,
     /// An open in progress, so two IPC calls cannot spawn two cores.
     opening: AtomicBool,
@@ -522,8 +526,26 @@ impl PlayerSlot {
     pub fn new() -> Self {
         Self {
             core: Mutex::new(None),
+            warm: Mutex::new(None),
             healed: AtomicBool::new(false),
             opening: AtomicBool::new(false),
+        }
+    }
+
+    /// Keep this core for the next open. Replaces any parked core, whose
+    /// instance the caller has already retired or stopped.
+    pub fn park_warm(&self, core: Arc<player::Core>) {
+        match self.warm.lock() {
+            Ok(mut guard) => *guard = Some(core),
+            Err(poisoned) => *poisoned.into_inner() = Some(core),
+        }
+    }
+
+    /// Take the parked core back for reuse.
+    pub fn take_warm(&self) -> Option<Arc<player::Core>> {
+        match self.warm.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
         }
     }
 
