@@ -551,6 +551,8 @@ export function Hero({
   const paused = hovered || focused || held;
   // Nuvio-style meta lines: type/genre/runtime/year, then status/rating/lang.
   const heroYear = item.releaseInfo?.match(/\d{4}/)?.[0] ?? null;
+  const heroYearNum = heroYear ? Number(heroYear) : null;
+  const heroIsFuture = heroYearNum !== null && heroYearNum > new Date().getFullYear();
   const heroDetailLine = [
     item.type === "series"
       ? "Series"
@@ -560,18 +562,28 @@ export function Hero({
           ? item.type[0].toUpperCase() + item.type.slice(1)
           : null,
     item.genres?.[0] ?? null,
-    runtimeLabel(item.runtime)?.replace(/(\d+) min$/, "$1m") ?? null,
+    // Speculative runtimes on unreleased titles are made up; leave them out.
+    heroIsFuture ? null : (runtimeLabel(item.runtime)?.replace(/(\d+) min$/, "$1m") ?? null),
     heroYear,
   ].filter(Boolean) as string[];
   const heroStatus =
     item.status?.trim().toUpperCase() ||
-    (item.type === "series"
-      ? /\d{4}\D+\d{4}/.test(item.releaseInfo ?? "")
-        ? "Ended"
-        : "Ongoing"
-      : item.type === "movie"
-        ? "Released"
-        : null);
+    (heroIsFuture
+      ? "Coming Soon"
+      : item.type === "series"
+        ? /\d{4}\D+\d{4}/.test(item.releaseInfo ?? "")
+          ? "Ended"
+          : "Ongoing"
+        : item.type === "movie" && heroYearNum !== null && heroYearNum < new Date().getFullYear()
+          ? "Released"
+          : null);
+  // A lone derived pill reads as fake; the line earns its place with a
+  // certification, a rating, or a language alongside it.
+  const heroShowStatusRow = Boolean(
+    item.certification ||
+      item.imdbRating ||
+      (heroStatus && item.originalLanguage),
+  );
   // Bumped whenever the rotation clock restarts, to replay the dot fill.
   const [run, setRun] = useState(0);
   // The outgoing artwork stays under the incoming one so the crossfade never
@@ -678,7 +690,7 @@ export function Hero({
                   ))}
                 </div>
               ) : null}
-              {item.certification || heroStatus || item.imdbRating || item.originalLanguage ? (
+              {heroShowStatusRow ? (
                 <div className="hero-meta-row hero-meta-row-2">
                   {item.certification || heroStatus ? (
                     <span className="hero-status-pill">
