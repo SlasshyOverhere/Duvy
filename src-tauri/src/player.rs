@@ -1804,13 +1804,6 @@ fn end_stream(app: &AppHandle, play: &PlayState, _mpv: &Mpv, reason: &str) {
     let _ = app.emit("player:ended", reason.to_string());
 }
 
-/// The tail every exit path shares. The core keeps running for the next
-/// open; only the slot is given back, and only if this play still owns it.
-fn close(app: &AppHandle, snapshot: &Arc<Mutex<Snapshot>>, _stop: &AtomicBool) {
-    let _ = app;
-    let _ = snapshot;
-}
-
 fn as_double(data: &PropertyData) -> Option<f64> {
     match data {
         PropertyData::Double(value) => Some(*value),
