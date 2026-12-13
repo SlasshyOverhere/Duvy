@@ -517,7 +517,7 @@ select {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  top: 16px;
+  top: 26px;
   width: min(400px, 42vw);
   display: flex;
   align-items: center;

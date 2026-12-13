@@ -136,10 +136,8 @@ export function SearchView({ query }: { query?: string }) {
     return () => window.clearTimeout(timer);
   }, [value, activeQuery, ime]);
 
-  useEffect(() => {
-    input.current?.focus();
-  }, []);
-
+  // No mount autofocus: arriving from the top search box keeps focus there,
+  // so typing continues in the box the user clicked.
   useEffect(() => {
     if (!activeQuery) {
       setResults([]);

@@ -5,7 +5,6 @@ import { Icon, IconButton, type IconName } from "./ui";
 
 const RAIL: { route: Route; label: string; icon: IconName }[] = [
   { route: { name: "home" }, label: "Home", icon: "home" },
-  { route: { name: "search" }, label: "Search", icon: "search" },
   { route: { name: "library" }, label: "Library", icon: "library" },
   { route: { name: "watched" }, label: "Watched", icon: "calendar" },
   { route: { name: "addons" }, label: "Addons", icon: "puzzle" },
@@ -75,10 +74,17 @@ export function TopBar() {
     useApp();
   const [text, setText] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const liveTimer = useRef<number | undefined>(undefined);
 
+  // The search page's own box drives the route on submit; while the top box
+  // holds focus it is the source of truth, so syncing would trim mid-word.
   useEffect(() => {
-    if (route.name === "search") setText(route.query ?? "");
+    if (route.name === "search" && document.activeElement !== searchRef.current) {
+      setText(route.query ?? "");
+    }
   }, [route]);
+
+  useEffect(() => () => window.clearTimeout(liveTimer.current), []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -134,7 +140,24 @@ export function TopBar() {
         <input
           ref={searchRef}
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          // Clicking the top box is the search button: it opens the search
+          // page, and typing there searches live (debounced, links excluded).
+          onFocus={() => {
+            if (route.name !== "search") {
+              navigate({ name: "search", query: text.trim() || undefined });
+            }
+          }}
+          onChange={(event) => {
+            const next = event.target.value;
+            setText(next);
+            window.clearTimeout(liveTimer.current);
+            const query = next.trim();
+            if (!query.includes("://")) {
+              liveTimer.current = window.setTimeout(() => {
+                navigate({ name: "search", query: query || undefined });
+              }, 250);
+            }
+          }}
           placeholder="Search or paste link"
           aria-label="Search or paste link"
           spellCheck={false}
