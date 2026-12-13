@@ -1834,7 +1834,7 @@ button.pill:hover {
 .hero-pager {
   position: absolute;
   right: 28px;
-  bottom: 80px;
+  bottom: 56px;
   z-index: 4;
   display: flex;
   align-items: center;
