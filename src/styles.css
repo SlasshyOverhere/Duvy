@@ -1611,34 +1611,6 @@ button.pill:hover {
   -webkit-box-orient: vertical;
 }
 
-.continue-play {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  z-index: 3;
-  width: 56px;
-  height: 56px;
-  display: grid;
-  place-items: center;
-  border: 2px solid rgba(255, 255, 255, 0.9);
-  border-radius: 50%;
-  background: rgba(0, 0, 0, 0.25);
-  color: #ffffff;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.2s var(--ease);
-}
-
-.continue-play svg {
-  margin-left: 3px;
-}
-
-.continue-card:hover .continue-play,
-.continue-card:focus-visible .continue-play {
-  opacity: 1;
-}
-
 .continue-hover {
   justify-content: flex-end;
   padding-bottom: 30px;

@@ -485,9 +485,6 @@ export function ContinueCard({
             />
           ) : null}
           <span className="continue-veil" />
-          <span className="continue-play" aria-hidden="true">
-            <Icon name="play" size={24} />
-          </span>
           {airs ? <span className="continue-air">{airs}</span> : null}
           <span className="continue-hover">
             {logo && !logoFailed ? (
