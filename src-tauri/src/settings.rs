@@ -30,6 +30,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// How many addon catalogs to place on the home screen.
     pub home_rows_limit: i64,
+    /// Interface zoom percentage (75-175).
+    pub interface_zoom: i64,
     /// Remember playback position and surface a Continue Watching row.
     pub track_progress: bool,
     /// Open playback in a dedicated mpv window (the only renderer in v0.1).
@@ -74,6 +76,7 @@ impl Default for Settings {
             seek_step: 10,
             reduce_motion: false,
             home_rows_limit: 8,
+            interface_zoom: 100,
             track_progress: true,
             player_window: "mpv".into(),
             nuvio_auto_sync: true,
@@ -145,6 +148,7 @@ impl Settings {
         }
         self.seek_step = self.seek_step.clamp(1, 600);
         self.home_rows_limit = self.home_rows_limit.clamp(1, 24);
+        self.interface_zoom = self.interface_zoom.clamp(75, 175);
         // Megabyte maths in the player multiplies these by up to 1024.
         self.buffer_forward_value = self.buffer_forward_value.clamp(1, 65_536);
         self.buffer_backward_value = self.buffer_backward_value.clamp(1, 65_536);

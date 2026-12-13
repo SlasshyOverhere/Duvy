@@ -1,5 +1,5 @@
 import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
-import { TopBar } from "./components/Shell";
+import { Rail, TopBar } from "./components/Shell";
 import { ResizeEdges, WindowControls } from "./components/TitleBar";
 import { isBrowserPreview } from "./lib/bridge";
 import { StoreProvider, useApp } from "./lib/store";
@@ -22,6 +22,7 @@ const WatchedView = lazy(() => import("./views/Watched").then((m) => ({ default:
 const SettingsView = lazy(() =>
   import("./views/Settings").then((m) => ({ default: m.SettingsView })),
 );
+const AddonsView = lazy(() => import("./views/Addons").then((m) => ({ default: m.AddonsPage })));
 const CloudView = lazy(() =>
   import("./views/cloud/CloudShell").then((m) => ({ default: m.CloudShell })),
 );
@@ -224,6 +225,7 @@ function Screen() {
         </p>
       ) : null}
       <div className="shell">
+        <Rail />
         <div className="main">
           <TopBar />
           <main className="view" id="content" tabIndex={-1} ref={mainRef} key={viewKey}>
@@ -234,6 +236,7 @@ function Screen() {
                 {route.name === "library" ? <LibraryView /> : null}
                 {route.name === "watched" ? <WatchedView /> : null}
                 {route.name === "settings" ? <SettingsView section={route.section} /> : null}
+                {route.name === "addons" ? <AddonsView /> : null}
                 {route.name === "details" ? <DetailsView id={route.id} type={route.type} preview={route.preview} /> : null}
                 {route.name === "person" ? <PersonView id={route.id} /> : null}
                 {route.name === "cloud" ? (

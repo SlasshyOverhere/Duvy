@@ -38,6 +38,7 @@ export type Route =
   | { name: "library" }
   | { name: "watched" }
   | { name: "settings"; section?: string }
+  | { name: "addons" }
   | { name: "details"; id: string; type: string; preview?: MetaPreview }
   | { name: "person"; id: number }
   | { name: "cloud"; section?: string }
@@ -190,6 +191,7 @@ const ROUTE_NAMES = new Set<Route["name"]>([
   "person",
   "cloud",
   "player",
+  "addons",
 ]);
 
 /** History state can be missing or junk after a restore; never render a blank route. */
@@ -810,7 +812,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!settings) return;
     document.documentElement.dataset.accent = settings.accent;
     document.documentElement.dataset.motion = settings.reduceMotion ? "reduced" : "full";
-  }, [settings?.accent, settings?.reduceMotion]);
+    const zoom = settings.interfaceZoom;
+    document.documentElement.style.zoom =
+      typeof zoom === "number" && zoom > 0 && zoom !== 100 ? `${zoom}%` : "";
+  }, [settings?.accent, settings?.reduceMotion, settings?.interfaceZoom]);
 
 
   // Keep Stremio and Nuvio in step with the phone and the official apps: once

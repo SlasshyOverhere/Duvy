@@ -228,6 +228,7 @@ export interface Settings {
   seekStep: number;
   reduceMotion: boolean;
   homeRowsLimit: number;
+  interfaceZoom: number;
   trackProgress: boolean;
   playerWindow: string;
   nuvioAutoSync: boolean;

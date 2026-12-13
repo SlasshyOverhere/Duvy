@@ -32,50 +32,66 @@ type Section = {
 const SECTIONS: Section[] = [
   {
     id: "general",
-    label: "General",
+    label: "Interface",
     icon: "sliders",
-    group: "App",
-    blurb: "Accent, motion and the language your media plays in.",
-    keywords: "accent colour color theme appearance motion animation density rows language audio subtitle reduce",
+    group: "Preferences",
+    blurb: "Accent, motion, zoom and how Home is laid out.",
+    keywords: "interface accent colour color theme appearance motion animation zoom rows home reduce",
   },
   {
-    id: "playback",
-    label: "Playback",
-    icon: "play",
-    group: "Playback",
-    blurb: "How playback remembers your place and moves between episodes.",
-    keywords:
-      "player quality 4k 1080p source order sort size biggest addon hardware decoding resume next episode skip seek buffer memory ram forward backward cache auto-skip",
+    id: "content",
+    label: "Content",
+    icon: "sources",
+    group: "Preferences",
+    blurb: "Reorder stream addons and pick how sources are ordered.",
+    keywords: "content organize streams order drag reorder presets board search filter source sort biggest addon",
   },
   {
-    id: "addons",
-    label: "Addons",
-    icon: "puzzle",
-    group: "Connections",
-    blurb: "Catalogs, metadata and streams come from the addons you install.",
-    keywords: "addon install url stremio protocol catalog stream manifest enable disable remove configure refresh move reorder",
-  },
-  {
-    id: "servers",
-    label: "Media servers",
-    icon: "tv",
-    group: "Connections",
-    blurb: "Jellyfin and Emby libraries on your own network.",
-    keywords: "jellyfin emby server library login address username password sign in",
+    id: "player",
+    label: "Player",
+    icon: "subtitle",
+    group: "Preferences",
+    blurb: "Subtitle and audio language for playback.",
+    keywords: "player subtitles audio language tracks subtitle",
   },
   {
     id: "integrations",
     label: "Integrations",
     icon: "key",
-    group: "Connections",
+    group: "Preferences",
     blurb: "TMDB artwork, Trakt history and debrid accounts.",
     keywords: "tmdb key trakt debrid real-debrid real debrid alldebrid premiumize torbox api key api client secret client id account scrobble",
+  },
+  {
+    id: "addons",
+    label: "Addons",
+    icon: "puzzle",
+    group: "Preferences",
+    blurb: "Catalogs, metadata and streams come from the addons you install.",
+    keywords: "addon install url stremio protocol catalog stream manifest enable disable remove configure refresh move reorder",
+  },
+  {
+    id: "playback",
+    label: "Playback and app",
+    icon: "play",
+    group: "This device",
+    blurb: "How playback remembers your place and moves between episodes.",
+    keywords:
+      "playback app player quality 4k 1080p source order sort size biggest addon hardware decoding resume next episode skip seek buffer memory ram forward backward cache auto-skip",
+  },
+  {
+    id: "servers",
+    label: "Streaming",
+    icon: "tv",
+    group: "This device",
+    blurb: "Jellyfin and Emby libraries on your own network.",
+    keywords: "streaming jellyfin emby server library login address username password sign in",
   },
   {
     id: "sync",
     label: "Sync",
     icon: "cloud",
-    group: "Connections",
+    group: "Account",
     blurb: "Keep progress and library in step across your devices.",
     keywords: "nuvio cloud stremio account sync profile backup email password sign in login sign out",
   },
@@ -93,25 +109,11 @@ const SECTIONS: Section[] = [
     icon: "lock",
     group: "System",
     blurb: "Local log only. Nothing leaves this machine.",
-    keywords:
-      "privacy local log diagnostics data",
+    keywords: "privacy local log diagnostics data",
   },
-  // Build-only, so a release never ships a panel that does nothing.
-  ...(import.meta.env.DEV
-    ? [
-        {
-          id: "developer",
-          label: "Developer",
-          icon: "monitor" as IconName,
-          group: "System",
-          blurb: "Build-only tools. Nothing here exists in a release.",
-          keywords: "developer dev debug onboarding preview first run test",
-        },
-      ]
-    : []),
 ];
 
-const NAV_GROUPS = ["App", "Playback", "Connections", "System"];
+const NAV_GROUPS = ["Preferences", "This device", "Account", "System"];
 
 const knownSection = (id?: string) => SECTIONS.some((item) => item.id === id);
 
@@ -427,6 +429,140 @@ function Segmented<T extends string>({
   );
 }
 
+function ContentSection() {
+  const { addons, refreshAddons, settings, saveSettings, notify } = useApp();
+  const [tab, setTab] = useState<"board" | "search" | "streams">("streams");
+  const [dragUrl, setDragUrl] = useState<string | null>(null);
+  const [overUrl, setOverUrl] = useState<string | null>(null);
+  if (!settings) return null;
+  const rows = addons.filter((addon) =>
+    tab === "streams"
+      ? addon.resources.includes("stream")
+      : tab === "board"
+        ? addon.resources.includes("catalog")
+        : addon.catalogs.some((catalog) =>
+            catalog.extra.some((extra) => extra.name === "search"),
+          ),
+  );
+  const fail = (e: unknown) =>
+    notify(e instanceof Error ? e.message : "Could not save that change", "error");
+  const reorder = async (targetUrl: string) => {
+    if (!dragUrl || dragUrl === targetUrl) return;
+    const from = addons.findIndex((addon) => addon.url === dragUrl);
+    const to = addons.findIndex((addon) => addon.url === targetUrl);
+    if (from < 0 || to < 0) return;
+    try {
+      await api.addons.move(dragUrl, to - from);
+      await refreshAddons();
+    } catch (e) {
+      fail(e);
+    }
+    setDragUrl(null);
+    setOverUrl(null);
+  };
+  const toggleAddon = async (url: string, enabled: boolean) => {
+    try {
+      await api.addons.setEnabled(url, enabled);
+      await refreshAddons();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  return (
+    <>
+      <Card
+        title="Organize content"
+        description="Stream addons can be reordered by dragging them; the order is used everywhere sources are listed."
+      >
+        <div className="content-tabs" role="tablist" aria-label="Organize content">
+          {(["board", "search", "streams"] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={tab === value}
+              className={tab === value ? "is-active" : ""}
+              onClick={() => setTab(value)}
+            >
+              {value.charAt(0).toUpperCase() + value.slice(1)}
+            </button>
+          ))}
+        </div>
+        <div className="content-list">
+          {rows.length === 0 ? (
+            <p className="addon-count">No addons match this tab.</p>
+          ) : (
+            rows.map((addon) => (
+              <div
+                key={addon.url}
+                className={`content-row${overUrl === addon.url ? " is-over" : ""}`}
+                draggable
+                onDragStart={() => setDragUrl(addon.url)}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setOverUrl(addon.url);
+                }}
+                onDragLeave={() => setOverUrl((value) => (value === addon.url ? null : value))}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  void reorder(addon.url);
+                }}
+                onDragEnd={() => {
+                  setDragUrl(null);
+                  setOverUrl(null);
+                }}
+              >
+                <span className="drag-handle" title="Drag to reorder" aria-hidden="true" />
+                {addon.logo ? (
+                  <img className="content-logo" src={addon.logo} alt="" />
+                ) : (
+                  <Icon name="puzzle" size={26} />
+                )}
+                <span className="content-name">{addon.name}</span>
+                <Toggle
+                  checked={addon.enabled}
+                  label={`${addon.enabled ? "Disable" : "Enable"} ${addon.name}`}
+                  onChange={(value) => void toggleAddon(addon.url, value)}
+                />
+              </div>
+            ))
+          )}
+        </div>
+      </Card>
+
+      <Card title="Filter streams" description="How sources are ordered when you pick a stream.">
+        <h3 className="settings-subhead">Your Presets</h3>
+        <Row
+          title="Biggest first"
+          description="Largest file from every addon at the top."
+          control={
+            <Toggle
+              checked={settings.sourceSort !== "addon"}
+              label="Biggest first"
+              onChange={(value) => {
+                if (value) void saveSettings({ sourceSort: "size" });
+              }}
+            />
+          }
+        />
+        <Row
+          title="Addon order"
+          description="Keep each addon's own order."
+          control={
+            <Toggle
+              checked={settings.sourceSort === "addon"}
+              label="Addon order"
+              onChange={(value) => {
+                if (value) void saveSettings({ sourceSort: "addon" });
+              }}
+            />
+          }
+        />
+      </Card>
+    </>
+  );
+}
+
 export function SettingsView({ section }: { section?: string }) {
   const { settings, saveSettings, notify, playRequest } = useApp();
   // A deep link can name a section this build does not have, so fall back
@@ -648,10 +784,29 @@ export function SettingsView({ section }: { section?: string }) {
                     />
                   }
                 />
+                <Row
+                  title="Interface zoom"
+                  description="Scales the whole interface. 100% is the default size."
+                  control={
+                    <Range
+                      label="Interface zoom"
+                      min={75}
+                      max={175}
+                      step={25}
+                      value={settings.interfaceZoom}
+                      suffix="%"
+                      onChange={(value) => update({ interfaceZoom: value })}
+                    />
+                  }
+                />
               </Card>
+            </>
+          ) : null}
 
+          {tab === "player" ? (
+            <>
               <Card
-                title="Language"
+                title="Subtitles"
                 description="The preferred track when a title offers more than one."
               >
                 <div className="field-grid settings-fields">
@@ -669,6 +824,8 @@ export function SettingsView({ section }: { section?: string }) {
               </Card>
             </>
           ) : null}
+
+          {tab === "content" ? <ContentSection /> : null}
 
           {tab === "playback" ? (
             <>

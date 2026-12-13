@@ -611,6 +611,15 @@ function LocalScrapersPanel() {
   );
 }
 
+/** Full-width addons page (rail route); AddonsPanel is the same body. */
+export function AddonsPage() {
+  return (
+    <div className="page addons-page">
+      <AddonsPanel />
+    </div>
+  );
+}
+
 // Addon management lives in Settings, so this is the body without a page shell.
 export function AddonsPanel() {
   const { addons, booting, refreshAddons, notify } = useApp();

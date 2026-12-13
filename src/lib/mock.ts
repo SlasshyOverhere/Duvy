@@ -111,6 +111,7 @@ let settings: Settings = {
   seekStep: 10,
   reduceMotion: false,
   homeRowsLimit: 8,
+  interfaceZoom: 100,
   trackProgress: true,
   playerWindow: "mpv",
   nuvioAutoSync: true,
