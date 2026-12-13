@@ -409,6 +409,7 @@ function readScraperInfo(value: unknown): ScraperInfo {
     hasScript: scraper.hasScript === true,
     kind: text(scraper.kind) || "js",
     providerId: textOrNull(scraper.providerId),
+    pickerGroup: textOrNull(scraper.pickerGroup),
   });
 }
 
@@ -630,6 +631,10 @@ export const api = {
     remove: (url: string) => call<null>("scrapers_remove", { url }),
     setEnabled: (repoUrl: string, id: string, enabled: boolean) =>
       call<null>("scrapers_set_enabled", { repoUrl, id, enabled }),
+    /** Picker section for one scraper: null = repository group, "own" = its
+     * own section, anything else names a custom section. */
+    setGroup: (repoUrl: string, id: string, group: string | null) =>
+      call<null>("scrapers_set_group", { repoUrl, id, group }),
     /** The script body, fetched and cached by Rust; LAN scripts re-read fresh. */
     script: (repoUrl: string, id: string) =>
       call<string>("scraper_script", { repoUrl, id }),

@@ -20,6 +20,11 @@ export interface ScraperInfo {
   kind: string;
   /** Provider inside a combined imported file; null for single-provider files. */
   providerId?: string | null;
+  /**
+   * Picker section assignment: null/"all" stays in the repository group,
+   * "own" gets a section of its own, anything else is a custom section name.
+   */
+  pickerGroup?: string | null;
 }
 
 export interface ScraperRepoInfo {

@@ -421,6 +421,23 @@ Before calling a scraper done, verify each item against this guide:
   end-to-end (stubbed fetch, real cheerio) and asserts the sandbox wiring.
   If you edit the example, keep it green.
 
+## Picker sections (grouping rehearsal)
+
+In the sources picker, scrapers answer into their section as they finish —
+a fast scraper's rows are playable while slower ones are still running. By
+default a repository is one section named after it. On the Addons page,
+each scraper row's **section** selector can move a scraper out of that
+shared section:
+
+- **All in repository** — the default shared section.
+- **Own section** — its own picker section, named after the scraper.
+- **New group…** — a named section shared with every scraper in the same
+  repository assigned that name.
+
+Sections run independently and in parallel, so pulling a fast scraper into
+its own section surfaces its results immediately. Assignments are stored
+per scraper and survive repository refreshes.
+
 ## CloudStream repositories
 
 > **Currently disabled.** CloudStream URLs are rejected at install time and

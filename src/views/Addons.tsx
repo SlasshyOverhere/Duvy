@@ -129,6 +129,8 @@ export function LocalScrapersPanel() {
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const [confirmRepoUrl, setConfirmRepoUrl] = useState<string | null>(null);
   const [tests, setTests] = useState<Record<string, ScraperTestState>>({});
+  const [groupDrafts, setGroupDrafts] = useState<Record<string, string>>({});
+  const [groupEditingKey, setGroupEditingKey] = useState<string | null>(null);
   // Repo cards start collapsed; expanded ones preview five scrapers and the
   // rest open in the scrollable Show more popup.
   const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
@@ -212,6 +214,19 @@ export function LocalScrapersPanel() {
     setPendingKey(key);
     try {
       await api.scrapers.setEnabled(scraper.repoUrl, scraper.id, enabled);
+      await reload();
+    } catch (e) {
+      notify(errorMessage(e), "error");
+    } finally {
+      setPendingKey(null);
+    }
+  };
+
+  const setGroup = async (scraper: ScraperInfo, group: string | null) => {
+    const key = `${scraper.repoUrl}#${scraper.id}`;
+    setPendingKey(key);
+    try {
+      await api.scrapers.setGroup(scraper.repoUrl, scraper.id, group);
       await reload();
     } catch (e) {
       notify(errorMessage(e), "error");
@@ -314,6 +329,32 @@ export function LocalScrapersPanel() {
   const renderScraperRow = (scraper: ScraperInfo) => {
                     const key = `${scraper.repoUrl}#${scraper.id}`;
                     const test = tests[key] ?? emptyTest();
+                    const groupNames = [
+                      ...new Set(
+                        (
+                          scrapers.find((repo) => repo.url === scraper.repoUrl)?.scrapers ?? []
+                        )
+                          .map((entry) => entry.pickerGroup?.trim())
+                          .filter(
+                            (group): group is string =>
+                              Boolean(group && group !== "all" && group !== "own"),
+                          ),
+                      ),
+                    ];
+                    const currentGroup = scraper.pickerGroup?.trim() ?? "";
+                    const groupValue =
+                      groupEditingKey === key
+                        ? "__new__"
+                        : !currentGroup || currentGroup === "all"
+                          ? "__all__"
+                          : currentGroup === "own"
+                            ? "__own__"
+                            : currentGroup;
+                    const saveGroupName = () => {
+                      const name = (groupDrafts[key] ?? "").trim().slice(0, 40);
+                      setGroupEditingKey(null);
+                      if (name) void setGroup(scraper, name);
+                    };
                     const meta = [
                       scraper.kind === "cloudstream"
                         ? "Cloudstream · disabled in this build"
@@ -454,6 +495,57 @@ export function LocalScrapersPanel() {
                           >
                             {test.open ? "Close" : "Test"}
                           </Button>
+                          <select
+                            className="scraper-group-select"
+                            aria-label={`Sources section for ${scraper.name}`}
+                            title="Where this scraper appears in the sources picker"
+                            value={groupValue}
+                            disabled={pendingKey !== null || scraper.kind === "cloudstream"}
+                            onChange={(event) => {
+                              const value = event.target.value;
+                              if (value === "__new__") {
+                                setGroupEditingKey(key);
+                                setGroupDrafts((current) => ({ ...current, [key]: "" }));
+                              } else if (value === "__all__") {
+                                void setGroup(scraper, null);
+                              } else if (value === "__own__") {
+                                void setGroup(scraper, "own");
+                              } else {
+                                void setGroup(scraper, value);
+                              }
+                            }}
+                          >
+                            <option value="__all__">All in repository</option>
+                            <option value="__own__">Own section</option>
+                            {groupNames.map((group) => (
+                              <option key={group} value={group}>
+                                {group}
+                              </option>
+                            ))}
+                            <option value="__new__">New group…</option>
+                          </select>
+                          {groupEditingKey === key ? (
+                            <>
+                              <input
+                                className="scraper-group-input"
+                                value={groupDrafts[key] ?? ""}
+                                placeholder="Group name"
+                                aria-label={`New group name for ${scraper.name}`}
+                                autoFocus
+                                onChange={(event) =>
+                                  setGroupDrafts((current) => ({
+                                    ...current,
+                                    [key]: event.target.value,
+                                  }))
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") saveGroupName();
+                                  if (event.key === "Escape") setGroupEditingKey(null);
+                                }}
+                              />
+                              <Button onClick={saveGroupName}>Save</Button>
+                            </>
+                          ) : null}
                         </div>
                       </li>
                     );

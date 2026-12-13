@@ -704,6 +704,25 @@ pub fn upsert_scraper_repo(
             continue;
         }
         kept.push(id.clone());
+        // The manifest entry replaces the stored one wholesale, so carry the
+        // user's picker-section assignment over: it is ours, not the repo's.
+        let mut owned = entry.clone();
+        if let Ok(Some(existing)) = tx
+            .query_row(
+                "SELECT entry FROM scrapers WHERE repo_url = ?1 AND id = ?2",
+                params![url, id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if let Ok(old) = serde_json::from_str::<Value>(&existing) {
+                if let Some(group) = old.get("pickerGroup").and_then(Value::as_str) {
+                    if owned.is_object() {
+                        owned["pickerGroup"] = Value::String(group.to_string());
+                    }
+                }
+            }
+        }
         tx.execute(
             "INSERT INTO scrapers (repo_url, id, entry, script_url, enabled, script, fetched_at, position)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)
@@ -716,7 +735,7 @@ pub fn upsert_scraper_repo(
             params![
                 url,
                 id,
-                serde_json::to_string(entry).unwrap_or_default(),
+                serde_json::to_string(&owned).unwrap_or_default(),
                 script_url,
                 *manifest_enabled as i64,
                 slot as i64,
@@ -741,6 +760,37 @@ pub fn set_scraper_enabled(conn: &Connection, repo_url: &str, id: &str, enabled:
     conn.execute(
         "UPDATE scrapers SET enabled = ?3 WHERE repo_url = ?1 AND id = ?2",
         params![repo_url, id, enabled as i64],
+    )?;
+    Ok(())
+}
+
+/// The user's picker-section assignment for one scraper, kept in its entry
+/// JSON alongside the manifest fields. `None` removes it (repository group).
+pub fn set_scraper_group(
+    conn: &Connection,
+    repo_url: &str,
+    id: &str,
+    group: Option<&str>,
+) -> rusqlite::Result<()> {
+    let mut entry = get_scraper(conn, repo_url, id)?
+        .map(|stored| stored.entry)
+        .unwrap_or(Value::Null);
+    match group {
+        Some(group) => {
+            if !entry.is_object() {
+                entry = serde_json::json!({});
+            }
+            entry["pickerGroup"] = Value::String(group.to_string());
+        }
+        None => {
+            if let Some(object) = entry.as_object_mut() {
+                object.remove("pickerGroup");
+            }
+        }
+    }
+    conn.execute(
+        "UPDATE scrapers SET entry = ?3 WHERE repo_url = ?1 AND id = ?2",
+        params![repo_url, id, serde_json::to_string(&entry).unwrap_or_default()],
     )?;
     Ok(())
 }

@@ -554,6 +554,16 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
         ),
       }));
       return null;
+    case "scrapers_set_group":
+      scraperRepos = scraperRepos.map((repo) => ({
+        ...repo,
+        scrapers: repo.scrapers.map((scraper) =>
+          scraper.repoUrl === String(payload.repoUrl ?? "") && scraper.id === String(payload.id ?? "")
+            ? { ...scraper, pickerGroup: typeof payload.group === "string" ? payload.group : null }
+            : scraper,
+        ),
+      }));
+      return null;
     case "scraper_script":
       return [
         "function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {",

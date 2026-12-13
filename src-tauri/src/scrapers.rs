@@ -64,6 +64,11 @@ pub struct ScraperEntry {
     /// this entry runs. Absent for one-provider files and manifest repos.
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// Picker section assignment chosen by the user: absent/"all" stays in
+    /// the repository group, "own" gets a section of its own, anything else
+    /// is a custom section name shared with scrapers assigned the same.
+    #[serde(default)]
+    pub picker_group: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -97,6 +102,7 @@ pub struct ScraperInfo {
     /// "js" for Nuvio scrapers, "cloudstream" for JVM-engine plugins.
     pub kind: String,
     pub provider_id: Option<String>,
+    pub picker_group: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -137,6 +143,7 @@ pub(crate) fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
         has_script: stored.script.is_some(),
         kind: entry.kind.unwrap_or_else(|| "js".into()),
         provider_id: entry.provider_id,
+        picker_group: entry.picker_group,
     }
 }
 
@@ -743,6 +750,26 @@ pub async fn scrapers_set_enabled(
 ) -> Result<(), String> {
     let conn = state.db.conn();
     db::set_scraper_enabled(&conn, &repo_url, &id, enabled).map_err(|e| e.to_string())
+}
+
+/// Assign one scraper to a picker section: `None`/"all" keeps it in the
+/// repository group, "own" gives it a section of its own, any other
+/// non-empty value is a custom section shared by like-assigned scrapers.
+#[tauri::command]
+pub async fn scrapers_set_group(
+    repo_url: String,
+    id: String,
+    group: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let group = group
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != "all");
+    if group.as_deref().is_some_and(|value| value.chars().count() > 40) {
+        return Err("That group name is too long".into());
+    }
+    let conn = state.db.conn();
+    db::set_scraper_group(&conn, &repo_url, &id, group.as_deref()).map_err(|e| e.to_string())
 }
 
 /// One scraper's script body, from cache when fresh. Local (LAN) scripts are

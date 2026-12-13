@@ -109,25 +109,50 @@ export function StreamDrawer({
     key: string;
     name: string;
     repoUrl?: string;
+    /** Scrapers of the repository that belong to this section. */
+    scraperIds?: string[];
   };
   const targets = useMemo(() => {
     const addonTargets: Target[] = installed
       .filter((addon) => addon.enabled && addon.resources.includes("stream"))
       .map((addon) => ({ key: addon.url, name: addon.name }));
-    // One picker group per scraper repository, named after the repository.
+    // One picker section per scraper repository by default, named after the
+    // repository. A scraper the viewer pulled out gets its own section
+    // ("own") or joins a named custom section instead, so a fast source is
+    // not held behind the slowest one in the repository.
     const wanted = request ? nuvioMediaType(request.mediaType) : null;
+    const isEligible = (scraper: (typeof scrapers)[number]["scrapers"][number]) =>
+      scraper.enabled &&
+      scraper.kind !== "cloudstream" &&
+      (wanted === null ||
+        scraper.supportedTypes.length === 0 ||
+        scraper.supportedTypes.includes(wanted));
     const scraperTargets: Target[] = scrapers.flatMap((repo) => {
-      const anyEnabled = repo.scrapers.some(
-        (scraper) =>
-          scraper.enabled &&
-          scraper.kind !== "cloudstream" &&
-          (wanted === null ||
-            scraper.supportedTypes.length === 0 ||
-            scraper.supportedTypes.includes(wanted)),
-      );
-      return anyEnabled
-        ? [{ key: `repo:${repo.url}`, name: repo.name, repoUrl: repo.url }]
-        : [];
+      const buckets = new Map<string, Target>();
+      for (const scraper of repo.scrapers) {
+        if (!isEligible(scraper)) continue;
+        const group = scraper.pickerGroup?.trim() ?? "";
+        const target: Target =
+          group === "own"
+            ? {
+                key: `scraper:${repo.url}#${scraper.id}`,
+                name: scraper.name,
+                repoUrl: repo.url,
+                scraperIds: [scraper.id],
+              }
+            : group && group !== "all"
+              ? {
+                  key: `repoGroup:${repo.url}#${group}`,
+                  name: group,
+                  repoUrl: repo.url,
+                  scraperIds: [scraper.id],
+                }
+              : { key: `repo:${repo.url}`, name: repo.name, repoUrl: repo.url, scraperIds: [] };
+        const existing = buckets.get(target.key);
+        if (existing?.scraperIds) existing.scraperIds.push(scraper.id);
+        else buckets.set(target.key, target);
+      }
+      return [...buckets.values()];
     });
     // The viewer's own copies (Drive and local folders) lead the picker.
     const drive: Target[] = isTauri() ? [{ key: "__drive", name: "Your copies" }] : [];
@@ -157,13 +182,21 @@ export function StreamDrawer({
   };
 
   // Every addon is asked on its own, so the first answer can be shown while
-  // the rest are still scraping. Scrapers of one repository share that
-  // repository's group: they run together and their rows merge, with
-  // failures named in the group.
+  // the rest are still scraping. Scrapers of one section run side by side
+  // too: each answer merges into the section as it lands, failures are
+  // named in the section when it settles.
   const load = useCallback(
     (key: string) => {
       if (!request) return;
-      const loadRepoScrapers = async (repoUrl: string): Promise<{
+      const run = runId.current;
+      // One repository section: its scrapers run side by side and each
+      // answer lands in the section the moment it arrives (onRows), so a
+      // fast source is never held behind the slowest one in the repo.
+      const loadRepoScrapers = async (
+        repoUrl: string,
+        scraperIds: string[] | undefined,
+        onRows: (rows: StreamOption[]) => void,
+      ): Promise<{
         rows: StreamOption[];
         error: string | null;
       }> => {
@@ -174,6 +207,7 @@ export function StreamDrawer({
             (scraper) =>
               scraper.enabled &&
               scraper.kind !== "cloudstream" &&
+              (!scraperIds || scraperIds.includes(scraper.id)) &&
               (scraper.supportedTypes.length === 0 ||
                 scraper.supportedTypes.includes(wanted)),
           )
@@ -209,34 +243,39 @@ export function StreamDrawer({
             ? api.scrapers.normalize(scraper.name, result.streams)
             : [];
         };
-        const settled = await Promise.allSettled(eligible.map(({ scraper }) => runOne(scraper)));
         const rows: StreamOption[] = [];
         const seen = new Set<string>();
         const errors: string[] = [];
-        settled.forEach((outcome, index) => {
-          if (outcome.status === "fulfilled") {
-            for (const row of outcome.value) {
-              const dedupeKey = row.infoHash
-                ? `hash:${row.infoHash.toLowerCase()}:${row.fileIdx ?? -1}`
-                : (row.url ?? row.title ?? row.name ?? "");
-              if (dedupeKey && !seen.has(dedupeKey)) {
-                seen.add(dedupeKey);
-                rows.push(row);
-              } else if (!dedupeKey) {
-                rows.push(row);
-              }
+        const merge = (incoming: StreamOption[]) => {
+          for (const row of incoming) {
+            const dedupeKey = row.infoHash
+              ? `hash:${row.infoHash.toLowerCase()}:${row.fileIdx ?? -1}`
+              : (row.url ?? row.title ?? row.name ?? "");
+            if (dedupeKey && !seen.has(dedupeKey)) {
+              seen.add(dedupeKey);
+              rows.push(row);
+            } else if (!dedupeKey) {
+              rows.push(row);
             }
-          } else {
-            errors.push(`${eligible[index]?.scraper.name ?? "Scraper"}: ${errorMessage(outcome.reason)}`);
           }
-        });
+        };
+        await Promise.all(
+          eligible.map(async ({ scraper }) => {
+            try {
+              merge(await runOne(scraper));
+              onRows([...rows]);
+            } catch (error) {
+              errors.push(`${scraper.name}: ${errorMessage(error)}`);
+            }
+          }),
+        );
         const joined = errors.join(" · ");
         return {
           rows,
           error: joined ? (joined.length > 240 ? `${joined.slice(0, 240)}…` : joined) : null,
         };
       };
-      const run = runId.current;
+      const target = targets.find((entry) => entry.key === key);
       setGroups((current) =>
         current.map((group) =>
           group.key === key ? { ...group, state: "loading", error: null } : group,
@@ -253,8 +292,15 @@ export function StreamDrawer({
               request.year,
             )
             .then((rows) => ({ rows: rows.map(cloudStreamOption), error: null }))
-        : key.startsWith("repo:")
-          ? loadRepoScrapers(key.slice("repo:".length))
+        : target?.repoUrl
+          ? loadRepoScrapers(target.repoUrl, target.scraperIds, (rows) => {
+              if (run !== runId.current) return;
+              setGroups((current) =>
+                current.map((group) =>
+                  group.key === key ? { ...group, streams: rows } : group,
+                ),
+              );
+            })
           : api
               .streams({ ...request, addon: key })
               .then((rows) => ({ rows, error: null }))

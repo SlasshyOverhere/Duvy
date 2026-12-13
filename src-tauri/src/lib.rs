@@ -890,6 +890,7 @@ pub fn run() {
             scrapers::scrapers_refresh,
             scrapers::scrapers_remove,
             scrapers::scrapers_set_enabled,
+            scrapers::scrapers_set_group,
             scrapers::scraper_script,
             scrapers::scraper_http_fetch,
             scrapers::scraper_normalize,

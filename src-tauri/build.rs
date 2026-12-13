@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "scrapers_refresh",
     "scrapers_remove",
     "scrapers_set_enabled",
+    "scrapers_set_group",
     "scraper_script",
     "scraper_http_fetch",
     "scraper_normalize",

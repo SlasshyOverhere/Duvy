@@ -5137,6 +5137,16 @@ input[type="range"]::-webkit-slider-thumb {
   gap: 10px;
 }
 
+.scraper-group-select {
+  max-width: 150px;
+  min-height: 34px;
+}
+
+.scraper-group-input {
+  width: 120px;
+  min-height: 34px;
+}
+
 .scraper-test {
   display: flex;
   flex-wrap: wrap;
