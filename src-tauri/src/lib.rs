@@ -6,6 +6,7 @@
 mod addons;
 mod cloud;
 mod commands;
+mod cs3;
 mod db;
 mod debrid;
 mod frame;
@@ -869,6 +870,8 @@ pub fn run() {
             scrapers::scraper_script,
             scrapers::scraper_http_fetch,
             scrapers::scraper_normalize,
+            cs3::cloudstream_streams,
+            cs3::cloudstream_test,
             commands::home_feed,
             commands::catalog,
             commands::search,

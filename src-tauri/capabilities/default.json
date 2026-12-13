@@ -60,6 +60,8 @@
     "allow-scraper-script",
     "allow-scraper-http-fetch",
     "allow-scraper-normalize",
+    "allow-cloudstream-streams",
+    "allow-cloudstream-test",
     "allow-home-feed",
     "allow-catalog",
     "allow-search",

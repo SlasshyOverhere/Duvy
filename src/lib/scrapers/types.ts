@@ -16,6 +16,8 @@ export interface ScraperInfo {
   formats: string[];
   enabled: boolean;
   hasScript: boolean;
+  /** "js" for Nuvio scrapers, "cloudstream" for JVM-engine plugins. */
+  kind: string;
 }
 
 export interface ScraperRepoInfo {

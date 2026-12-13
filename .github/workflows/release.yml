@@ -128,6 +128,17 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-libmpv.ps1
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # The CloudStream JVM engine (JRE + host jar + dependency jars) is built
+      # the same way and bundled as app resources.
+      - name: Fetch CloudStream runtime
+        shell: pwsh
+        run: ./scripts/fetch-cs3-runtime.ps1
+
       # Builds both installers, signs the updater bundles, publishes the release
       # and uploads latest.json, which is what the app's update endpoint reads.
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2

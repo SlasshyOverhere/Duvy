@@ -23,6 +23,8 @@ const COMMANDS: &[&str] = &[
     "scraper_script",
     "scraper_http_fetch",
     "scraper_normalize",
+    "cloudstream_streams",
+    "cloudstream_test",
     "home_feed",
     "catalog",
     "search",

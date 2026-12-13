@@ -568,6 +568,12 @@ export function DetailsView({
           episode: drawer.video?.episode ?? drawer.video?.number ?? null,
           imdbId: details.imdbId,
           tmdbId: details.tmdbId,
+          title: details.name,
+          year: (() => {
+            const raw = details.year ?? details.releaseInfo?.slice(0, 4) ?? "";
+            const parsed = Number.parseInt(raw, 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+          })(),
         }
       : null;
 

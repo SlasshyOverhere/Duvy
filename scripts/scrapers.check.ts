@@ -160,6 +160,22 @@ check("Rust caps script bodies", rustScrapers.includes("MAX_SCRIPT_BODY"));
 const libRs = read("src-tauri/src/lib.rs");
 check("scraper commands are registered", libRs.includes("scrapers::scraper_http_fetch"));
 
+// --- CloudStream engine guards ----------------------------------------------
+
+const hostJava = read("cs3-host/src/dev/duvy/cs3/Host.java");
+check("host exposes the probe op", hostJava.includes('"probe"'));
+check("host keeps Kotlin internal names", hostJava.includes("dontSanitizeNames(true)"));
+const fetchScript = read("scripts/fetch-cs3-runtime.ps1");
+check("runtime fetch builds the host jar", fetchScript.includes("host.jar"));
+check("runtime fetch includes zipfs for dex2jar", fetchScript.includes("jdk.zipfs"));
+check(
+  "cloudstream commands are registered",
+  libRs.includes("cs3::cloudstream_streams") && libRs.includes("cs3::cloudstream_test"),
+);
+const cs3Rs = read("src-tauri/src/cs3.rs");
+check("cs3 downloads are hash-checked", cs3Rs.includes("sha256_hex"));
+check("cs3 runtime resolves beside the app", cs3Rs.includes("cs3-runtime"));
+
 if (failures > 0) {
   console.error(`${failures} scraper check(s) failed`);
   process.exit(1);

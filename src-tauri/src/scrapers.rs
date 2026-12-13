@@ -53,6 +53,9 @@ pub struct ScraperEntry {
     pub logo: Option<String>,
     #[serde(default, alias = "content_language")]
     pub content_language: Vec<String>,
+    /// "cloudstream" for JVM-engine plugins; absent for JS scrapers.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -83,6 +86,8 @@ pub struct ScraperInfo {
     pub formats: Vec<String>,
     pub enabled: bool,
     pub has_script: bool,
+    /// "js" for Nuvio scrapers, "cloudstream" for JVM-engine plugins.
+    pub kind: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -94,7 +99,7 @@ pub struct ScraperRepoInfo {
     pub scrapers: Vec<ScraperInfo>,
 }
 
-fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
+pub(crate) fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
     let entry: ScraperEntry = ScraperEntry::deserialize(&stored.entry).unwrap_or_default();
     let mut supported = entry.supported_types;
     if supported.is_empty() {
@@ -121,6 +126,7 @@ fn scraper_info(stored: &StoredScraper) -> ScraperInfo {
         formats: entry.formats,
         enabled: stored.enabled,
         has_script: stored.script.is_some(),
+        kind: entry.kind.unwrap_or_else(|| "js".into()),
     }
 }
 
@@ -227,10 +233,14 @@ pub fn candidate_manifest_urls(input: &str) -> Vec<String> {
             };
             return vec![format!("{raw_base}/{branch}/{path}")];
         }
-        // A repository page: try the usual default branches in order.
+        // A repository page: Nuvio manifests first, then Cloudstream indexes.
         return vec![
             format!("{raw_base}/main/manifest.json"),
             format!("{raw_base}/master/manifest.json"),
+            format!("{raw_base}/main/repo.json"),
+            format!("{raw_base}/main/builds/repo.json"),
+            format!("{raw_base}/master/repo.json"),
+            format!("{raw_base}/master/builds/repo.json"),
         ];
     }
 
@@ -299,7 +309,7 @@ fn repo_display_name(manifest_url: &str) -> String {
 // Fetching
 // ---------------------------------------------------------------------------
 
-async fn fetch_manifest_at(url: &str) -> Result<(Value, RepoManifest), String> {
+async fn fetch_json_at(url: &str, cap: usize) -> Result<Value, String> {
     validate_target(url)?;
     let response = crate::addon_client()
         .get(url)
@@ -311,21 +321,170 @@ async fn fetch_manifest_at(url: &str) -> Result<(Value, RepoManifest), String> {
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let body = crate::read_capped(response, MAX_MANIFEST_BODY).await?;
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| "That URL did not return a scraper manifest (JSON)".to_string())?;
-    if value.get("resources").is_some() && value.get("scrapers").is_none() {
+    let body = crate::read_capped(response, cap).await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| "That URL did not return JSON".to_string())
+}
+
+struct FetchedRepo {
+    value: Value,
+    name: Option<String>,
+    entries: Vec<(Value, String, bool)>,
+}
+
+fn cs_supported_types(tv_types: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, kind: &str| {
+        if !out.iter().any(|v| v == kind) {
+            out.push(kind.to_string());
+        }
+    };
+    if let Some(list) = tv_types.as_array() {
+        for item in list {
+            match item.as_str().unwrap_or_default() {
+                "Movie" | "AnimeMovie" => push(&mut out, "movie"),
+                "TvSeries" | "Anime" | "Cartoon" | "OVA" | "Documentary" | "Torrent" | "Live" | "Music" => {
+                    push(&mut out, "tv")
+                }
+                other if other.eq_ignore_ascii_case("movie") => push(&mut out, "movie"),
+                other if other.eq_ignore_ascii_case("tv") || other.eq_ignore_ascii_case("series") => {
+                    push(&mut out, "tv")
+                }
+                _ => {}
+            }
+        }
+    }
+    if out.is_empty() {
+        out = vec!["movie".into(), "tv".into()];
+    }
+    out
+}
+
+/// Entries from a Cloudstream plugins.json array, reshaped onto the scraper
+/// entry form with kind=cloudstream (the .cs3 URL rides in script_url).
+fn cs_entries(list: &[Value]) -> Vec<(Value, String, bool)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in list {
+        let Some(url) = item.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or("Cloudstream plugin");
+        let id = item
+            .get("internalName")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(name)
+            .to_string();
+        if !seen.insert(format!("{id}|{url}")) {
+            continue;
+        }
+        let authors = item
+            .get("authors")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|a| !a.is_empty());
+        let entry = serde_json::json!({
+            "id": id,
+            "name": name,
+            "description": item.get("description").and_then(Value::as_str),
+            "version": item.get("version").map(|v| v.to_string().trim_matches('"').to_string()),
+            "author": authors,
+            "supportedTypes": cs_supported_types(item.get("tvTypes").unwrap_or(&Value::Null)),
+            "filename": url.rsplit('/').next().unwrap_or(url),
+            "enabled": true,
+            "formats": [],
+            "logo": item.get("iconUrl").and_then(Value::as_str),
+            "contentLanguage": item.get("language").and_then(Value::as_str).map(|l| vec![l]).unwrap_or_default(),
+            "kind": "cloudstream",
+            "cs3Url": url,
+            "fileHash": item.get("fileHash").and_then(Value::as_str),
+            "fileSize": item.get("fileSize").cloned(),
+        });
+        out.push((entry, url.to_string(), true));
+    }
+    out
+}
+
+async fn fetch_repo(candidate: &str) -> Result<FetchedRepo, String> {
+    let value = fetch_json_at(candidate, MAX_MANIFEST_BODY).await?;
+    // Cloudstream plugin list pasted directly.
+    if value.is_array() {
+        let entries = cs_entries(value.as_array().unwrap());
+        if entries.is_empty() {
+            return Err("That plugin list has no usable entries".into());
+        }
+        return Ok(FetchedRepo { value, name: None, entries });
+    }
+    // Nuvio JS repository.
+    if value.get("scrapers").is_some_and(Value::is_array) {
+        let manifest: RepoManifest = RepoManifest::deserialize(&value)
+            .map_err(|e| format!("That URL did not return a scraper manifest: {e}"))?;
+        if manifest.scrapers.is_empty() {
+            return Err("That manifest lists no scrapers".into());
+        }
+        let raw_entries = value
+            .get("scrapers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut entries: Vec<(Value, String, bool)> = Vec::new();
+        for (index, entry) in manifest.scrapers.iter().enumerate() {
+            if entry.id.trim().is_empty() || !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            let Ok(script_url) = resolve_script_url(candidate, &entry.filename) else {
+                continue;
+            };
+            let stored = raw_entries
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| serde_json::to_value(entry).unwrap_or(Value::Null));
+            entries.push((stored, script_url, entry.enabled.unwrap_or(true)));
+        }
+        if entries.is_empty() {
+            return Err("That manifest lists no usable scrapers".into());
+        }
+        return Ok(FetchedRepo { value, name: manifest.name.clone(), entries });
+    }
+    // Cloudstream repository index: { pluginLists: [...] }.
+    if let Some(lists) = value.get("pluginLists").and_then(Value::as_array) {
+        let mut entries: Vec<(Value, String, bool)> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        for list_url in lists.iter().filter_map(Value::as_str) {
+            let list_value = fetch_json_at(list_url, 4 * 1024 * 1024).await?;
+            let Some(items) = list_value.as_array() else {
+                continue;
+            };
+            for entry in cs_entries(items) {
+                if seen_urls.insert(entry.1.clone()) {
+                    entries.push(entry);
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Err("That Cloudstream repository lists no usable plugins".into());
+        }
+        let name = value.get("name").and_then(Value::as_str).map(str::to_string);
+        return Ok(FetchedRepo { value, name, entries });
+    }
+    if value.get("resources").is_some() {
         return Err(
-            "That URL is a Stremio addon manifest, not a Nuvio scraper repository. Install it under Addons above."
+            "That URL is a Stremio addon manifest, not a scraper repository. Install it under Addons above."
                 .into(),
         );
     }
-    let manifest: RepoManifest = RepoManifest::deserialize(&value)
-        .map_err(|e| format!("That URL did not return a scraper manifest: {e}"))?;
-    if manifest.scrapers.is_empty() {
-        return Err("That manifest lists no scrapers".into());
-    }
-    Ok((value, manifest))
+    Err("That URL is not a Nuvio scraper manifest or a Cloudstream repository".into())
 }
 
 async fn fetch_script_at(url: &str) -> Result<String, String> {
@@ -373,39 +532,15 @@ async fn install_repo(state: &AppState, input: &str) -> Result<ScraperRepoInfo, 
     }
     let mut last_error = String::new();
     for candidate in &candidates {
-        match fetch_manifest_at(candidate).await {
-            Ok((value, manifest)) => {
-                let raw_entries = value
-                    .get("scrapers")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut entries: Vec<(Value, String, bool)> = Vec::new();
-                for (index, entry) in manifest.scrapers.iter().enumerate() {
-                    if entry.id.trim().is_empty() || !seen.insert(entry.id.clone()) {
-                        continue;
-                    }
-                    let Ok(script_url) = resolve_script_url(candidate, &entry.filename) else {
-                        continue;
-                    };
-                    let stored = raw_entries
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::to_value(entry).unwrap_or(Value::Null));
-                    entries.push((stored, script_url, entry.enabled.unwrap_or(true)));
-                }
-                if entries.is_empty() {
-                    return Err("That manifest lists no usable scrapers".into());
-                }
-                let name = manifest
+        match fetch_repo(candidate).await {
+            Ok(fetched) => {
+                let name = fetched
                     .name
-                    .clone()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| repo_display_name(candidate));
                 {
                     let conn = state.db.conn();
-                    db::upsert_scraper_repo(&conn, candidate, &name, &value, &entries)
+                    db::upsert_scraper_repo(&conn, candidate, &name, &fetched.value, &fetched.entries)
                         .map_err(|e| e.to_string())?;
                 }
                 return repo_info(state, candidate);
@@ -413,7 +548,7 @@ async fn install_repo(state: &AppState, input: &str) -> Result<ScraperRepoInfo, 
             Err(error) => last_error = error,
         }
     }
-    Err(format!("Could not read a scraper manifest from that URL: {last_error}"))
+    Err(format!("Could not read a repository manifest from that URL: {last_error}"))
 }
 
 #[tauri::command]
@@ -462,6 +597,14 @@ pub async fn scraper_script(
         db::get_scraper(&conn, &repo_url, &id).map_err(|e| e.to_string())?
     }
     .ok_or("That scraper is not installed")?;
+    if stored
+        .entry
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "cloudstream")
+    {
+        return Err("Cloudstream plugins run on the JVM engine, not the JS worker".into());
+    }
     let local = Url::parse(&stored.script_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -606,6 +749,10 @@ mod tests {
             vec![
                 "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/manifest.json",
                 "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/manifest.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/repo.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/builds/repo.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/repo.json",
+                "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/builds/repo.json",
             ]
         );
         assert_eq!(
@@ -625,11 +772,8 @@ mod tests {
             vec!["http://192.168.1.5:3000/manifest.json"]
         );
         assert_eq!(
-            candidate_manifest_urls("yoruix/nuvio-providers"),
-            vec![
-                "https://raw.githubusercontent.com/yoruix/nuvio-providers/main/manifest.json",
-                "https://raw.githubusercontent.com/yoruix/nuvio-providers/master/manifest.json",
-            ]
+            candidate_manifest_urls("yoruix/nuvio-providers").len(),
+            6
         );
         assert!(candidate_manifest_urls("javascript:alert(1)").is_empty());
         assert!(candidate_manifest_urls("").is_empty());
@@ -654,6 +798,34 @@ mod tests {
         assert!(resolve_script_url(manifest, "file:///etc/passwd").is_err());
         assert!(resolve_script_url(manifest, "http://169.254.169.254/x.js").is_err());
         assert!(resolve_script_url(manifest, "").is_err());
+    }
+
+    #[test]
+    fn cloudstream_entries_map_to_scraper_rows() {
+        let list = vec![serde_json::json!({
+            "url": "https://example.com/builds/SomeProvider.cs3",
+            "name": "Some Provider",
+            "internalName": "SomeProvider",
+            "version": 7,
+            "authors": ["Someone"],
+            "description": "A provider",
+            "language": "en",
+            "tvTypes": ["Movie", "TvSeries"],
+            "iconUrl": "https://example.com/icon.png",
+            "fileHash": "sha256-abc"
+        })];
+        let entries = cs_entries(&list);
+        assert_eq!(entries.len(), 1);
+        let (entry, script_url, enabled) = &entries[0];
+        assert_eq!(entry["kind"], "cloudstream");
+        assert_eq!(entry["id"], "SomeProvider");
+        assert_eq!(entry["cs3Url"], "https://example.com/builds/SomeProvider.cs3");
+        assert_eq!(script_url, "https://example.com/builds/SomeProvider.cs3");
+        assert!(enabled);
+        assert_eq!(
+            entry["supportedTypes"],
+            serde_json::json!(["movie", "tv"])
+        );
     }
 
     #[test]

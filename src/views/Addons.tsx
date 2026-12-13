@@ -189,6 +189,28 @@ function LocalScrapersPanel() {
   const runTest = async (scraper: ScraperInfo) => {
     const key = `${scraper.repoUrl}#${scraper.id}`;
     const state = tests[key] ?? emptyTest();
+    if (scraper.kind === "cloudstream") {
+      const query = state.tmdbId.trim();
+      if (!query) {
+        patchTest(key, { error: "Enter a title to search for." });
+        return;
+      }
+      patchTest(key, { busy: true, error: null, result: null, logs: [] });
+      try {
+        const rows = await api.cloudstream.test({ repoUrl: scraper.repoUrl, id: scraper.id, query });
+        const lines = rows.slice(0, 5).map((row) => `${row.name ?? "Source"}${row.quality && row.quality !== "Auto" ? ` · ${row.quality}` : ""}`);
+        patchTest(key, {
+          busy: false,
+          result:
+            rows.length === 0
+              ? "No streams returned for this title."
+              : `${rows.length} ${rows.length === 1 ? "stream" : "streams"}: ${lines.join("; ")}${rows.length > 5 ? "; ..." : ""}`,
+        });
+      } catch (e) {
+        patchTest(key, { busy: false, error: errorMessage(e) });
+      }
+      return;
+    }
     const tmdbId = state.tmdbId.trim();
     if (!/^\d+$/.test(tmdbId)) {
       patchTest(key, { error: "Enter a numeric TMDB id to test against." });
@@ -229,8 +251,9 @@ function LocalScrapersPanel() {
           <h2>Local scrapers</h2>
           <p>
             Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
-            addon server. Paste a manifest.json link, a GitHub repository, or a LAN address from a
-            local dev server, then switch on the scrapers you want.
+            addon server. CloudStream repo.json links work too: those Android plugins run on the
+            bundled JVM engine. Paste a manifest.json or repo.json link, a GitHub repository, or a
+            LAN address from a local dev server, then switch on what you want.
           </p>
         </div>
         <form
@@ -305,6 +328,7 @@ function LocalScrapersPanel() {
                     const key = `${scraper.repoUrl}#${scraper.id}`;
                     const test = tests[key] ?? emptyTest();
                     const meta = [
+                      scraper.kind === "cloudstream" ? "Cloudstream · JVM engine" : null,
                       scraper.supportedTypes.length
                         ? scraper.supportedTypes.join(", ")
                         : null,
@@ -339,17 +363,22 @@ function LocalScrapersPanel() {
                           {test.open ? (
                             <div className="scraper-test">
                               <label>
-                                TMDB id
+                                {scraper.kind === "cloudstream" ? "Title to search" : "TMDB id"}
                                 <input
                                   value={test.tmdbId}
                                   onChange={(event) =>
                                     patchTest(key, { tmdbId: event.target.value })
                                   }
-                                  placeholder="550"
-                                  inputMode="numeric"
-                                  aria-label={`TMDB id for testing ${scraper.name}`}
+                                  placeholder={scraper.kind === "cloudstream" ? "Fight Club" : "550"}
+                                  inputMode={scraper.kind === "cloudstream" ? undefined : "numeric"}
+                                  aria-label={
+                                    scraper.kind === "cloudstream"
+                                      ? `Title for testing ${scraper.name}`
+                                      : `TMDB id for testing ${scraper.name}`
+                                  }
                                 />
                               </label>
+                              {scraper.kind === "cloudstream" ? null : (
                               <label>
                                 Type
                                 <select
@@ -363,6 +392,7 @@ function LocalScrapersPanel() {
                                   <option value="tv">TV</option>
                                 </select>
                               </label>
+                              )}
                               {test.mediaType === "tv" ? (
                                 <>
                                   <label>

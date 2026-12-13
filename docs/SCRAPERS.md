@@ -159,6 +159,37 @@ any static server (`bunx serve examples/local-scraper`, `python -m http.server`,
 …) and add `http://<lan-ip>:<port>/manifest.json` in Duvy (or in Nuvio, to
 confirm a script behaves the same in both).
 
+## CloudStream repositories
+
+CloudStream's own plugin format works here too, through a JVM engine. Paste a
+CloudStream repository index (`repo.json`, which points at `plugins.json`
+lists) or a `plugins.json` URL into the same Local scrapers install field.
+Each entry is a `.cs3` bundle: a ZIP with a `manifest.json` and compiled
+Android bytecode (`classes.dex`).
+
+At install time Duvy only stores the plugin list. On first use a plugin is
+downloaded (hash-checked against the list when one is published), converted
+from dex to JVM bytecode with dex2jar (Apache-2.0), and run by the bundled
+host in `cs3-host/` on a trimmed Temurin JRE. The host is a clean-room
+reimplementation of the CloudStream provider API in Java: providers subclass
+its `MainAPI`, and their `search`/`load`/`loadLinks` calls run against it,
+with HTTP through the same OkHttp-based client shape providers expect.
+Converted plugins are cached on disk keyed by their download URL.
+
+Differences from JS scrapers to expect:
+
+- CloudStream providers search by title text, not TMDB id. Duvy searches with
+  the title (and year when known) and picks the closest match; a provider
+  with no close match reports that in its picker group instead of guessing.
+- The test bench for a CloudStream plugin takes a title, not a TMDB id.
+- Plugins that need Android UI (settings screens, WebView-based bot solving)
+  run headless: their UI calls are inert stubs, so a provider whose only path
+  to links goes through a WebView challenge may return nothing. Plain
+  HTTP/API providers work as they do in CloudStream.
+- The engine ships as app resources built by
+  `scripts/fetch-cs3-runtime.ps1` (JRE download, dependency jars, host
+  compile); release and CI builds run it before packaging.
+
 ## Compatibility notes and limits
 
 - Files are identical to Nuvio's: `providers/*.js` built bundles with

@@ -82,6 +82,8 @@ export function StreamDrawer({
     episode?: number | null;
     imdbId?: string | null;
     tmdbId?: number | null;
+    title?: string;
+    year?: number | null;
   } | null;
   onClose: () => void;
   onPlay: (stream: StreamOption) => void;
@@ -108,6 +110,7 @@ export function StreamDrawer({
     name: string;
     repoUrl?: string;
     scraperId?: string;
+    kind?: string;
   };
   const targets = useMemo(() => {
     const addonTargets: Target[] = installed
@@ -129,6 +132,7 @@ export function StreamDrawer({
           name: scraper.name,
           repoUrl: scraper.repoUrl,
           scraperId: scraper.id,
+          kind: scraper.kind,
         })),
     );
     // The viewer's own Drive copies lead the picker when they exist.
@@ -165,6 +169,17 @@ export function StreamDrawer({
         const target = targets.find((entry) => entry.key === targetKey);
         if (!target?.repoUrl || !target.scraperId) {
           return api.streams({ ...request, addon: targetKey });
+        }
+        if (target.kind === "cloudstream") {
+          return api.cloudstream.streams({
+            repoUrl: target.repoUrl,
+            id: target.scraperId,
+            title: request.title ?? title,
+            year: request.year ?? null,
+            mediaType: request.mediaType,
+            season: request.season,
+            episode: request.episode,
+          });
         }
         const tmdbId = scraperTmdbId(request.id, request.tmdbId);
         if (!tmdbId) {

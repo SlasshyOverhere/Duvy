@@ -441,7 +441,14 @@ fn raw_text(raw: &Value, keys: &[&str]) -> Option<String> {
 /// mapped onto the same row an addon stream becomes. `None` when the record
 /// carries nothing playable.
 pub fn normalize_scraper(label: &str, raw: &Value) -> Option<StreamOption> {
-    let url = raw_text(raw, &["url"])?;
+    let mut url = raw_text(raw, &["url"])?;
+    // Some providers glue their site URL in front of a magnet link; the magnet
+    // itself is the playable part.
+    if let Some(at) = url.find("magnet:")
+        && at > 0
+    {
+        url = url[at..].to_string();
+    }
     if url.len() > 8192 {
         return None;
     }

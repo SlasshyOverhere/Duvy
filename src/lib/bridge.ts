@@ -406,6 +406,7 @@ function readScraperInfo(value: unknown): ScraperInfo {
     formats: strings(scraper.formats),
     enabled: scraper.enabled === true,
     hasScript: scraper.hasScript === true,
+    kind: text(scraper.kind) || "js",
   });
 }
 
@@ -499,6 +500,8 @@ const readers: Record<string, (value: unknown) => unknown> = {
   person_details: readPerson,
   streams: readStreams,
   scraper_normalize: readStreams,
+  cloudstream_streams: readStreams,
+  cloudstream_test: readStreams,
   scrapers_list: readScraperRepos,
   scrapers_install: (value) => readScraperRepos([value])[0] ?? null,
   scrapers_refresh: (value) => readScraperRepos([value])[0] ?? null,
@@ -648,6 +651,22 @@ export const api = {
     /** Rank raw provider records with the same rules addon streams get. */
     normalize: (label: string, streams: Record<string, unknown>[]) =>
       call<StreamOption[]>("scraper_normalize", { label, streams }),
+  },
+
+  cloudstream: {
+    /** Streams for a title from one CloudStream plugin, via the JVM engine. */
+    streams: (args: {
+      repoUrl: string;
+      id: string;
+      title: string;
+      year?: number | null;
+      mediaType: string;
+      season?: number | null;
+      episode?: number | null;
+    }) => call<StreamOption[]>("cloudstream_streams", args),
+    /** Test bench: search a title through one plugin and return its links. */
+    test: (args: { repoUrl: string; id: string; query: string }) =>
+      call<StreamOption[]>("cloudstream_test", args),
   },
 
   addons: {

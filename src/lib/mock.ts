@@ -181,6 +181,24 @@ let scraperRepos: ScraperRepoInfo[] = [
         formats: ["mp4"],
         enabled: true,
         hasScript: true,
+        kind: "js",
+      },
+      {
+        repoUrl: SCRAPER_REPO_URL,
+        id: "cloudstream-example",
+        name: "Cloudstream example (preview)",
+        description: "Canned Cloudstream plugin for the browser preview.",
+        version: "1.0.0",
+        author: "Duvy",
+        supportedTypes: ["movie", "tv"],
+        filename: "ExampleProvider.cs3",
+        scriptUrl: "https://example.com/plugins/ExampleProvider.cs3",
+        logo: null,
+        contentLanguage: ["en"],
+        formats: [],
+        enabled: true,
+        hasScript: false,
+        kind: "cloudstream",
       },
     ],
   },
@@ -549,6 +567,30 @@ export async function mock(command: string, args?: Record<string, unknown>): Pro
       ].join("\n");
     case "scraper_http_fetch":
       throw new Error("Scraper network calls need the desktop app");
+    case "cloudstream_streams":
+    case "cloudstream_test":
+      return [
+        {
+          addon: "Cloudstream example (preview)",
+          name: "Example 720p",
+          title: "Preview stream",
+          description: null,
+          url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+          infoHash: null,
+          fileIdx: null,
+          externalUrl: null,
+          quality: "720p",
+          size: null,
+          sizeBytes: null,
+          seeders: null,
+          languages: [],
+          badges: [],
+          cached: false,
+          playable: true,
+          score: 30,
+          headers: null,
+        },
+      ] satisfies StreamOption[];
     case "scraper_normalize": {
       const label = String(payload.label ?? "Scraper");
       const raw = Array.isArray(payload.streams) ? payload.streams : [];
