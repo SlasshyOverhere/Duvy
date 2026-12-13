@@ -2050,13 +2050,6 @@ export function PlayerView() {
   // a minute is not a blip, so that one surfaces.
   const lastRetry = useRef(0);
   const retrying = useRef(false);
-  // Sources that have died this session, by identity (addon + url/hash), so
-  // the fallback walk never re-picks the corpse or another copy of it.
-  const deadSources = useRef<Set<string>>(new Set());
-  const sourceIdentity = useCallback((stream: StreamOption) => {
-    const id = stream.infoHash ?? stream.url ?? stream.name ?? "";
-    return `${stream.addon}\u0000${id}`;
-  }, []);
   const resumeDropped = useCallback(async () => {
     const session = sessionRef.current;
     const source = playingSource;
@@ -2135,42 +2128,15 @@ export function PlayerView() {
     }
     lastRetry.current = now;
     retrying.current = true;
-    const deadSource = playingSource;
-    if (deadSource) {
-      deadSources.current.add(sourceIdentity(deadSource));
-      if (deadSource.infoHash) {
-        // Other copies of the same torrent die with it.
-        deadSources.current.add(`\u0000${deadSource.infoHash}`);
-      }
-    }
-    void resumeDropped().then(async (ok) => {
+    void resumeDropped().then((ok) => {
       retrying.current = false;
       if (ok) return;
-      // The same source is really dead: walk untried candidates (fresh list
-      // first, so signed URLs are new) instead of surfacing an error.
-      if (deadSource && sessionRef.current && !cloudSession) {
-        try {
-          const refreshed = await loadSources(true);
-          const fresh = refreshed ?? sources ?? [];
-          const next = fresh.find(
-            (option) =>
-              option.playable !== false &&
-              !deadSources.current.has(sourceIdentity(option)) &&
-              !(option.infoHash && deadSources.current.has(`\u0000${option.infoHash}`)) &&
-              (option.url?.startsWith("http") || option.infoHash),
-          );
-          if (next) {
-            await switchSource(next);
-            return;
-          }
-        } catch {
-          // Fall through to the error card below.
-        }
-      }
+      // The same source is really dead. Surface that and let the viewer
+      // choose another source themselves: never switch sources on its own.
       retryGen.current = local?.generation ?? -1;
       setRetryError("The stream ended early and could not be resumed. Choose another source.");
     });
-  }, [cloudSession, dead, dropped, loadSources, playingSource, resumeDropped, sourceIdentity, sources, switchSource]);
+  }, [cloudSession, dead, dropped, playingSource, resumeDropped]);
 
   // A retry failure stays until a newer player reports a healthy picture.
   useEffect(() => {
