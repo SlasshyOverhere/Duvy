@@ -3659,7 +3659,7 @@ button.pill:hover {
    --------------------------------------------------------------------------- */
 
 .settings-page {
-  max-width: 1180px;
+  max-width: 1560px;
   margin-inline: auto;
 }
 
@@ -4946,6 +4946,33 @@ input[type="range"]::-webkit-slider-thumb {
 @media (max-width: 1250px) {
   .addon-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* In the two-column preview the action buttons move under the copy instead
+   of squeezing the middle column into ribbons. */
+@media (min-width: 1251px) {
+  .addon-grid .addon-card {
+    grid-template-columns: 48px minmax(0, 1fr);
+    grid-template-areas:
+      "logo main"
+      "logo actions";
+  }
+
+  .addon-grid .addon-logo {
+    grid-area: logo;
+  }
+
+  .addon-grid .addon-main {
+    grid-area: main;
+  }
+
+  .addon-grid .addon-actions {
+    grid-area: actions;
+    justify-content: flex-start;
+    padding-top: 12px;
+    margin-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
   }
 }
 
