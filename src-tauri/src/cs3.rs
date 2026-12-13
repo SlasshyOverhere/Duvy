@@ -29,6 +29,13 @@ const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180)
 
 fn runtime_candidates(app: &AppHandle) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // Dev builds: the fetched runtime in the source tree comes first, so a
+    // stale flattened copy under target/ can never shadow a working one.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        out.push(dir.join("../../src-tauri/cs3-runtime"));
+    }
     if let Ok(dir) = app.path().resource_dir() {
         out.push(dir.join("cs3-runtime"));
     }
@@ -36,19 +43,57 @@ fn runtime_candidates(app: &AppHandle) -> Vec<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         out.push(dir.join("cs3-runtime"));
-        out.push(dir.join("../../src-tauri/cs3-runtime"));
     }
     out.push(PathBuf::from("src-tauri/cs3-runtime"));
     out
 }
 
-fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    for candidate in runtime_candidates(app) {
-        if candidate.join("host.jar").is_file() {
-            return Ok(candidate);
+struct RuntimeLayout {
+    java: PathBuf,
+    classpath: String,
+}
+
+/// A candidate only counts when it is complete: host jar plus a java launcher
+/// in either the source-tree layout (jre/bin + jars/) or a flat bundled one
+/// (bin/ + jars beside the host). Partial copies are skipped, not half-used.
+fn probe_layout(dir: &Path) -> Option<RuntimeLayout> {
+    let host = dir.join("host.jar");
+    if !host.is_file() {
+        return None;
+    }
+    let java = [
+        dir.join("jre/bin/java.exe"),
+        dir.join("jre/bin/java"),
+        dir.join("bin/java.exe"),
+        dir.join("bin/java"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())?;
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let jars_dir = dir.join("jars");
+    let classpath = if jars_dir.is_dir() {
+        format!("{}{}{}/*", host.display(), separator, jars_dir.display())
+    } else {
+        format!("{}{}{}/*", host.display(), separator, dir.display())
+    };
+    Some(RuntimeLayout { java, classpath })
+}
+
+fn resolve_runtime(app: &AppHandle) -> Result<RuntimeLayout, String> {
+    let candidates = runtime_candidates(app);
+    for candidate in &candidates {
+        if let Some(layout) = probe_layout(candidate) {
+            return Ok(layout);
         }
     }
-    Err("The CloudStream engine is not installed in this build. Run scripts/fetch-cs3-runtime.ps1, then restart Duvy.".into())
+    let checked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "The CloudStream engine runtime was not found complete in any expected place (checked: {checked}). Run scripts/fetch-cs3-runtime.ps1, then restart Duvy."
+    ))
 }
 
 fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -91,25 +136,9 @@ impl Drop for Session {
 
 impl Session {
     fn spawn(app: &AppHandle) -> Result<Session, String> {
-        let runtime = runtime_dir(app)?;
-        let java = runtime.join("jre/bin/java.exe");
-        let java = if java.is_file() {
-            java
-        } else {
-            runtime.join("jre/bin/java")
-        };
-        if !java.is_file() {
-            return Err("The CloudStream engine runtime is incomplete (missing java). Re-run scripts/fetch-cs3-runtime.ps1.".into());
-        }
-        let separator = if cfg!(windows) { ";" } else { ":" };
-        let classpath = format!(
-            "{}{}{}/*",
-            runtime.join("host.jar").display(),
-            separator,
-            runtime.join("jars").display(),
-        );
-        let mut child = Command::new(&java)
-            .args(["-cp", &classpath, "dev.duvy.cs3.Host"])
+        let layout = resolve_runtime(app)?;
+        let mut child = Command::new(&layout.java)
+            .args(["-cp", &layout.classpath, "dev.duvy.cs3.Host"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -527,6 +556,44 @@ pub async fn cloudstream_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_probe_accepts_complete_runtimes_and_skips_partial_ones() {
+        let base = std::env::temp_dir().join(format!("duvy-cs3-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let touch = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        };
+
+        // Source-tree layout: host.jar + jre/bin/java + jars/.
+        let source_layout = base.join("source");
+        touch(&source_layout.join("host.jar"));
+        touch(&source_layout.join("jre/bin/java.exe"));
+        std::fs::create_dir_all(source_layout.join("jars")).unwrap();
+        let layout = probe_layout(&source_layout).expect("source layout");
+        assert!(layout.java.ends_with("java.exe"));
+        assert!(layout.classpath.contains("jars"));
+
+        // Bundled flat layout: host.jar + bin/java + jars beside it.
+        let flat_layout = base.join("flat");
+        touch(&flat_layout.join("host.jar"));
+        touch(&flat_layout.join("bin/java.exe"));
+        let layout = probe_layout(&flat_layout).expect("flat layout");
+        assert!(layout.java.ends_with("java.exe"));
+
+        // Partial copies (host jar only, or java flattened at the top level
+        // where no launcher can use it) are rejected.
+        let partial = base.join("partial");
+        touch(&partial.join("host.jar"));
+        touch(&partial.join("java.exe"));
+        assert!(probe_layout(&partial).is_none());
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(probe_layout(&empty).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn title_matching_prefers_exact_names_and_years() {
