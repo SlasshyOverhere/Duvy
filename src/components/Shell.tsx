@@ -35,9 +35,11 @@ export function Rail() {
             onClick={() => navigate(item.route)}
             aria-current={active ? "page" : undefined}
             aria-label={item.label}
-            title={item.label}
           >
-            <Icon name={item.icon} size={23} />
+            <Icon name={item.icon} size={35} />
+            <span className="rail-btn-label" aria-hidden="true">
+              {item.label}
+            </span>
           </button>
         );
       })}
@@ -48,9 +50,11 @@ export function Rail() {
         onClick={() => navigate({ name: "settings" })}
         aria-current={route.name === "settings" ? "page" : undefined}
         aria-label="Settings"
-        title="Settings"
       >
-        <Icon name="settings" size={23} />
+        <Icon name="settings" size={35} />
+        <span className="rail-btn-label" aria-hidden="true">
+          Settings
+        </span>
       </button>
     </nav>
   );
@@ -70,8 +74,7 @@ function NowPlaying() {
 }
 
 export function TopBar() {
-  const { navigate, back, route, addons, confirmRequest, fullscreen, requestFullscreen } =
-    useApp();
+  const { navigate, back, route, addons, confirmRequest } = useApp();
   const [text, setText] = useState("");
   const searchRef = useRef<HTMLInputElement | null>(null);
   const liveTimer = useRef<number | undefined>(undefined);
@@ -176,11 +179,6 @@ export function TopBar() {
           </button>
         ) : null}
         <NowPlaying />
-        <IconButton
-          icon="expand"
-          label={fullscreen ? "Exit full screen" : "Full screen"}
-          onClick={() => void requestFullscreen(!fullscreen)}
-        />
         <WindowControls />
       </div>
     </header>

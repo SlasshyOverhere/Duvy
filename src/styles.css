@@ -445,7 +445,7 @@ select {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  padding: 24px 16px 0 calc(76px + 16px);
+  padding: 24px 16px 0 calc(96px + 16px);
 }
 
 /* Scrolled rows fade out under the header instead of colliding with it. */
@@ -468,7 +468,7 @@ select {
 /* The detail page is a wide but bounded composition; the chrome rides the
    same edge as the content inside it. */
 .topbar-detail {
-  padding-left: calc(76px + 32px);
+  padding-left: calc(96px + 32px);
   padding-right: 16px;
 }
 
@@ -486,35 +486,70 @@ select {
   bottom: 0;
   z-index: 30;
   flex: 0 0 auto;
-  width: 76px;
+  width: 96px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 14px 0 12px;
+  gap: 16px;
+  padding: 16px 0 12px;
 }
 
+/* Stremio tab: big button, dim icon, name under the icon on hover only. */
 .rail-btn {
-  width: 48px;
-  height: 48px;
-  display: grid;
-  place-items: center;
+  width: 76px;
+  height: 76px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   border: 0;
-  border-radius: 14px;
+  border-radius: 12px;
   background: none;
-  color: var(--muted);
+  color: var(--text);
   cursor: pointer;
-  transition: color 0.14s var(--ease), background-color 0.14s var(--ease);
+  transition: background-color 0.14s var(--ease);
+}
+
+.rail-btn svg {
+  opacity: 0.35;
+  transition: opacity 0.14s var(--ease);
 }
 
 .rail-btn:hover {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.rail-btn:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
 }
 
 .rail-btn.is-active {
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.rail-btn.is-active svg {
+  opacity: 1;
+}
+
+.rail-btn-label {
+  font-size: 0.8rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.14s var(--ease);
+}
+
+.rail-btn:hover .rail-btn-label,
+.rail-btn:focus-visible .rail-btn-label {
+  opacity: 0.6;
+}
+
+.rail-btn.is-active .rail-btn-label {
+  opacity: 1;
 }
 
 .rail-spacer {
@@ -791,7 +826,7 @@ button.pill:hover {
 }
 
 .page {
-  padding: calc(var(--nav-h) + 40px) var(--pad) 96px calc(var(--pad) + 76px);
+  padding: calc(var(--nav-h) + 40px) var(--pad) 96px calc(var(--pad) + 96px);
 }
 
 /* Library and Watched are two tabs of one page. */
@@ -1595,7 +1630,7 @@ button.pill:hover {
 .home-body {
   position: relative;
   z-index: 1;
-  padding: calc(var(--nav-h) + 24px) var(--pad) 0 calc(var(--pad) + 76px);
+  padding: calc(var(--nav-h) + 24px) var(--pad) 0 calc(var(--pad) + 96px);
 }
 
 /* With a hero above it the rows overlap the artwork's fade, Stremio-style. */
@@ -1645,7 +1680,7 @@ button.pill:hover {
   width: 100%;
   max-width: 40rem;
   margin: 0;
-  padding: 96px var(--pad) 96px calc(var(--pad) + 76px);
+  padding: 96px var(--pad) 96px calc(var(--pad) + 96px);
   text-align: left;
 }
 
@@ -6070,7 +6105,7 @@ input[type="range"]::-webkit-slider-thumb {
   margin: 0;
   border-radius: 0;
   background: #0f0f0f;
-  padding: 96px var(--pad) 72px calc(var(--pad) + 76px);
+  padding: 96px var(--pad) 72px calc(var(--pad) + 96px);
 }
 
 .sk-line,
@@ -6137,7 +6172,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .sk-row {
-  padding: 32px var(--pad) 0 calc(var(--pad) + 76px);
+  padding: 32px var(--pad) 0 calc(var(--pad) + 96px);
 }
 
 .sk-head {
