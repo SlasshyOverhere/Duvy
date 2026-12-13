@@ -426,7 +426,7 @@ export function LocalScrapersPanel() {
     <div className="scrapers-section">
       <section className="install-card">
         <div className="install-copy">
-          <h2>Local scrapers</h2>
+          <h2>Scrapers</h2>
           <p>
             Nuvio-format repositories: JavaScript scrapers that run on this device instead of on an
             addon server. CloudStream repo.json links work too: those Android plugins run on the
@@ -475,7 +475,7 @@ export function LocalScrapersPanel() {
       {!booting && scrapers.length === 0 ? (
         <EmptyState
           icon="puzzle"
-          title="No local scrapers installed"
+          title="No scrapers installed"
           body="Add a Nuvio scraper repository above and its scrapers join the source picker next to your addons."
         />
       ) : null}
