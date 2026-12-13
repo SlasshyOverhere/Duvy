@@ -1741,21 +1741,69 @@ button.pill:hover {
   gap: 16px;
 }
 
+/* Two neat lines: details, then status pill / rating / language. */
 .hero-meta {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.hero-meta-row {
+  display: flex;
   align-items: center;
-  justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 4px 32px;
+  gap: 8px;
   font-size: 0.95rem;
-  font-weight: 500;
-  color: rgba(255, 255, 255, 0.82);
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.hero-meta-row-2 {
+  font-size: 0.8rem;
+}
+
+.hero-meta-sep {
+  opacity: 0.55;
+  font-size: 0.65em;
+}
+
+.hero-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  border-radius: 5px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.hero-status-pill b {
+  font-weight: 700;
+}
+
+.hero-status-pill i {
+  font-style: normal;
+  font-weight: 400;
+  opacity: 0.5;
 }
 
 .hero-imdb {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.hero-imdb-rating {
+  color: #f5c518;
+  font-weight: 700;
+}
+
+.hero-lang {
+  font-weight: 700;
+  letter-spacing: 0.03em;
 }
 
 .imdb-chip {

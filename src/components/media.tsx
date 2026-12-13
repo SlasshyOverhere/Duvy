@@ -1,4 +1,5 @@
 import {
+  Fragment,
   memo,
   useEffect,
   useRef,
@@ -548,6 +549,29 @@ export function Hero({
   const [focused, setFocused] = useState(false);
   const [held, setHeld] = useState(false);
   const paused = hovered || focused || held;
+  // Nuvio-style meta lines: type/genre/runtime/year, then status/rating/lang.
+  const heroYear = item.releaseInfo?.match(/\d{4}/)?.[0] ?? null;
+  const heroDetailLine = [
+    item.type === "series"
+      ? "Series"
+      : item.type === "movie"
+        ? "Movie"
+        : item.type
+          ? item.type[0].toUpperCase() + item.type.slice(1)
+          : null,
+    item.genres?.[0] ?? null,
+    runtimeLabel(item.runtime)?.replace(/(\d+) min$/, "$1m") ?? null,
+    heroYear,
+  ].filter(Boolean) as string[];
+  const heroStatus =
+    item.status?.trim().toUpperCase() ||
+    (item.type === "series"
+      ? /\d{4}\D+\d{4}/.test(item.releaseInfo ?? "")
+        ? "Ended"
+        : "Ongoing"
+      : item.type === "movie"
+        ? "Released"
+        : null);
   // Bumped whenever the rotation clock restarts, to replay the dot fill.
   const [run, setRun] = useState(0);
   // The outgoing artwork stays under the incoming one so the crossfade never
@@ -644,16 +668,47 @@ export function Hero({
           </h1>
           <div className="hero-copy">
             <div className="hero-meta">
-              {item.releaseInfo ? <span>{item.releaseInfo}</span> : null}
-              {runtimeLabel(item.runtime) ? <span>{runtimeLabel(item.runtime)}</span> : null}
-              {item.imdbRating ? (
-                <span className="hero-imdb">
-                  {item.imdbRating}
-                  <span className="imdb-chip">IMDb</span>
-                </span>
+              {heroDetailLine.length ? (
+                <div className="hero-meta-row">
+                  {heroDetailLine.map((part, index) => (
+                    <Fragment key={index}>
+                      {index > 0 ? <span className="hero-meta-sep">•</span> : null}
+                      <span>{part}</span>
+                    </Fragment>
+                  ))}
+                </div>
               ) : null}
-              {(item.genres ?? []).length ? (
-                <span>{(item.genres ?? []).slice(0, 3).join(", ")}</span>
+              {item.certification || heroStatus || item.imdbRating || item.originalLanguage ? (
+                <div className="hero-meta-row hero-meta-row-2">
+                  {item.certification || heroStatus ? (
+                    <span className="hero-status-pill">
+                      {item.certification ? (
+                        <>
+                          <b>{item.certification}</b>
+                          <i>|</i>
+                        </>
+                      ) : null}
+                      {heroStatus}
+                    </span>
+                  ) : null}
+                  {item.imdbRating ? (
+                    <>
+                      {item.certification || heroStatus ? (
+                        <span className="hero-meta-sep">•</span>
+                      ) : null}
+                      <span className="hero-imdb">
+                        <span className="imdb-chip">IMDb</span>
+                        <span className="hero-imdb-rating">{item.imdbRating}</span>
+                      </span>
+                    </>
+                  ) : null}
+                  {item.originalLanguage ? (
+                    <>
+                      <span className="hero-meta-sep">•</span>
+                      <span className="hero-lang">{item.originalLanguage.toUpperCase()}</span>
+                    </>
+                  ) : null}
+                </div>
               ) : null}
             </div>
             {item.description ? <p className="hero-overview">{item.description}</p> : null}

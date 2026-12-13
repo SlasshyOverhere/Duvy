@@ -11,6 +11,9 @@ export interface MetaPreview {
   genres?: string[] | null;
   runtime?: string | null;
   posterShape?: string | null;
+  certification?: string | null;
+  status?: string | null;
+  originalLanguage?: string | null;
 }
 
 export interface Video {

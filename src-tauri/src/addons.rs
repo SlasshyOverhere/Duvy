@@ -145,6 +145,12 @@ pub struct MetaPreview {
     pub genres: Option<Vec<String>>,
     #[serde(default)]
     pub runtime: Option<String>,
+    #[serde(default)]
+    pub certification: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
