@@ -373,6 +373,7 @@ export function HomeView() {
             <PosterCard
               key={`${row.id}-${item.id}-${item.type}`}
               item={item}
+              caption
               entry={resumeProgress.get(item.id)}
               onOpen={() =>
                 navigate({ name: "details", id: item.id, type: item.type, preview: item })

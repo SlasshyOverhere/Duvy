@@ -1201,7 +1201,7 @@ button.pill:hover {
 }
 
 .row-head h2 {
-  font-size: 1.25rem;
+  font-size: 1.75rem;
   font-weight: 600;
   letter-spacing: -0.012em;
   color: var(--text);
@@ -1295,10 +1295,10 @@ button.pill:hover {
 
 .poster-card {
   position: relative;
-  width: 200px;
-  flex: 0 0 200px;
+  width: 176px;
+  flex: 0 0 176px;
   content-visibility: auto;
-  contain-intrinsic-size: 200px 300px;
+  contain-intrinsic-size: 176px 264px;
   transform-origin: center;
   transition: transform 0.5s ease-out;
 }
@@ -1493,14 +1493,29 @@ button.pill:hover {
   white-space: nowrap;
 }
 
+/* Board rows: title centered under the poster, no sub-line. */
+.home .poster-caption {
+  align-items: center;
+  text-align: center;
+}
+
+.home .poster-name {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.home .poster-sub {
+  display: none;
+}
+
 /* One card: the still, then its caption. Hover lifts the still off the row,
    dims it under a light veil and names it in the middle, as the rows do. */
 .continue-item {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  flex: 0 0 290px;
-  width: 290px;
+  flex: 0 0 176px;
+  width: 176px;
 }
 
 .continue-frame {
@@ -1538,7 +1553,7 @@ button.pill:hover {
 .continue-card {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 2 / 3;
   border: 0;
   padding: 0;
   border-radius: var(--radius);
@@ -1689,16 +1704,64 @@ button.pill:hover {
 
 .continue-progress {
   position: absolute;
-  inset: auto 0 0;
+  inset: auto 10px 10px;
   z-index: 2;
   height: 3px;
-  background: rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
 }
 
 .continue-progress span {
   display: block;
   height: 100%;
+  border-radius: inherit;
   background: #ffffff;
+}
+
+.continue-caption {
+  align-items: center;
+  text-align: center;
+}
+
+.continue-name {
+  font-weight: 500;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.continue-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3;
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.25);
+  color: #ffffff;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s var(--ease);
+}
+
+.continue-play svg {
+  margin-left: 3px;
+}
+
+.continue-card:hover .continue-play,
+.continue-card:focus-visible .continue-play {
+  opacity: 1;
+}
+
+.continue-hover {
+  justify-content: flex-end;
+  padding-bottom: 30px;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1731,9 +1794,10 @@ button.pill:hover {
   padding: calc(var(--nav-h) + 24px) var(--pad) 0;
 }
 
-/* With a hero above it the rows start right below the artwork. */
+/* With a hero above it the rows overlap the artwork's fade, Stremio-style. */
 .hero + .home-body {
   padding-top: 32px;
+  margin-top: -56px;
 }
 
 /* The copy sits on the left, sharing the page gutter with the rows below,
@@ -1744,7 +1808,7 @@ button.pill:hover {
   display: flex;
   align-items: flex-end;
   justify-content: flex-start;
-  min-height: 85vh;
+  height: clamp(38rem, min(62vh, 56vw), 56rem);
   margin: 0;
   border-radius: 0;
   isolation: isolate;
@@ -1774,9 +1838,9 @@ button.pill:hover {
   position: relative;
   z-index: 2;
   width: 100%;
-  max-width: 42rem;
+  max-width: 40rem;
   margin: 0;
-  padding: 96px var(--pad) 72px;
+  padding: 96px var(--pad) 96px;
   text-align: left;
 }
 
@@ -1801,11 +1865,11 @@ button.pill:hover {
   display: block;
   width: auto;
   height: auto;
-  max-width: min(560px, 82%);
-  max-height: clamp(88px, 13vw, 192px);
+  max-width: 100%;
+  max-height: 120px;
   margin: 0;
   object-fit: contain;
-  filter: drop-shadow(0 16px 24px rgba(0, 0, 0, 0.55));
+  filter: drop-shadow(0 2px 14px rgba(0, 0, 0, 0.4));
 }
 
 /* The copy block under the title shares one rhythm with the actions. */
@@ -1820,73 +1884,73 @@ button.pill:hover {
   align-items: center;
   justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 12px;
-  font-size: 16px;
+  gap: 4px 32px;
+  font-size: 1rem;
   font-weight: 500;
-  color: #ffffff;
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
+  color: rgba(255, 255, 255, 0.82);
 }
 
-.hero-meta-item {
+.hero-imdb {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
-.hero-sep {
-  color: rgba(255, 255, 255, 0.6);
-  font-size: 0.7em;
+.imdb-chip {
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: #f5c518;
+  color: #000000;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
 }
 
 .hero-overview {
   margin: 0;
-  color: #ffffff;
-  font-size: 18px;
-  font-weight: 500;
-  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 1rem;
+  line-height: 1.75;
   max-width: 36rem;
   text-align: left;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
 }
 
 .hero-actions {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 12px;
+  gap: 16px;
   flex-wrap: wrap;
+  margin-top: 8px;
 }
 
-/* The one solid shape on the hero: a white circle, same size as the glass
-   ones beside it, so the three actions read as one row. */
+/* The Watch pill: accent-filled, 64px tall, icon then label. */
 .hero-actions .btn.btn-primary {
-  width: 50px;
-  height: 50px;
-  padding: 0;
+  height: 64px;
+  padding: 0 36px 0 28px;
   border: 0;
-  border-radius: var(--pill);
-  color: #050505;
-  background: #ffffff;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
-  transition:
-    background-color 0.16s var(--ease),
-    box-shadow 0.16s var(--ease),
-    transform 0.16s var(--ease);
+  border-radius: 4rem;
+  gap: 14px;
+  color: var(--accent-ink);
+  background: var(--accent);
+  font-size: 1.1rem;
+  font-weight: 600;
+  transition: filter 0.15s var(--ease);
 }
 
 .hero-actions .btn.btn-primary:hover:not(:disabled) {
-  background: #ffffff;
-  color: #050505;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
+  background: var(--accent);
+  color: var(--accent-ink);
+  filter: brightness(1.08);
 }
 
 .hero-actions .btn.btn-primary:active:not(:disabled) {
-  transform: translateY(0);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+  filter: brightness(0.94);
 }
 
 /* Plus and info are separate circles, not one split pill: each is its own
@@ -1895,25 +1959,25 @@ button.pill:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 50px;
-  height: 50px;
+  width: 64px;
+  height: 64px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: var(--pill);
+  border: 0;
+  border-radius: 50%;
   background: rgba(255, 255, 255, 0.1);
   color: #ffffff;
   cursor: pointer;
-  -webkit-backdrop-filter: blur(20px) saturate(1.5);
-  backdrop-filter: blur(20px) saturate(1.5);
-  transition:
-    background-color 0.16s var(--ease),
-    border-color 0.16s var(--ease),
-    transform 0.16s var(--ease);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+  transition: background-color 0.15s var(--ease);
 }
 
 .hero-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.hero-icon-btn.is-on {
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
 }
 
 .hero-icon-btn:active {
@@ -1926,13 +1990,37 @@ button.pill:hover {
   outline-offset: 3px;
 }
 
+/* Bottom-right pager: prev/next circles, dash index, pause. */
+.hero-pager {
+  position: absolute;
+  right: 32px;
+  bottom: 106px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.hero-pager-btn {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.hero-pager-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
 /* Hairlines, not dots: the index stays present without becoming an object.
    The shadow keeps them legible on pale artwork. */
 .hero-dots {
-  position: absolute;
-  right: clamp(24px, 4.5vw, 64px);
-  bottom: clamp(32px, 14vh, 128px);
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1982,6 +2070,7 @@ button.pill:hover {
   animation: hero-dot-fill var(--hero-slide, 9000ms) linear forwards;
 }
 
+.hero-pager.is-paused .hero-dot.is-active::after,
 .hero-dots.is-paused .hero-dot.is-active::after {
   animation-play-state: paused;
 }

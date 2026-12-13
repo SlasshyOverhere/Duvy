@@ -1,5 +1,4 @@
 import {
-  Fragment,
   memo,
   useEffect,
   useRef,
@@ -413,7 +412,7 @@ export function ContinueCard({
   onDetails: () => void;
   onPlay: () => void;
 }) {
-  const [still, setStill] = useState(background ?? poster ?? null);
+  const [still, setStill] = useState(poster ?? background ?? null);
   const [logoFailed, setLogoFailed] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const { playItem, progress: history, markWatched, refreshProgress, notify } = useApp();
@@ -429,8 +428,8 @@ export function ContinueCard({
       : null);
   const airs = airAt == null ? null : airsLabel(airAt);
   useEffect(() => {
-    setStill(background ?? poster ?? null);
-  }, [background, poster]);
+    setStill(poster ?? background ?? null);
+  }, [poster, background]);
   useEffect(() => setLogoFailed(false), [logo]);
   const details = [meta?.releaseInfo, runtimeLabel(meta?.runtime), meta?.imdbRating ? `${meta.imdbRating} IMDb` : null]
     .filter(Boolean)
@@ -502,11 +501,14 @@ export function ContinueCard({
               alt=""
               loading="lazy"
               decoding="async"
-              // A dead still falls back to the poster, then to the gradient.
-              onError={() => setStill(still === poster ? null : (poster ?? null))}
+              // A dead poster falls back to the still, then to the gradient.
+              onError={() => setStill(still === poster ? (background ?? null) : null)}
             />
           ) : null}
           <span className="continue-veil" />
+          <span className="continue-play" aria-hidden="true">
+            <Icon name="play" size={24} />
+          </span>
           {airs ? <span className="continue-air">{airs}</span> : null}
           <span className="continue-hover">
             {logo && !logoFailed ? (
@@ -701,65 +703,33 @@ export function Hero({
           </h1>
           <div className="hero-copy">
             <div className="hero-meta">
-              {[
-                item.imdbRating ? (
-                  <span key="rating" className="hero-meta-item">
-                    <Icon name="star" size={16} />
-                    {item.imdbRating}
-                  </span>
-                ) : null,
-                item.releaseInfo ? (
-                  <span key="year" className="hero-meta-item">
-                    <Icon name="calendar" size={16} />
-                    {item.releaseInfo}
-                  </span>
-                ) : null,
-                runtimeLabel(item.runtime) ? (
-                  <span key="runtime" className="hero-meta-item">
-                    <Icon name="clock" size={16} />
-                    {runtimeLabel(item.runtime)}
-                  </span>
-                ) : null,
-                ...(item.genres ?? [])
-                  .slice(0, 3)
-                  .map((genre) => (
-                    <span key={genre} className="hero-meta-item">
-                      <Icon name="tag" size={16} />
-                      {genre}
-                    </span>
-                  )),
-              ]
-                .filter(Boolean)
-                .map((node, index) => (
-                  <Fragment key={index}>
-                    {index > 0 ? (
-                      <span className="hero-sep" aria-hidden="true">
-                        •
-                      </span>
-                    ) : null}
-                    {node}
-                  </Fragment>
-                ))}
+              {item.releaseInfo ? <span>{item.releaseInfo}</span> : null}
+              {runtimeLabel(item.runtime) ? <span>{runtimeLabel(item.runtime)}</span> : null}
+              {item.imdbRating ? (
+                <span className="hero-imdb">
+                  {item.imdbRating}
+                  <span className="imdb-chip">IMDb</span>
+                </span>
+              ) : null}
+              {(item.genres ?? []).length ? (
+                <span>{(item.genres ?? []).slice(0, 3).join(", ")}</span>
+              ) : null}
             </div>
             {item.description ? <p className="hero-overview">{item.description}</p> : null}
             <div className="hero-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={onPlay}
-                title="Play"
-                aria-label="Play"
-              >
-                <Icon name="play" size={22} />
+              <button type="button" className="btn btn-primary" onClick={onPlay}>
+                <Icon name="play" size={24} />
+                <span>Watch</span>
               </button>
               <button
                 type="button"
-                className="hero-icon-btn"
+                className={`hero-icon-btn${inLibrary ? " is-on" : ""}`}
                 onClick={onLibrary}
                 title={inLibrary ? "Remove from library" : "Add to library"}
                 aria-label={inLibrary ? "Remove from library" : "Add to library"}
+                aria-pressed={inLibrary}
               >
-                <Icon name={inLibrary ? "check" : "plus"} size={22} />
+                <Icon name="library" size={28} />
               </button>
               <button
                 type="button"
@@ -768,48 +738,61 @@ export function Hero({
                 title="More info"
                 aria-label="More info"
               >
-                <Icon name="info" size={22} />
+                <Icon name="info" size={28} />
               </button>
-              {onNext ? (
-                <button
-                  type="button"
-                  className="hero-icon-btn"
-                  onClick={(event) => {
-                    const next = !held;
-                    setHeld(next);
-                    // Releasing the hold must actually resume rotation: blur so
-                    // the focus pause does not keep it frozen on "Resume".
-                    if (!next) event.currentTarget.blur();
-                  }}
-                  aria-pressed={held}
-                  title={held ? "Resume featured titles" : "Pause featured titles"}
-                  aria-label={held ? "Resume featured titles" : "Pause featured titles"}
-                >
-                  <Icon name={held ? "play" : "pause"} size={22} />
-                </button>
-              ) : null}
             </div>
           </div>
         </div>
       </div>
 
       {onSelect && typeof index === "number" && typeof count === "number" && count > 1 ? (
-        <div
-          key={run}
-          className={`hero-dots${paused ? " is-paused" : ""}`}
-          role="group"
-          aria-label="Featured titles"
-        >
-          {Array.from({ length: count }, (_, dot) => (
+        <div className={`hero-pager${paused ? " is-paused" : ""}`}>
+          <button
+            type="button"
+            className="hero-pager-btn"
+            aria-label="Previous featured title"
+            onClick={() => onSelect((index - 1 + count) % count)}
+          >
+            <Icon name="back" size={18} />
+          </button>
+          <div key={run} className="hero-dots" role="group" aria-label="Featured titles">
+            {Array.from({ length: count }, (_, dot) => (
+              <button
+                key={dot}
+                type="button"
+                className={dot === index ? "hero-dot is-active" : "hero-dot"}
+                aria-current={dot === index}
+                aria-label={`Featured title ${dot + 1} of ${count}`}
+                onClick={() => onSelect(dot)}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            className="hero-pager-btn"
+            aria-label="Next featured title"
+            onClick={() => onSelect((index + 1) % count)}
+          >
+            <Icon name="forward" size={18} />
+          </button>
+          {onNext ? (
             <button
-              key={dot}
               type="button"
-              className={dot === index ? "hero-dot is-active" : "hero-dot"}
-              aria-current={dot === index}
-              aria-label={`Featured title ${dot + 1} of ${count}`}
-              onClick={() => onSelect(dot)}
-            />
-          ))}
+              className="hero-pager-btn"
+              onClick={(event) => {
+                const next = !held;
+                setHeld(next);
+                // Releasing the hold must actually resume rotation: blur so
+                // the focus pause does not keep it frozen on "Resume".
+                if (!next) event.currentTarget.blur();
+              }}
+              aria-pressed={held}
+              title={held ? "Resume featured titles" : "Pause featured titles"}
+              aria-label={held ? "Resume featured titles" : "Pause featured titles"}
+            >
+              <Icon name={held ? "play" : "pause"} size={16} />
+            </button>
+          ) : null}
         </div>
       ) : null}
     </section>
