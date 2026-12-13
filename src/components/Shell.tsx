@@ -20,7 +20,7 @@ function isActive(route: Route, target: Route) {
   return route.name === target.name;
 }
 
-/** Icon-only left rail, Stremio-style: navigation anchored to the bottom. */
+/** Icon-only left rail: navigation centered, settings pinned to the bottom. */
 export function Rail() {
   const { navigate, route } = useApp();
   return (
@@ -42,6 +42,7 @@ export function Rail() {
           </button>
         );
       })}
+      <span className="rail-spacer" aria-hidden="true" />
       <button
         type="button"
         className={`rail-btn${route.name === "settings" ? " is-active" : ""}`}
