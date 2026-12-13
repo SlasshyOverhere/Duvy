@@ -227,7 +227,7 @@ export function DetailsView({
     const genre = (details.genres ?? [])[0];
     if (genre) {
       api
-        .similar(details.type, genre, details.id)
+        .similar(details.type, genre, metaId, details.tmdbId ?? undefined)
         .then((items) => {
           if (alive) setSimilar(items);
         })
@@ -377,22 +377,29 @@ export function DetailsView({
       const [bSeason, bEpisode] = airOrder(b);
       return aSeason - bSeason || aEpisode - bEpisode;
     });
-    // A finished episode is behind the viewer, so resume walks forward to the
-    // first one still open instead of replaying it.
+    // Specials never become the play target on their own: resume walks the
+    // real seasons from Season 1, and only falls back to specials when a show
+    // has nothing else. Progress inside a real season still resumes there.
+    const mainQueue = queue.filter((video) => (video.season ?? 1) > 0);
+    const playable = mainQueue.length ? mainQueue : queue;
     const done = (video: Video) => finished(buildSession(details, video).key);
-    const at = queue.findIndex(
+    const at = playable.findIndex(
       (candidate) =>
         candidate.season === seriesProgress?.season &&
         (candidate.episode ?? candidate.number) === seriesProgress?.episode,
     );
     const start = at < 0 ? 0 : at;
     const video =
-      queue.slice(start).find((candidate) => !done(candidate)) ?? firstEpisode(details);
+      playable.slice(start).find((candidate) => !done(candidate)) ??
+      playable[0] ??
+      firstEpisode(details);
     const entry = video ? progressFor(buildSession(details, video).key) : undefined;
     return {
       video,
       position: entry?.position ?? 0,
-      label: video ? `${entry ? "Resume" : "Play"} ${episodeCode(video)}` : "Play",
+      label: video
+        ? `${entry ? "Resume" : "Play"} S${video.season ?? 1} E${video.episode ?? video.number ?? 1}`
+        : "Play",
     };
   }, [details, seriesProgress, progressFor, buildSession, finished]);
 
@@ -463,6 +470,9 @@ export function DetailsView({
             }}
             aria-label={`Play ${code}${video.title ? ` · ${video.title}` : ""}${done ? " (watched)" : entry ? " (in progress)" : ""}`}
           >
+            <span className="episode-code-pill" aria-hidden="true">
+              S{video.season ?? 1} E{video.episode ?? video.number ?? 1}
+            </span>
             <Thumb
               className="episode-thumb"
               src={video.thumbnail}
@@ -481,7 +491,6 @@ export function DetailsView({
             </Thumb>
             <span className="episode-body">
               <span className="episode-top">
-                <span className="episode-num">{code}</span>
                 <span className="episode-title">{video.title ?? "Untitled episode"}</span>
                 {done ? (
                   <span className="episode-seen">
@@ -492,6 +501,21 @@ export function DetailsView({
                 ) : null}
               </span>
               <span className="episode-overview">{video.overview || airs || ""}</span>
+              {video.rating || video.released ? (
+                <span className="episode-foot">
+                  {video.rating ? (
+                    <span className="hero-imdb">
+                      <span className="imdb-chip">IMDb</span>
+                      <span className="hero-imdb-rating">{scoreLabel(video.rating)}</span>
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  {video.released && !Number.isNaN(new Date(video.released).getTime()) ? (
+                    <span>{AIR_DATE.format(new Date(video.released))}</span>
+                  ) : null}
+                </span>
+              ) : null}
               {percent > 0 && percent < 90 ? (
                 <span className="episode-progress">
                   <span style={{ width: `${percent}%` }} />
@@ -629,6 +653,9 @@ export function DetailsView({
 
   // A show belongs to its network; a film to its studio. Either falls back.
   const isSeries = details.type === "series";
+  const seasonTotal =
+    (details.seasons ?? []).filter((season) => season.number > 0).length ||
+    seasons.filter((value) => value > 0).length;
   const studios = isSeries
     ? (details.networks ?? []).length
       ? details.networks ?? []
@@ -678,7 +705,13 @@ export function DetailsView({
               <div className="detail-meta">
                 <div className="detail-meta-row">
                   {details.year ? <span className="detail-meta-strong">{details.year}</span> : null}
-                  {runtimeLabel(details.runtime) ? (
+                  {isSeries ? (
+                    seasonTotal > 0 ? (
+                      <span className="detail-meta-strong">
+                        {seasonTotal} Season{seasonTotal === 1 ? "" : "s"}
+                      </span>
+                    ) : null
+                  ) : runtimeLabel(details.runtime) ? (
                     <span className="detail-meta-strong">
                       {formatRuntimeForDisplay(details.runtime)}
                     </span>
@@ -789,7 +822,7 @@ export function DetailsView({
       {details.type === "series" && details.videos.length > 0 ? (
         <section className="detail-shell detail-section episodes">
           <div className="episodes-head">
-            <h2>Episodes</h2>
+            <h2>Seasons</h2>
             {seasonArt.size === 0 ? (
               <div className="season-tabs" role="group" aria-label="Seasons">
                 {seasons.map((value) => (

@@ -2602,7 +2602,7 @@ button.pill:hover {
 
 .season-card {
   flex: 0 0 auto;
-  width: 118px;
+  width: 168px;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -2639,7 +2639,7 @@ button.pill:hover {
 }
 
 .season-name {
-  font-size: 12px;
+  font-size: 13.5px;
   line-height: 1.35;
   color: var(--faint);
 }
@@ -2799,7 +2799,7 @@ button.pill:hover {
 .episode {
   position: relative;
   flex: 0 0 auto;
-  width: clamp(268px, 30vw, 420px);
+  width: clamp(360px, 34vw, 540px);
   aspect-ratio: 420 / 256;
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -2935,10 +2935,29 @@ button.pill:hover {
   gap: 4px 10px;
 }
 
-.episode-num {
-  font-size: 11px;
-  font-weight: 600;
-  color: color-mix(in srgb, var(--text) 72%, transparent);
+/* Season/episode code pill, top-left over the still, as in Nuvio. */
+.episode-code-pill {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 2;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: rgba(10, 10, 10, 0.55);
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffffff;
+  pointer-events: none;
+}
+
+.episode-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: color-mix(in srgb, var(--text) 80%, transparent);
 }
 
 .episode-title {

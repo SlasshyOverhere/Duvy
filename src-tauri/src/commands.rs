@@ -1050,8 +1050,19 @@ pub async fn similar(
     media_type: String,
     genre: String,
     exclude: String,
+    tmdb_id: Option<i64>,
     state: State<'_, AppState>,
 ) -> Result<Vec<MetaPreview>, String> {
+    // Title-based when TMDB knows the title; the genre catalog is the fallback.
+    if let Some(id) = tmdb_id {
+        let settings = load_settings(&state);
+        let key = settings.tmdb_api_key.trim().to_string();
+        let items =
+            tmdb::recommendations_for(&state.http, &key, &media_type, id, &exclude).await;
+        if !items.is_empty() {
+            return Ok(items);
+        }
+    }
     Ok(tmdb::similar(&state.http, &media_type, &genre, &exclude).await)
 }
 

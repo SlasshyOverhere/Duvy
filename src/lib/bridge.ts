@@ -712,8 +712,8 @@ export const api = {
   castPhotos: (names: string[], title: string) =>
     call<Record<string, string>>("cast_photos", { names, title }),
   person: (id: number) => call<PersonDetails>("person_details", { id }),
-  similar: (mediaType: string, genre: string, exclude: string) =>
-    call<MetaPreview[]>("similar", { mediaType, genre, exclude }),
+  similar: (mediaType: string, genre: string, exclude: string, tmdbId?: number | null) =>
+    call<MetaPreview[]>("similar", { mediaType, genre, exclude, tmdbId: tmdbId ?? null }),
   streams: (args: {
     id: string;
     mediaType: string;

@@ -557,6 +557,37 @@ async fn get(
     fetch(client, url.as_str()).await
 }
 
+/// Title-based recommendations from TMDB itself, enriched like list rows so
+/// the ids are streamable IMDb ids. Empty when TMDB is off or the call fails.
+pub async fn recommendations_for(
+    client: &reqwest::Client,
+    key: &str,
+    media_type: &str,
+    tmdb_id: i64,
+    exclude: &str,
+) -> Vec<MetaPreview> {
+    if !available(key) || tmdb_id <= 0 {
+        return Vec::new();
+    }
+    let kind = tmdb_kind(media_type);
+    let Ok(value) = get(
+        client,
+        key,
+        &format!("/{kind}/{tmdb_id}/recommendations"),
+        &[("language", "en-US")],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    enrich(client, key, items_of(&value))
+        .await
+        .into_iter()
+        .filter(|item| item.id != exclude)
+        .take(18)
+        .collect()
+}
+
 /// More like this: Cinemeta's genre catalog, minus the title being viewed.
 pub async fn similar(
     client: &reqwest::Client,
